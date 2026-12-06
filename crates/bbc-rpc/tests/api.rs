@@ -863,3 +863,26 @@ fn fee_split_is_marked_not_live_everywhere_until_t4() {
     );
     assert_eq!(rc["result"]["fee_split_live"], false, "{rc}");
 }
+
+#[test]
+fn mock_blocks_pay_the_receipt_split_and_tips_once() {
+    use bbc_consensus::emission::block_reward;
+    use bbc_consensus::{miner_pool_address, vault_address};
+    let (b, alice, bob) = setup();
+    let bal = |a: &Address| -> u128 { b.account(a).balance.parse().unwrap() };
+    let alice_before = bal(&alice.addr);
+    let txid = b.submit(&transfer(&b, &alice, &bob, 0, 5, true)).unwrap();
+    b.mine();
+    let r = b.receipt(&txid).unwrap();
+    let pool: u128 = r.fees.base_fee_to_miner_pool.parse().unwrap();
+    let vault: u128 = r.fees.base_fee_to_vault.parse().unwrap();
+    let tip: u128 = r.fees.tip_to_miner.parse().unwrap();
+    assert!(pool > 0 && tip > 0);
+    // Executed by apply_block: the pool and vault hold exactly the receipt split, the
+    // miner got subsidy + tip (the tip once, via the coinbase), nothing was burned.
+    assert_eq!(bal(&miner_pool_address()), pool);
+    assert_eq!(bal(&vault_address()), vault);
+    assert_eq!(bal(&Address([0; 32])), block_reward(&b.params(), 1) + tip);
+    assert_eq!(alice_before - bal(&alice.addr), 5 + pool + vault + tip);
+    assert_eq!(bal(&bob.addr), 5);
+}

@@ -235,7 +235,7 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
-        "**Not live yet:** every such response carries `fee_split_live: false`. Until block execution pays the split out (milestone T4) these figures are the specified disposition, a preview; do not treat them as settled balances. Because T4 splits per transaction, rounding is `floor(fee_i / 2)` per tx."
+        "**Not live yet:** every such response carries `fee_split_live: false`. The T4 block executor pays this split out per transaction (rounding `floor(fee_i / 2)` per tx) and receipts copy its figures, but until it passes security review the flag stays `false`: treat the figures as a preview, not settled balances."
     );
     let _ = writeln!(
         s,

@@ -1,14 +1,21 @@
 //! In-memory [`StateBackend`] for tests, fuzzing and the dev MCP server.
 //!
-//! It is not a node: there is no p2p and no PoW. But simulation and inclusion use the real
-//! runtime (`bbc_runtime::apply_tx`) and view calls use the real VM (`bbc_vm::WasmiVm`),
-//! each on a sandbox copy, so "simulate and execute agree" is a meaningful test here.
+//! It is not a node: there is no p2p and no PoW. But simulation uses the real runtime
+//! (`bbc_runtime::apply_tx` on a sandbox copy), blocks are executed with the real block
+//! executor (`bbc_runtime::apply_block`: per-tx fee split, coinbase settlement through the
+//! miner pool, vault hook) on top of `apply_genesis`, and view calls use the real VM
+//! (`bbc_vm::WasmiVm`), so "simulate and execute agree" is a meaningful test here.
 
 use crate::backend::*;
 use crate::fees::TxFees;
+use bbc_consensus::coinbase::COINBASE_DUST_FLOOR;
+use bbc_consensus::emission::block_reward;
 use bbc_consensus::fees::next_base_fee;
+use bbc_consensus::{miner_pool_address, vault_address};
 use bbc_crypto::hash::tagged_hash;
-use bbc_runtime::{BlockEnv, ExecFailure, TxError, TxStatus, apply_tx};
+use bbc_runtime::block::load_pool;
+use bbc_runtime::genesis::apply_genesis;
+use bbc_runtime::{BlockEnv, ExecFailure, TxError, TxStatus, apply_block, apply_tx};
 use bbc_state::{MemoryState, StateView, StateWrite};
 use bbc_types::encode::Canonical;
 use bbc_types::params::ChainParams;
@@ -124,12 +131,15 @@ impl MockBackend {
             tx_ids: Vec::new(),
         };
         let vm = WasmiVm::new(VmLimits::default())?;
+        // Real genesis records (miner pool, vault); no allocations (test setup uses `fund`).
+        let mut state = MemoryState::default();
+        apply_genesis(&mut state, &params, &[]).map_err(|_| VmError::Host)?;
         Ok(MockBackend {
             params,
             genesis,
             vm,
             inner: Mutex::new(Inner {
-                state: MemoryState::default(),
+                state,
                 head,
                 blocks: vec![g],
                 mempool: Vec::new(),
@@ -193,15 +203,47 @@ impl MockBackend {
     }
 
     /// Include every pending tx that still applies in a new block; returns the block.
+    ///
+    /// Template building: dry-run the mempool to pick the txs that apply and learn their
+    /// tips, then execute the block with `apply_block` and a coinbase claiming the full
+    /// `subsidy + pool release + tips` for the mock miner.
     pub fn mine(&self) -> BlockInfo {
         let mut g = self.lock();
         let env = self.env(&g.head);
         let pending = std::mem::take(&mut g.mempool);
+        let mut probe = g.state.clone();
+        let mut chosen = Vec::new();
+        let mut tips = 0u128;
+        for (txid, tx) in pending {
+            if let Ok(r) = apply_tx(&mut probe, &env, &tx) {
+                tips = tips.saturating_add(r.tip);
+                chosen.push((txid, tx));
+            }
+        }
+        let claim = load_pool(&g.state)
+            .ok()
+            .and_then(|p| p.next_release(&self.params))
+            .unwrap_or(0)
+            .saturating_add(block_reward(&self.params, env.height))
+            .saturating_add(tips);
+        let coinbase: Vec<(Address, u128)> = if claim >= COINBASE_DUST_FLOOR {
+            vec![(env.miner, claim)]
+        } else {
+            Vec::new()
+        };
+        let txs: Vec<SignedTx> = chosen.iter().map(|(_, t)| t.clone()).collect();
+        let outcome = match apply_block(&mut g.state, &self.params, &env, &coinbase, &txs) {
+            Ok(o) => Some((o, chosen)),
+            // Unreachable with a consistent template; fall back to an empty block.
+            Err(_) => apply_block(&mut g.state, &self.params, &env, &coinbase, &[])
+                .ok()
+                .map(|o| (o, Vec::new())),
+        };
         let mut tx_ids = Vec::new();
         let mut gas_used = 0u64;
-        for (txid, tx) in pending {
-            if let Ok(r) = apply_tx(&mut g.state, &env, &tx) {
-                gas_used = gas_used.saturating_add(r.gas_used);
+        if let Some((out, chosen)) = outcome {
+            gas_used = out.gas_used;
+            for ((txid, _), r) in chosen.into_iter().zip(out.receipts) {
                 tx_ids.push(txid.to_hex());
                 let receipt = ReceiptInfo {
                     txid: txid.to_hex(),
@@ -250,7 +292,12 @@ impl MockBackend {
         let env = self.env(&g.head);
         let mut sandbox = g.state.clone();
         let txid = tx.body.txid();
-        let mut touched = vec![tx.body.sender, env.miner];
+        let mut touched = vec![
+            tx.body.sender,
+            env.miner,
+            miner_pool_address(),
+            vault_address(),
+        ];
         if let Action::Transfer { to, .. } = &tx.body.action {
             touched.push(*to);
         }

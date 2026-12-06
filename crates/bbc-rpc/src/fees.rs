@@ -21,60 +21,16 @@ use serde::Serialize;
 /// only order txs within a block (the base fee is deterministic and not burned).
 pub const TIPS: [u128; 3] = [1_000_000_000, 2_000_000_000, 5_000_000_000];
 
-/// Miner share of every base fee (paid via the miner pool), as a fraction `NUM/DEN`.
-/// Matches `bbc_consensus::fees::{BASE_FEE_MINER_NUM, BASE_FEE_MINER_DEN}` on
-/// `wave1-crypto-consensus`.
-pub const BASE_FEE_MINER_NUM: u128 = 1;
-/// Denominator of [`BASE_FEE_MINER_NUM`].
-pub const BASE_FEE_MINER_DEN: u128 = 2;
-
 /// Whether the node's blocks actually pay the base fee out as the miner/vault split these
-/// fields describe. **`false` until T4** (block assembly and state execution wire the split
-/// per transaction): until then the figures are the *specified* disposition, a preview, not
-/// a ledger. Surfaced to agents as `fee_split_live` on receipts, simulations and estimates
-/// so nothing treats a preview number as settled.
+/// fields describe. Surfaced to agents as `fee_split_live` on receipts, simulations and
+/// estimates so nothing treats a preview number as settled.
 ///
-/// TODO(T4): when `bbc_consensus::fees` (wave1-crypto-consensus) is merged, make
-/// [`split_base_fee`] a direct call to its `split_base_fee` and drop the local mirror;
-/// T4 splits **per tx**, so rounding is `floor(fee_i/2)` per transaction (not per block sum),
-/// and the receipts must then be produced by the executor, at which point flip this to
-/// `true`.
+/// The split itself is consensus code (`bbc_consensus::fees::split_base_fee`, re-exported
+/// here; no local mirror), applied **per transaction** by `bbc_runtime::apply_tx`, and
+/// receipts copy the executor's own figures ([`TxFees::from_receipt`]).
 pub const FEE_SPLIT_LIVE: bool = false;
 
-/// How a base-fee total is divided. `miner + vault == total` always.
-///
-/// Field names and rounding match `bbc_consensus::fees::BaseFeeSplit` on
-/// `wave1-crypto-consensus` (this branch's `bbc-consensus` does not yet export it;
-/// after merge, [`split_base_fee`] should become a direct call to that function).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BaseFeeSplit {
-    /// Miner share, rounded **down**.
-    pub miner: u128,
-    /// Vault share: exactly the remainder, so no unit is ever lost or created.
-    pub vault: u128,
-}
-
-/// Split `gas_used × base_fee` (one tx or a block sum). Miner half is rounded down
-/// and the vault takes the remainder, so `miner + vault == total` with no rounding leak.
-pub fn split_base_fee(total: u128) -> BaseFeeSplit {
-    let miner = mul_div_floor(total, BASE_FEE_MINER_NUM, BASE_FEE_MINER_DEN);
-    BaseFeeSplit {
-        miner,
-        vault: total.saturating_sub(miner),
-    }
-}
-
-/// `floor(a * num / den)` for `num <= den`, without overflow.
-fn mul_div_floor(a: u128, num: u128, den: u128) -> u128 {
-    if den == 0 || num > den {
-        return 0;
-    }
-    let (Some(q), Some(r)) = (a.checked_div(den), a.checked_rem(den)) else {
-        return 0;
-    };
-    let frac = r.saturating_mul(num).checked_div(den).unwrap_or(0);
-    q.saturating_mul(num).saturating_add(frac)
-}
+pub use bbc_consensus::fees::{BaseFeeSplit, split_base_fee};
 
 /// JSON-facing fee disposition for one transaction (decimal strings, base units).
 /// Flattened onto receipts, simulations and (when a gas limit is given) fee estimates.
@@ -91,8 +47,7 @@ pub struct TxFees {
     pub base_fee_to_vault: String,
     /// Tip paid to the miner (100% of the effective tip).
     pub tip_to_miner: String,
-    /// `false` until T4: the split above is the specified disposition, not yet settled by
-    /// block execution (see [`FEE_SPLIT_LIVE`]).
+    /// See [`FEE_SPLIT_LIVE`]: `false` until the T4 executor passes security review.
     pub fee_split_live: bool,
 }
 
@@ -162,7 +117,7 @@ pub struct FeeEstimate {
     /// Suggested normal tip total (`gas_limit × tip_normal`), paid 100% to the miner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tip_to_miner: Option<String>,
-    /// `false` until T4 (see [`FEE_SPLIT_LIVE`]): the split fields are a preview.
+    /// See [`FEE_SPLIT_LIVE`]: while `false` the split fields are a preview.
     pub fee_split_live: bool,
 }
 
