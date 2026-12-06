@@ -214,9 +214,14 @@ impl MockBackend {
         let mut probe = g.state.clone();
         let mut chosen = Vec::new();
         let mut tips = 0u128;
+        let mut block_gas = 0u64;
         for (txid, tx) in pending {
+            if tx.body.gas_limit > self.params.block_gas_limit.saturating_sub(block_gas) {
+                continue;
+            }
             if let Ok(r) = apply_tx(&mut probe, &env, &tx) {
                 tips = tips.saturating_add(r.tip);
+                block_gas = block_gas.saturating_add(r.gas_used);
                 chosen.push((txid, tx));
             }
         }

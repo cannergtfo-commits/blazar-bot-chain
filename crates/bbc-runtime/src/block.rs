@@ -210,6 +210,11 @@ fn apply_block_inner<S: StateWrite>(
     let mut receipts = Vec::with_capacity(txs.len());
     let mut gas_used: u64 = 0;
     for (index, tx) in txs.iter().enumerate() {
+        // A tx may only run if its whole gas limit fits in the block's remaining gas, so
+        // no tx can burn node CPU beyond the block budget before the block is rejected.
+        if tx.body.gas_limit > params.block_gas_limit.saturating_sub(gas_used) {
+            return Err(BlockError::GasLimit);
+        }
         let r = apply_tx(j, env, tx).map_err(|error| BlockError::Tx { index, error })?;
         gas_used = gas_used
             .checked_add(r.gas_used)

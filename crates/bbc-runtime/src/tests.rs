@@ -1055,3 +1055,45 @@ fn receipts_root_commits_to_receipts() {
         bbc_crypto::hash::merkle_root(&[block::receipt_leaf(&o1.receipts[0])])
     );
 }
+
+#[test]
+fn tx_gas_limit_must_fit_the_remaining_block_gas() {
+    let p = ChainParams::regtest();
+    let a = user(1);
+    let mut s = genesis(&[&a]);
+    let root = s.state_root();
+    // Alone over the block limit: rejected before execution.
+    let huge = signed(
+        &a,
+        body(
+            a.addr,
+            0,
+            transfer(Address([9; 32]), 1),
+            p.block_gas_limit + 1,
+        ),
+        true,
+    );
+    assert_eq!(
+        apply_block(&mut s, &p, &benv(1), &[], &[huge]),
+        Err(BlockError::GasLimit)
+    );
+    assert_eq!(s.state_root(), root);
+    // After a first tx, a second asking for the whole block no longer fits (remaining gas
+    // is the block limit minus the gas actually used so far).
+    let t0 = signed(
+        &a,
+        body(a.addr, 0, transfer(Address([9; 32]), 1), 300_000),
+        true,
+    );
+    let t1 = signed(
+        &a,
+        body(a.addr, 1, transfer(Address([9; 32]), 1), p.block_gas_limit),
+        false,
+    );
+    assert_eq!(
+        apply_block(&mut s, &p, &benv(1), &[], &[t0.clone(), t1]),
+        Err(BlockError::GasLimit)
+    );
+    assert_eq!(s.state_root(), root);
+    apply_block(&mut s, &p, &benv(1), &[], &[t0]).unwrap();
+}
