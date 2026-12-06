@@ -1,6 +1,11 @@
 //! Random sequences of signed transactions: supply conservation and atomicity.
+//!
+//! Since T4 nothing is burned: each tx moves its base fee to the miner-pool and vault
+//! accounts (receipt amounts exactly), and only the tip leaves the ledger until the
+//! block's coinbase pays it (see block_stream.rs for full-block conservation).
 
 use bbc_adversarial::*;
+use bbc_consensus::{miner_pool_address, vault_address};
 use bbc_runtime::apply_tx;
 use bbc_state::{StateView, StateWrite};
 use bbc_types::Action;
@@ -39,7 +44,8 @@ proptest! {
         let mut s = funded(&refs);
         // Which key currently controls each account (index into `users`).
         let mut controller = [0usize, 1, 2];
-        let mut burned_total = 0u128;
+        let mut tips_in_flight = 0u128;
+        let (mut to_pool, mut to_vault) = (0u128, 0u128);
         let supply0 = s.total_native().expect("supply");
         for (h, st) in steps.into_iter().enumerate() {
             let h = h as u64 + 1;
@@ -53,7 +59,8 @@ proptest! {
                 }
                 Step::Rotate { who, to } => {
                     let acct = s.account(&users[who].addr);
-                    let b = body(users[who].addr, acct.nonce, Action::RotateKey { scheme: 1, public_key: users[to].pk.clone() });
+                    let epoch = acct.key_epoch.saturating_add(1);
+                    let b = body(users[who].addr, acct.nonce, rotate_to(&users[to], &users[who].addr, epoch));
                     let with_pk = acct.auth_key.is_none();
                     (sign(&users[controller[who]], &b, with_pk), who)
                 }
@@ -62,7 +69,12 @@ proptest! {
             let before = s.account(&users[sender].addr);
             match apply_tx(&mut s, &env(h), &tx) {
                 Ok(r) => {
-                    burned_total += r.burned;
+                    prop_assert_eq!(r.base_fee, u128::from(r.gas_used) * 100);
+                    prop_assert_eq!(r.base_fee_to_miner_pool, r.base_fee / 2);
+                    prop_assert_eq!(r.base_fee_to_miner_pool + r.base_fee_to_vault, r.base_fee);
+                    tips_in_flight += r.tip;
+                    to_pool += r.base_fee_to_miner_pool;
+                    to_vault += r.base_fee_to_vault;
                     prop_assert_eq!(s.account(&users[sender].addr).nonce, before.nonce + 1);
                     if let Action::RotateKey { public_key, .. } = &tx.body.action {
                         controller[sender] = users.iter().position(|u| &u.pk == public_key).expect("known key");
@@ -70,7 +82,9 @@ proptest! {
                 }
                 Err(_) => prop_assert_eq!(s.state_root(), root),
             }
-            prop_assert_eq!(s.total_native().expect("no overflow"), supply0 - burned_total);
+            prop_assert_eq!(s.total_native().expect("no overflow"), supply0 - tips_in_flight);
+            prop_assert_eq!(s.account(&miner_pool_address()).balance.0, to_pool);
+            prop_assert_eq!(s.account(&vault_address()).balance.0, to_vault);
         }
     }
 }
@@ -86,7 +100,7 @@ fn self_transfer_only_costs_fee() {
         &sign(&a, &body(a.addr, 0, transfer(a.addr, 12345)), true),
     )
     .expect("ok");
-    assert_eq!(s.account(&a.addr).balance.0, before - r.burned - r.tip);
+    assert_eq!(s.account(&a.addr).balance.0, before - r.base_fee - r.tip);
 }
 
 #[test]

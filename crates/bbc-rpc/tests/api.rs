@@ -66,6 +66,7 @@ fn transfer(
             to: to.addr,
             amount: Amount(amount),
         },
+        max_storage_deposit: 0,
     };
     let sig = from
         .kp
@@ -837,7 +838,7 @@ async fn busy_maps_to_http_503() {
 }
 
 #[test]
-fn fee_split_is_marked_not_live_everywhere_until_t4() {
+fn fee_split_is_live_on_the_regtest_mock() {
     let (b, alice, bob) = setup();
     let a = api(&b, true);
     let tx = transfer(&b, &alice, &bob, 0, 5, true);
@@ -845,12 +846,12 @@ fn fee_split_is_marked_not_live_everywhere_until_t4() {
         &a,
         json!({"jsonrpc":"2.0","id":1,"method":"bbc_simulate","params":[hex_tx(&tx)]}),
     );
-    assert_eq!(sim["result"]["fee_split_live"], false, "{sim}");
+    assert_eq!(sim["result"]["fee_split_live"], true, "{sim}");
     let est = rpc(
         &a,
         json!({"jsonrpc":"2.0","id":2,"method":"bbc_estimateFee","params":{"gas_limit": 21000}}),
     );
-    assert_eq!(est["result"]["fee_split_live"], false, "{est}");
+    assert_eq!(est["result"]["fee_split_live"], true, "{est}");
     let txid = rpc(
         &a,
         json!({"jsonrpc":"2.0","id":3,"method":"bbc_sendRawTransaction","params":[hex_tx(&tx)]}),
@@ -861,5 +862,28 @@ fn fee_split_is_marked_not_live_everywhere_until_t4() {
         &a,
         json!({"jsonrpc":"2.0","id":4,"method":"bbc_getReceipt","params":[txid]}),
     );
-    assert_eq!(rc["result"]["fee_split_live"], false, "{rc}");
+    assert_eq!(rc["result"]["fee_split_live"], true, "{rc}");
+}
+
+#[test]
+fn mock_blocks_pay_the_receipt_split_and_tips_once() {
+    use bbc_consensus::emission::block_reward;
+    use bbc_consensus::{miner_pool_address, vault_address};
+    let (b, alice, bob) = setup();
+    let bal = |a: &Address| -> u128 { b.account(a).balance.parse().unwrap() };
+    let alice_before = bal(&alice.addr);
+    let txid = b.submit(&transfer(&b, &alice, &bob, 0, 5, true)).unwrap();
+    b.mine();
+    let r = b.receipt(&txid).unwrap();
+    let pool: u128 = r.fees.base_fee_to_miner_pool.parse().unwrap();
+    let vault: u128 = r.fees.base_fee_to_vault.parse().unwrap();
+    let tip: u128 = r.fees.tip_to_miner.parse().unwrap();
+    assert!(pool > 0 && tip > 0);
+    // Executed by apply_block: the pool and vault hold exactly the receipt split, the
+    // miner got subsidy + tip (the tip once, via the coinbase), nothing was burned.
+    assert_eq!(bal(&miner_pool_address()), pool);
+    assert_eq!(bal(&vault_address()), vault);
+    assert_eq!(bal(&Address([0; 32])), block_reward(&b.params(), 1) + tip);
+    assert_eq!(alice_before - bal(&alice.addr), 5 + pool + vault + tip);
+    assert_eq!(bal(&bob.addr), 5);
 }

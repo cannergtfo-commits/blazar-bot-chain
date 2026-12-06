@@ -49,7 +49,8 @@ its PR.
 * **Cross-scheme signature reuse (R27-L5).** Scheme id now bound into the tx signing
   message.
 * **Key rotation to an unusable key (I-4).** Proof-of-possession message and check fixed in
-  `bbc-crypto::keys`; T4 must carry it in `RotateKey`.
+  `bbc-crypto::keys`; `RotateKey` carries it (`pop`, verified against `key_epoch + 1`, so
+  a proof cannot be replayed after the epoch moves) since T4.
 * **Wallet seed theft at rest.** Argon2id + XChaCha20-Poly1305 keystore; bounded KDF params
   on open so a hostile file cannot exhaust memory; wrong password = tamper = one error.
 * **PoW verifier mis-wiring (R27-L1).** `validate_header` rejects verifiers not bound to
@@ -74,7 +75,8 @@ its PR.
   pool; supply changes only by subsidy; release ≤ parent pool and never includes the
   block's own fees; exactly one settlement per height; vault payouts ≤ inflows (exact
   scaled accumulator, rounding down). Pool and vault have no admin key; the pool address
-  is refused as tx sender, recipient, block miner and coinbase output. Warm-up defeats
+  and the vault address are refused as tx sender, recipient, call target, block miner,
+  coinbase output, contract transfer/value target and genesis allocation (T4-3). Warm-up defeats
   just-in-time staking; unbonding delay bounds fast exits. Residual (SPEC §4.8.2,
   R-FM-M1): pure self-dealing recovers only ≈ (h + s)/2 per unit stuffed and is a loss at
   ε = 1; "always a loss" for a pure miner (`s = 0`) holds only for ε ≥ 0.25. At ε ≤ 0.1,
@@ -89,5 +91,14 @@ its PR.
   with blocks mostly above target from one miner; per-miner share of full blocks. Vault
   overflow is impossible for realistic supply (21 M BBC × 10^30 scale fits U256
   comfortably) but `MIN_STAKE` must be enforced by T4.
+* **Block producer picks the env (review M-3 of 9e31795).** A producer lowering the base
+  fee would move the pool/vault halves into tips it collects. `apply_block` derives the
+  expected base fee from the parent record in state and rejects any other value; nodes
+  build the env from the validated header (`BlockEnv::from_header`) and check the
+  header's gas used, receipts root and state root after execution.
+* **Storage deposits (review M-1/M-2 of 9e31795).** A contract cannot lock more of a
+  caller's balance than the signed `max_storage_deposit`, and freeing someone else's
+  storage refunds the original payer, so deposit farming pays nothing. State-dependent
+  vault failures pay fees (L-1), so they cannot be spammed for free.
 * **Regulatory.** Fee revenue to stakers raises securities risk (SPEC §11, lawyer
   question).

@@ -1,5 +1,6 @@
 //! Shared fixtures for the adversarial suites. Test-only keys from public seeds.
 
+use bbc_crypto::keys::rotation_pop_message;
 use bbc_crypto::sig::signing::MlDsa65Keypair;
 use bbc_crypto::sig::{SigScheme, contexts};
 use bbc_runtime::BlockEnv;
@@ -37,9 +38,21 @@ pub fn env(height: u64) -> BlockEnv {
         chain_id: CHAIN,
         genesis_id: GENESIS,
         height,
+        timestamp: height.saturating_mul(30),
         base_fee: 100,
         miner: MINER,
+        vault_warmup_blocks: bbc_types::params::VAULT_WARMUP_BLOCKS,
+        vault_unbonding_blocks: bbc_types::params::VAULT_UNBONDING_BLOCKS,
     }
+}
+
+/// Regtest parameters with a 100-unit base-fee floor, so `apply_block` (which derives the
+/// base fee from the parent, review M-3) accepts the fixture base fee of [`env`] while
+/// blocks stay below the gas target.
+pub fn params() -> bbc_types::ChainParams {
+    let mut p = bbc_types::ChainParams::regtest();
+    p.min_base_fee = 100;
+    p
 }
 
 /// Unsigned body with sane defaults.
@@ -53,6 +66,9 @@ pub fn body(sender: Address, nonce: u64, action: Action) -> TxBody {
         max_fee_per_gas: 150,
         max_priority_fee_per_gas: 10,
         action,
+        // Generous default cap (1,000 BBC) so fixtures exercise deposits; tests of the
+        // cap itself (review M-1) set it explicitly.
+        max_storage_deposit: 10u128.pow(21),
     }
 }
 
@@ -97,4 +113,28 @@ pub fn funded(users: &[&User]) -> MemoryState {
         );
     }
     s
+}
+
+/// Proof of possession for rotating `addr` to `new`'s key at `new_key_epoch`
+/// (`current key_epoch + 1`).
+pub fn rotation_pop(new: &User, addr: &Address, new_key_epoch: u32) -> Vec<u8> {
+    let m = rotation_pop_message(
+        CHAIN,
+        &GENESIS,
+        addr,
+        new_key_epoch,
+        &new.kp.typed_public_key(),
+    );
+    new.kp
+        .sign_deterministic(m.as_bytes(), contexts::KEY_ROTATION)
+        .unwrap_or_default()
+}
+
+/// `RotateKey` to `new`'s key with a valid PoP for `addr` at `new_key_epoch`.
+pub fn rotate_to(new: &User, addr: &Address, new_key_epoch: u32) -> Action {
+    Action::RotateKey {
+        scheme: 1,
+        public_key: new.pk.clone(),
+        pop: rotation_pop(new, addr, new_key_epoch),
+    }
 }

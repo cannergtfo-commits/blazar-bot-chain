@@ -150,6 +150,7 @@ mod tests {
                     to: Address([0; 32]),
                     amount: Amount(1),
                 },
+                max_storage_deposit: 0,
             },
             witness: Witness {
                 scheme: 1,

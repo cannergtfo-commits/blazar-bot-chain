@@ -1,14 +1,21 @@
 //! In-memory [`StateBackend`] for tests, fuzzing and the dev MCP server.
 //!
-//! It is not a node: there is no p2p and no PoW. But simulation and inclusion use the real
-//! runtime (`bbc_runtime::apply_tx`) and view calls use the real VM (`bbc_vm::WasmiVm`),
-//! each on a sandbox copy, so "simulate and execute agree" is a meaningful test here.
+//! It is not a node: there is no p2p and no PoW. But simulation uses the real runtime
+//! (`bbc_runtime::apply_tx` on a sandbox copy), blocks are executed with the real block
+//! executor (`bbc_runtime::apply_block`: per-tx fee split, coinbase settlement through the
+//! miner pool, vault hook) on top of `apply_genesis`, and view calls use the real VM
+//! (`bbc_vm::WasmiVm`), so "simulate and execute agree" is a meaningful test here.
 
 use crate::backend::*;
 use crate::fees::TxFees;
+use bbc_consensus::coinbase::COINBASE_DUST_FLOOR;
+use bbc_consensus::emission::block_reward;
 use bbc_consensus::fees::next_base_fee;
+use bbc_consensus::{miner_pool_address, vault_address};
 use bbc_crypto::hash::tagged_hash;
-use bbc_runtime::{BlockEnv, TxError, apply_tx};
+use bbc_runtime::block::load_pool;
+use bbc_runtime::genesis::apply_genesis;
+use bbc_runtime::{BlockEnv, ExecFailure, TxError, TxStatus, apply_block, apply_tx};
 use bbc_state::{MemoryState, StateView, StateWrite};
 use bbc_types::encode::Canonical;
 use bbc_types::params::ChainParams;
@@ -57,6 +64,18 @@ fn network_name(n: Network) -> &'static str {
     }
 }
 
+/// Stable receipt status string.
+pub fn receipt_status(s: &TxStatus) -> &'static str {
+    match s {
+        TxStatus::Success => "success",
+        TxStatus::Failed(ExecFailure::Revert(_)) => "reverted",
+        TxStatus::Failed(ExecFailure::OutOfGas) => "out_of_gas",
+        TxStatus::Failed(ExecFailure::Failed(_)) => "failed",
+        TxStatus::Failed(ExecFailure::StorageDepositLimit) => "storage_deposit_limit",
+        TxStatus::Failed(ExecFailure::Vault(_)) => "vault_failed",
+    }
+}
+
 /// Map a runtime error to a typed, stable rejection.
 pub fn rejection(e: &TxError) -> Rejection {
     let (reason, detail) = match e {
@@ -77,8 +96,15 @@ pub fn rejection(e: &TxError) -> Rejection {
         TxError::Unsupported => ("Unsupported", None),
         TxError::ReservedAddress => (
             "ReservedAddress",
-            Some("the keyless miner pool address cannot send, receive or mine".into()),
+            Some(
+                "the keyless miner pool and vault addresses cannot send, receive, be called or mine"
+                    .into(),
+            ),
         ),
+        TxError::NoContract => ("NoContract", None),
+        TxError::BadEntry => ("BadEntry", None),
+        TxError::Vault(v) => ("VaultRejected", Some(json!(v.to_string()))),
+        TxError::Internal => ("Internal", None),
     };
     Rejection {
         reason: reason.to_string(),
@@ -107,12 +133,15 @@ impl MockBackend {
             tx_ids: Vec::new(),
         };
         let vm = WasmiVm::new(VmLimits::default())?;
+        // Real genesis records (miner pool, vault); no allocations (test setup uses `fund`).
+        let mut state = MemoryState::default();
+        apply_genesis(&mut state, &params, &[]).map_err(|_| VmError::Host)?;
         Ok(MockBackend {
             params,
             genesis,
             vm,
             inner: Mutex::new(Inner {
-                state: MemoryState::default(),
+                state,
                 head,
                 blocks: vec![g],
                 mempool: Vec::new(),
@@ -163,8 +192,13 @@ impl MockBackend {
             chain_id: self.params.chain_id,
             genesis_id: self.genesis,
             height: head.height.saturating_add(1),
+            timestamp: head
+                .timestamp
+                .saturating_add(self.params.target_block_time_secs),
             base_fee: next_base_fee(&self.params, head.base_fee, head.gas_used),
             miner: Address([0; 32]),
+            vault_warmup_blocks: self.params.vault_warmup_blocks,
+            vault_unbonding_blocks: self.params.vault_unbonding_blocks,
         }
     }
 
@@ -173,21 +207,58 @@ impl MockBackend {
     }
 
     /// Include every pending tx that still applies in a new block; returns the block.
+    ///
+    /// Template building: dry-run the mempool to pick the txs that apply and learn their
+    /// tips, then execute the block with `apply_block` and a coinbase claiming the full
+    /// `subsidy + pool release + tips` for the mock miner.
     pub fn mine(&self) -> BlockInfo {
         let mut g = self.lock();
         let env = self.env(&g.head);
         let pending = std::mem::take(&mut g.mempool);
+        let mut probe = g.state.clone();
+        let mut chosen = Vec::new();
+        let mut tips = 0u128;
+        let mut block_gas = 0u64;
+        for (txid, tx) in pending {
+            if tx.body.gas_limit > self.params.block_gas_limit.saturating_sub(block_gas) {
+                continue;
+            }
+            if let Ok(r) = apply_tx(&mut probe, &env, &tx) {
+                tips = tips.saturating_add(r.tip);
+                block_gas = block_gas.saturating_add(r.gas_used);
+                chosen.push((txid, tx));
+            }
+        }
+        let claim = load_pool(&g.state)
+            .ok()
+            .and_then(|p| p.next_release(&self.params))
+            .unwrap_or(0)
+            .saturating_add(block_reward(&self.params, env.height))
+            .saturating_add(tips);
+        let coinbase: Vec<(Address, u128)> = if claim >= COINBASE_DUST_FLOOR {
+            vec![(env.miner, claim)]
+        } else {
+            Vec::new()
+        };
+        let txs: Vec<SignedTx> = chosen.iter().map(|(_, t)| t.clone()).collect();
+        let outcome = match apply_block(&mut g.state, &self.params, &env, &coinbase, &txs) {
+            Ok(o) => Some((o, chosen)),
+            // Unreachable with a consistent template; fall back to an empty block.
+            Err(_) => apply_block(&mut g.state, &self.params, &env, &coinbase, &[])
+                .ok()
+                .map(|o| (o, Vec::new())),
+        };
         let mut tx_ids = Vec::new();
         let mut gas_used = 0u64;
-        for (txid, tx) in pending {
-            if let Ok(r) = apply_tx(&mut g.state, &env, &tx) {
-                gas_used = gas_used.saturating_add(r.gas_used);
+        if let Some((out, chosen)) = outcome {
+            gas_used = out.gas_used;
+            for ((txid, _), r) in chosen.into_iter().zip(out.receipts) {
                 tx_ids.push(txid.to_hex());
                 let receipt = ReceiptInfo {
                     txid: txid.to_hex(),
-                    status: "success".to_string(),
+                    status: receipt_status(&r.status).to_string(),
                     gas_used: r.gas_used,
-                    fees: TxFees::new(r.burned, r.tip),
+                    fees: TxFees::from_receipt(&r, self.params.network),
                     events: Vec::new(),
                 };
                 g.included.insert(
@@ -230,7 +301,12 @@ impl MockBackend {
         let env = self.env(&g.head);
         let mut sandbox = g.state.clone();
         let txid = tx.body.txid();
-        let mut touched = vec![tx.body.sender, env.miner];
+        let mut touched = vec![
+            tx.body.sender,
+            env.miner,
+            miner_pool_address(),
+            vault_address(),
+        ];
         if let Action::Transfer { to, .. } = &tx.body.action {
             touched.push(*to);
         }
@@ -257,7 +333,7 @@ impl MockBackend {
                     ok: true,
                     txid: txid.to_hex(),
                     gas_used: r.gas_used,
-                    fees: TxFees::new(r.burned, r.tip),
+                    fees: TxFees::from_receipt(&r, self.params.network),
                     height: env.height,
                     error: None,
                     state_diff,
@@ -267,7 +343,7 @@ impl MockBackend {
                 ok: false,
                 txid: txid.to_hex(),
                 gas_used: 0,
-                fees: TxFees::zero(),
+                fees: TxFees::zero(self.params.network),
                 height: env.height,
                 error: Some(rejection(&e)),
                 state_diff: Vec::new(),
@@ -499,6 +575,7 @@ pub fn vm_error_name(e: &VmError) -> &'static str {
         VmError::InsufficientFunds => "InsufficientFunds",
         VmError::NoContract => "NoContract",
         VmError::NativeFailed => "NativeFailed",
+        VmError::ReservedAddress => "ReservedAddress",
         VmError::Host | VmError::NotImplemented => "Internal",
     }
 }

@@ -235,7 +235,11 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
-        "**Not live yet:** every such response carries `fee_split_live: false`. Until block execution pays the split out (milestone T4) these figures are the specified disposition, a preview; do not treat them as settled balances. Because T4 splits per transaction, rounding is `floor(fee_i / 2)` per tx."
+        "Storage deposits: a tx that adds stored bytes (contract code, storage slots) locks `bytes × storage_deposit_per_byte` (from `bbc_estimateFee`) from its sender, on top of the fee. Sign `max_storage_deposit` (base units) as the most the tx may lock; above it the tx fails with receipt status `storage_deposit_limit` and pays only its fee. Shrinking or deleting a slot refunds the slot's original payer, not the sender. Receipts and simulations show `storage_deposit_charged` and `storage_deposit_refunded`. A vault op that fails on state (nothing to claim, not matured, ...) is included with status `vault_failed` and pays its fee; a malformed one is rejected (`VaultRejected`)."
+    );
+    let _ = writeln!(
+        s,
+        "`fee_split_live` is per-network: `true` on regtest and on the in-memory mock when it is built with regtest params (the usual case); `false` on testnet and mainnet. The T4 executor pays the split out per transaction (rounding `floor(fee_i / 2)` per tx) and receipts copy its figures. On a network where the flag is `false`, treat the figures as a preview, not settled balances. A public multi-party testnet must not flip the flag until the R-FM-M1 monitoring in SPEC §4.8.2 is implemented."
     );
     let _ = writeln!(
         s,

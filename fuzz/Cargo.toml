@@ -79,6 +79,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "apply_block"
+path = "fuzz_targets/apply_block.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "mempool"
 path = "fuzz_targets/mempool.rs"
 test = false

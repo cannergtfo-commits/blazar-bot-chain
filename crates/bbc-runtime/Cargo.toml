@@ -12,11 +12,13 @@ bbc-crypto.workspace = true
 bbc-types.workspace = true
 bbc-state.workspace = true
 bbc-consensus.workspace = true
+bbc-vm.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 bbc-crypto = { workspace = true, features = ["signing"] }
 proptest.workspace = true
+wat.workspace = true
 
 [lints]
 workspace = true

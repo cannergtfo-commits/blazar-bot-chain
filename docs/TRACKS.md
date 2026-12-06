@@ -84,6 +84,16 @@ received within one block interval, decide with T3 relay data).
 * addrman (buckets by /16, /32, ASN), anchors, feelers.
 * Header-first sync and compact blocks.
 * Stateful mempool admission, RBF, expiry.
+* **Storage-deposit UX (deferred from T4, review of 18007ae).** `bbc_simulate` (and
+  `bbc_estimateFee` where a gas limit or call is given) must report the
+  `max_storage_deposit` cap the tx would need for the writes it actually performs, so
+  wallets can sign that full post-write slot deposit (SPEC §7.1, R2-L1) and warn when
+  `cap + max fee > balance`. A mempool admission check that the sender can fund the
+  signed cap is **not** required: the cap is an upper bound the sender agreed to, not a
+  reservation, and reserving it would reject honest txs that sign a generous cap. A tx
+  whose sender cannot fund the deposit still fails at execution, fee-paying, with
+  nothing written. Leave any stricter mempool deposit check to a later, carefully
+  designed T3 change if one is wanted at all.
 
 **Acceptance:**
 * Handshake fails when the exporter signature belongs to a different session (MITM
@@ -98,14 +108,21 @@ received within one block interval, decide with T3 relay data).
 **Interfaces:**
 * ✅ `StateView`/`StateWrite`, `Account`, `MemoryState`.
 * ✅ `apply_tx`, `BlockEnv`, `Receipt`, `TxError`, `gas`, `modules`.
+* ✅ (Wave 2, branch `wave2-t4-runtime`) `Journaled` undo-log state, `block::apply_block`
+  (receipts + receipts root, coinbase via `MinerPool::settle`, one vault `on_block`),
+  `genesis::apply_genesis`, `vault` (native module 5), `deposit`, `RotateKey { pop }`.
 
 **Work:**
-* JMT authenticated state over SHA3-256 (redb or RocksDB backend).
-* `apply_block` with receipts and the receipts root.
-* Storage deposits.
-* Session keys with scopes, caps, expiry and revocation.
+* JMT authenticated state over SHA3-256 (redb or RocksDB backend). **Open:** `MemoryState`
+  still uses the placeholder sorted-leaf Merkle root (now committing every field).
+* ✅ `apply_block` with receipts and the receipts root.
+* ✅ Storage deposits (`bbc_runtime::deposit`; payer pays growth, refunds go to the
+  recorded payer, capped by the signed `max_storage_deposit`; rate a proposal). **Open (R-B1-L1):** cold/warm read/write benchmarks on the
+  real backend with a ≥10 GB state, needs the JMT backend first.
+* Session keys with scopes, caps, expiry and revocation. **Open.**
 * Native modules: tokens (1), NFTs/items (2), channels (3), agents registry (4).
-* Coinbase handling.
+  **Open** (`Unsupported`); the vault is module 5 (✅).
+* ✅ Coinbase handling.
 * **Vault drip (R-FE-L1, head of security).** The vault carry drips per *credit call*, not
   per height. The runtime must call `on_block` **exactly once per block**, with a
   consecutive-height guard (reject or no-op a repeated, skipped or out-of-order height).
@@ -132,16 +149,47 @@ received within one block interval, decide with T3 relay data).
     an output. Contract value transfers (T5/T5b), native-module payouts, genesis
     allocations and any future account-creation path must reject it too. No RPC writes it.
   * Receipts: `base_fee_to_miner_pool` (deprecated serialized alias `base_fee_to_miner`,
-    R-FM-L1) means "credited to the miner pool". Flip `fee_split_live` to `true` only
-    once (1)–(4) run in block processing and the receipts come from the executor.
+    R-FM-L1) means "credited to the miner pool". `fee_split_live` is per-network: `true`
+    on regtest and the usual (regtest) mock once (1)–(4) run in block processing and the
+    receipts come from the executor; `false` on testnet and mainnet. A public multi-party
+    testnet must not flip it until the R-FM-M1 monitoring below is implemented.
   * Acceptance additions: over a random block stream (10^5), the state's pool account
     equals `MinerPool::balance()`; `pool + Σ vault inflow + Σ fees paid to miners = Σ
     fees in`; total native supply = Σ minted ≤ cap; a reorg to a competing branch
     reproduces the branch's pool balance bit-for-bit (the `reorg_pool_follows_chain_state`
     unit test at state level); a block whose coinbase claims its own base fee is rejected.
 
-**Must-fix (head of security, review of 5af7a67; not implemented here, `fee_split_live`
-stays false):**
+**Must-fix (head of security, review of 5af7a67). Implemented on `wave2-t4-runtime`,
+pending head-of-security review; `fee_split_live` was `false` until that review (now
+per-network: live on regtest/mock only):**
+- ✅ T4-1: tips are paid only through the coinbase (`apply_tx` never credits the miner).
+- ✅ T4-2: per-tx split credited to the pool and vault accounts; `Receipt::burned` removed.
+- ✅ T4-3: vault has its own tag `BBC/v1/vault`; both reserved addresses rejected
+  everywhere listed below (VM `transfer`/sub-call value → `INVALID`).
+- ✅ T4-4: pool record at `(miner_pool_address, "pool")`, validated `MinerPool::restore`,
+  checked against the pool account at the parent and the child of every block.
+- ✅ T4-5: `settle_coinbase` is `pub(crate)`.
+
+**Must-fix (head of security, review of 9e31795: PASS with must-fixes). Implemented on
+`wave2-t4-runtime`; head-of-security re-check of 18007ae: PASS, no new must-fix.
+`fee_split_live` is now per-network (`true` on mock/regtest, `false` on testnet/mainnet).
+A public multi-party testnet needs the R-FM-M1 monitoring implemented first:**
+- ✅ M-1: signed `TxBody.max_storage_deposit` caps what a tx may lock (signing domain
+  `BBC/v2/tx-sign`); above it the tx fails fee-paying (`StorageDepositLimit`). Receipts,
+  simulations and RPC fees show `storage_deposit_charged` / `storage_deposit_refunded`.
+- ✅ M-2: payer ledger per slot and per contract (`H("BBC/v1/deposit-ledger", contract)`);
+  refunds go to the recorded payer, never the freer (SPEC §7.1).
+- ✅ M-3: `apply_block` checks the env base fee against the parent record in state
+  (`BaseFeeMismatch`), plus height and vault delays; `BlockEnv::from_header` and
+  `check_header_commitments` bind execution to a validated header and parent.
+- ✅ L-1: state-dependent vault failures are included fee-paying failed txs
+  (`ExecFailure::Vault`); stateless malformed ops stay invalid.
+- ✅ L-2: vault delays come from `ChainParams` via `BlockEnv`.
+- ✅ L-3: documented: a second unstake restarts unbonding (SPEC §4.8.1).
+- ✅ L-4: contracts and reorgs in the `apply_block` fuzz target and the block-stream
+  proptest.
+
+Original text:
 - **T4-1:** count tips exactly once, either credited per tx and excluded from the coinbase cap, or paid only through the coinbase. Add a supply-conservation test across `apply_tx` plus settlement.
 - **T4-2:** `apply_tx` still debits `gas_used × base_fee` and credits it nowhere (`burned`, a Phase-1 placeholder). This directly contradicts "nothing is burned". The RPC `fee_split_live: false` flag stops receipts claiming otherwise. Do not launch or flip the flag until this is replaced by the per-tx split into the pool and the vault.
 - **T4-3:** extend the reserved-address rejection to the VM host `transfer` and sub-calls, `CallContract.value`, native-module payouts, genesis allocations and contract-address derivation. Give the vault address its own keyless tag. Add tests.

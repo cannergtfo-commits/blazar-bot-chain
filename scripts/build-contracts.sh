@@ -17,11 +17,19 @@ mkdir -p "$out"
 export RUSTFLAGS="-C link-arg=--max-memory=4194304"
 export RUSTC_WRAPPER="${root}/scripts/wasm-rustc-wrapper.sh"
 export BBC_BUILD_ROOT="${root}"
-export CARGO_TARGET_DIR="${root}/contracts/target"
+# Honour a caller's CARGO_TARGET_DIR (CI boxes keep targets off the source disk). The wasm
+# build gets its own sub-directory so its RUSTC_WRAPPER/RUSTFLAGS never invalidate the
+# host workspace's cache. The output bytes do not depend on this path (see above).
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  target="${CARGO_TARGET_DIR}/bbc-contracts-wasm"
+else
+  target="${root}/contracts/target"
+fi
+export CARGO_TARGET_DIR="${target}"
 (cd contracts && cargo build --quiet --release --locked --target wasm32v1-none)
 stale=0
 for n in token nft game; do
-  src="contracts/target/wasm32v1-none/release/bbc_example_${n}.wasm"
+  src="${target}/wasm32v1-none/release/bbc_example_${n}.wasm"
   dst="${out}/${n}.wasm"
   if [[ "${1:-}" == "--check" ]]; then
     if ! cmp -s "$src" "$dst"; then echo "STALE: $dst (run scripts/build-contracts.sh)"; stale=1; fi

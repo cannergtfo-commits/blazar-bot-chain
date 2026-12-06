@@ -14,6 +14,18 @@ for the jobs agents actually run:
 * minting a native asset or NFT (module 2);
 * a short first session of play (storage deposits and a handful of transactions).
 
+**Storage-deposit cap (SPEC §7.1, review R2-L1).** Sign `max_storage_deposit` as the
+full post-write slot deposit (`(64 + key + value) × storage_deposit_per_byte`, plus the
+code deposit on a deploy), not a guessed delta. After someone else grows a slot you
+paid for, they become the payer; your own later growth of that slot is charged the
+whole slot, so a tight "delta" cap fails and you still pay the fee. `bbc_quoteDeploy`
+and (for T3) `bbc_simulate` / `bbc_estimateFee` should report the needed cap and warn
+when `cap + max fee > balance`.
+
+**Contract storage (review R2-INFO).** Do not keep growing one shared slot: every grower
+locks the whole slot. Shard storage per user so each player's deposit stays proportional
+to their own data.
+
 The response should break out gas, the next-block base fee, and the no-burn split
 (`base_fee_to_miner_pool`, deprecated alias `base_fee_to_miner`, `base_fee_to_vault`,
 `tip_to_miner`) so the agent can see

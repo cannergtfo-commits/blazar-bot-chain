@@ -97,18 +97,7 @@ fn witness_scheme_games_rejected() {
 fn rotate_key_locks_out_old_key_and_cannot_be_replayed() {
     let (a, n) = (user(1), user(9));
     let mut s = funded(&[&a]);
-    let rot = sign(
-        &a,
-        &body(
-            a.addr,
-            0,
-            Action::RotateKey {
-                scheme: 1,
-                public_key: n.pk.clone(),
-            },
-        ),
-        true,
-    );
+    let rot = sign(&a, &body(a.addr, 0, rotate_to(&n, &a.addr, 1)), true);
     apply_tx(&mut s, &env(1), &rot).expect("rotate");
     assert_eq!(s.account(&a.addr).auth_key, Some((1, n.pk.clone())));
     // Old key, next nonce.
@@ -130,6 +119,48 @@ fn rotate_key_locks_out_old_key_and_cannot_be_replayed() {
 }
 
 #[test]
+fn rotate_without_valid_pop_rejected_without_side_effects() {
+    let (a, n, m) = (user(1), user(9), user(8));
+    let mut s = funded(&[&a]);
+    let bad_pops = [
+        Vec::new(),
+        rotation_pop(&m, &a.addr, 1), // signed by a different key
+        rotation_pop(&n, &a.addr, 2), // wrong epoch
+        rotation_pop(&n, &MINER, 1),  // wrong address
+        rotation_pop(&a, &a.addr, 1), // signed by the old key
+    ];
+    for pop in bad_pops {
+        let tx = sign(
+            &a,
+            &body(
+                a.addr,
+                0,
+                Action::RotateKey {
+                    scheme: 1,
+                    public_key: n.pk.clone(),
+                    pop,
+                },
+            ),
+            true,
+        );
+        rejected(&mut s, &tx, 1);
+    }
+    assert_eq!(s.account(&a.addr).auth_key, None);
+    // A PoP is not replayable after the epoch moved: rotate once, then rotating back to
+    // the same key with the epoch-1 proof fails.
+    apply_tx(
+        &mut s,
+        &env(1),
+        &sign(&a, &body(a.addr, 0, rotate_to(&n, &a.addr, 1)), true),
+    )
+    .expect("rotate");
+    let replay = sign(&n, &body(a.addr, 1, rotate_to(&m, &a.addr, 1)), false);
+    rejected(&mut s, &replay, 2);
+    let ok = sign(&n, &body(a.addr, 1, rotate_to(&m, &a.addr, 2)), false);
+    apply_tx(&mut s, &env(2), &ok).expect("epoch-2 rotation");
+}
+
+#[test]
 fn rotate_to_inactive_or_malformed_key_rejected_without_side_effects() {
     let a = user(1);
     let mut s = funded(&[&a]);
@@ -142,6 +173,7 @@ fn rotate_to_inactive_or_malformed_key_rejected_without_side_effects() {
                 Action::RotateKey {
                     scheme,
                     public_key: vec![1; len],
+                    pop: rotation_pop(&a, &a.addr, 1),
                 },
             ),
             true,

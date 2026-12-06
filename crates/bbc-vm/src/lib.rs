@@ -105,6 +105,10 @@ pub enum VmError {
     /// Not implemented in this phase.
     #[error("vm not implemented")]
     NotImplemented,
+    /// A transfer or call value named a protocol-reserved keyless address (miner pool or
+    /// holder vault, T4-3). Fatal for the frame: only consensus moves those funds.
+    #[error("reserved protocol address")]
+    ReservedAddress,
 }
 
 /// Checked gas meter. Never wraps; exhausting gas is an error, not a panic.

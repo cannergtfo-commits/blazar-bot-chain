@@ -38,6 +38,8 @@ pub fn transfer(
         max_fee_per_gas: fees.max_fee_per_gas,
         max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
         action: Action::Transfer { to, amount },
+        // A plain transfer never locks storage deposits.
+        max_storage_deposit: 0,
     }
 }
 

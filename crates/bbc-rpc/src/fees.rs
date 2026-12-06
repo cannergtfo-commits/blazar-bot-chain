@@ -14,6 +14,7 @@
 
 use crate::backend::Head;
 use bbc_consensus::fees::next_base_fee;
+use bbc_types::Network;
 use bbc_types::params::ChainParams;
 use serde::Serialize;
 
@@ -21,60 +22,25 @@ use serde::Serialize;
 /// only order txs within a block (the base fee is deterministic and not burned).
 pub const TIPS: [u128; 3] = [1_000_000_000, 2_000_000_000, 5_000_000_000];
 
-/// Miner share of every base fee (paid via the miner pool), as a fraction `NUM/DEN`.
-/// Matches `bbc_consensus::fees::{BASE_FEE_MINER_NUM, BASE_FEE_MINER_DEN}` on
-/// `wave1-crypto-consensus`.
-pub const BASE_FEE_MINER_NUM: u128 = 1;
-/// Denominator of [`BASE_FEE_MINER_NUM`].
-pub const BASE_FEE_MINER_DEN: u128 = 2;
-
-/// Whether the node's blocks actually pay the base fee out as the miner/vault split these
-/// fields describe. **`false` until T4** (block assembly and state execution wire the split
-/// per transaction): until then the figures are the *specified* disposition, a preview, not
-/// a ledger. Surfaced to agents as `fee_split_live` on receipts, simulations and estimates
-/// so nothing treats a preview number as settled.
+/// Whether receipts, simulations and fee estimates present the miner/vault split as
+/// settled on this network.
 ///
-/// TODO(T4): when `bbc_consensus::fees` (wave1-crypto-consensus) is merged, make
-/// [`split_base_fee`] a direct call to its `split_base_fee` and drop the local mirror;
-/// T4 splits **per tx**, so rounding is `floor(fee_i/2)` per transaction (not per block sum),
-/// and the receipts must then be produced by the executor, at which point flip this to
-/// `true`.
-pub const FEE_SPLIT_LIVE: bool = false;
-
-/// How a base-fee total is divided. `miner + vault == total` always.
+/// `true` only on [`Network::Regtest`]. The in-memory mock reports the same flag as the
+/// `ChainParams` it was built with (the usual mock is regtest, so it is live). `false` on
+/// [`Network::Testnet`] and [`Network::Mainnet`]. A public multi-party testnet must not
+/// flip this until the R-FM-M1 monitoring in SPEC §4.8.2 is implemented (top-staker share,
+/// miner/staker correlation, base fee vs utilisation, per-miner full-block share). Mainnet
+/// stays blocked by JMT persistence, the real-DB benchmark, native modules 1–4 and session
+/// keys.
 ///
-/// Field names and rounding match `bbc_consensus::fees::BaseFeeSplit` on
-/// `wave1-crypto-consensus` (this branch's `bbc-consensus` does not yet export it;
-/// after merge, [`split_base_fee`] should become a direct call to that function).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BaseFeeSplit {
-    /// Miner share, rounded **down**.
-    pub miner: u128,
-    /// Vault share: exactly the remainder, so no unit is ever lost or created.
-    pub vault: u128,
+/// The split itself is consensus code (`bbc_consensus::fees::split_base_fee`, re-exported
+/// here; no local mirror), applied **per transaction** by `bbc_runtime::apply_tx`, and
+/// receipts copy the executor's own figures ([`TxFees::from_receipt`]).
+pub fn fee_split_live(network: Network) -> bool {
+    matches!(network, Network::Regtest)
 }
 
-/// Split `gas_used × base_fee` (one tx or a block sum). Miner half is rounded down
-/// and the vault takes the remainder, so `miner + vault == total` with no rounding leak.
-pub fn split_base_fee(total: u128) -> BaseFeeSplit {
-    let miner = mul_div_floor(total, BASE_FEE_MINER_NUM, BASE_FEE_MINER_DEN);
-    BaseFeeSplit {
-        miner,
-        vault: total.saturating_sub(miner),
-    }
-}
-
-/// `floor(a * num / den)` for `num <= den`, without overflow.
-fn mul_div_floor(a: u128, num: u128, den: u128) -> u128 {
-    if den == 0 || num > den {
-        return 0;
-    }
-    let (Some(q), Some(r)) = (a.checked_div(den), a.checked_rem(den)) else {
-        return 0;
-    };
-    let frac = r.saturating_mul(num).checked_div(den).unwrap_or(0);
-    q.saturating_mul(num).saturating_add(frac)
-}
+pub use bbc_consensus::fees::{BaseFeeSplit, split_base_fee};
 
 /// JSON-facing fee disposition for one transaction (decimal strings, base units).
 /// Flattened onto receipts, simulations and (when a gas limit is given) fee estimates.
@@ -91,14 +57,20 @@ pub struct TxFees {
     pub base_fee_to_vault: String,
     /// Tip paid to the miner (100% of the effective tip).
     pub tip_to_miner: String,
-    /// `false` until T4: the split above is the specified disposition, not yet settled by
-    /// block execution (see [`FEE_SPLIT_LIVE`]).
+    /// Storage deposit this tx locked (gross, base units; M-1). Never more than the
+    /// signed `max_storage_deposit`. `"0"` for failed txs and fee estimates.
+    pub storage_deposit_charged: String,
+    /// Storage deposit this tx released (base units). Paid to each slot's original payer
+    /// (M-2), which need not be this tx's sender. `"0"` for failed txs.
+    pub storage_deposit_refunded: String,
+    /// See [`fee_split_live`]: `true` on regtest (and a mock built with regtest params);
+    /// `false` on testnet and mainnet until those networks are cleared to flip it.
     pub fee_split_live: bool,
 }
 
 impl TxFees {
-    /// Split `base_fee_total` and attach `tip`.
-    pub fn new(base_fee_total: u128, tip: u128) -> Self {
+    /// Split `base_fee_total` and attach `tip`. `network` selects [`fee_split_live`].
+    pub fn new(base_fee_total: u128, tip: u128, network: Network) -> Self {
         let s = split_base_fee(base_fee_total);
         let miner = s.miner.to_string();
         TxFees {
@@ -106,13 +78,30 @@ impl TxFees {
             base_fee_to_miner: miner,
             base_fee_to_vault: s.vault.to_string(),
             tip_to_miner: tip.to_string(),
-            fee_split_live: FEE_SPLIT_LIVE,
+            storage_deposit_charged: "0".into(),
+            storage_deposit_refunded: "0".into(),
+            fee_split_live: fee_split_live(network),
+        }
+    }
+
+    /// Exactly what the executor moved for one transaction (receipt fields are copied,
+    /// not recomputed, so the API can never disagree with the state deltas).
+    pub fn from_receipt(r: &bbc_runtime::Receipt, network: Network) -> Self {
+        let miner = r.base_fee_to_miner_pool.to_string();
+        TxFees {
+            base_fee_to_miner_pool: miner.clone(),
+            base_fee_to_miner: miner,
+            base_fee_to_vault: r.base_fee_to_vault.to_string(),
+            tip_to_miner: r.tip.to_string(),
+            storage_deposit_charged: r.storage_deposit_charged.to_string(),
+            storage_deposit_refunded: r.storage_deposit_refunded.to_string(),
+            fee_split_live: fee_split_live(network),
         }
     }
 
     /// Zero fees (invalid / failed simulation).
-    pub fn zero() -> Self {
-        Self::new(0, 0)
+    pub fn zero(network: Network) -> Self {
+        Self::new(0, 0, network)
     }
 }
 
@@ -149,7 +138,11 @@ pub struct FeeEstimate {
     /// Suggested normal tip total (`gas_limit × tip_normal`), paid 100% to the miner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tip_to_miner: Option<String>,
-    /// `false` until T4 (see [`FEE_SPLIT_LIVE`]): the split fields are a preview.
+    /// Storage deposit per byte stored (base units). A tx locks
+    /// `bytes × storage_deposit_per_byte` for every byte it adds (slot overhead included)
+    /// and must sign `max_storage_deposit` at least that high or it fails (fee-paying).
+    pub storage_deposit_per_byte: String,
+    /// See [`fee_split_live`]: while `false` the split fields are a preview.
     pub fee_split_live: bool,
 }
 
@@ -162,6 +155,7 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         let fees = TxFees::new(
             u128::from(g).saturating_mul(base),
             u128::from(g).saturating_mul(normal),
+            params.network,
         );
         (
             fees.base_fee_to_miner_pool,
@@ -182,7 +176,8 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         base_fee_to_miner: split.as_ref().map(|s| s.0.clone()),
         base_fee_to_vault: split.as_ref().map(|s| s.1.clone()),
         tip_to_miner: split.as_ref().map(|s| s.2.clone()),
-        fee_split_live: FEE_SPLIT_LIVE,
+        storage_deposit_per_byte: bbc_runtime::deposit::PER_BYTE.to_string(),
+        fee_split_live: fee_split_live(params.network),
     }
 }
 
@@ -239,12 +234,14 @@ mod tests {
 
     #[test]
     fn serializes_canonical_pool_field_and_deprecated_alias() {
-        let fees = TxFees::new(7, 3);
+        let fees = TxFees::new(7, 3, Network::Mainnet);
         let v = serde_json::to_value(&fees).unwrap();
         assert_eq!(v["base_fee_to_miner_pool"], "3");
         assert_eq!(v["base_fee_to_miner"], "3");
         assert_eq!(v["base_fee_to_vault"], "4");
         assert!(v.get("fee_split_live") == Some(&serde_json::json!(false)));
+        assert_eq!(v["storage_deposit_charged"], "0");
+        assert_eq!(v["storage_deposit_refunded"], "0");
         let est = estimate(
             &ChainParams::regtest(),
             &Head {
@@ -259,6 +256,33 @@ mod tests {
         let ev = serde_json::to_value(&est).unwrap();
         assert_eq!(ev["base_fee_to_miner_pool"], ev["base_fee_to_miner"]);
         assert!(ev["base_fee_to_miner_pool"].is_string());
+        assert_eq!(
+            ev["storage_deposit_per_byte"],
+            bbc_runtime::deposit::PER_BYTE.to_string()
+        );
+        assert!(est.fee_split_live);
+    }
+
+    #[test]
+    fn fee_split_live_is_true_only_on_regtest() {
+        assert!(fee_split_live(Network::Regtest));
+        assert!(!fee_split_live(Network::Testnet));
+        assert!(!fee_split_live(Network::Mainnet));
+        let head = Head {
+            height: 1,
+            id: Hash32::ZERO,
+            base_fee: 8_000_000_000,
+            gas_used: 0,
+            timestamp: 0,
+        };
+        assert!(estimate(&ChainParams::regtest(), &head, Some(21_000)).fee_split_live);
+        assert!(!estimate(&ChainParams::testnet(), &head, Some(21_000)).fee_split_live);
+        assert!(!estimate(&ChainParams::mainnet(), &head, Some(21_000)).fee_split_live);
+        assert!(TxFees::new(2, 0, Network::Regtest).fee_split_live);
+        assert!(!TxFees::new(2, 0, Network::Testnet).fee_split_live);
+        assert!(!TxFees::new(2, 0, Network::Mainnet).fee_split_live);
+        assert!(TxFees::zero(Network::Regtest).fee_split_live);
+        assert!(!TxFees::zero(Network::Mainnet).fee_split_live);
     }
 
     #[test]
