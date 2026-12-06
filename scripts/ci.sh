@@ -23,6 +23,10 @@ step "clippy";  cargo clippy --workspace --all-targets --all-features -- -D warn
 step "build";   cargo build --workspace --all-features
 step "test";    cargo test --workspace --all-features
 step "no unsafe outside allow-list"; scripts/check-unsafe.sh
+# Required: 10^4 ML-DSA differential cases vs libcrux (security gate B). Release mode,
+# because debug builds of the crypto crates are ~7x slower; ~40 s.
+step "ML-DSA differential 10^4 (release)"
+BBC_DIFF_CASES=10000 cargo test --release --locked -p bbc-crypto --all-features --test mldsa_conformance
 
 if [[ "${1:-}" != "--quick" ]]; then
   if command -v cargo-deny >/dev/null; then

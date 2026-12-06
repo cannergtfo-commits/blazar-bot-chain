@@ -1,7 +1,14 @@
 # Mirrors scripts/ci.sh. Not active until the repo is pushed.
 # Actions pinned by commit SHA and tools by exact version (security review R27-L6).
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    tags: ['v*']
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
 permissions:
   contents: read
 jobs:
@@ -24,8 +31,19 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master @ 2026-12-06
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-05   # keep equal to FUZZ_NIGHTLY in scripts/tool-versions.sh
       - run: |
           source scripts/tool-versions.sh
           cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
       - run: scripts/fuzz-smoke.sh 60
+  # Release CI: the long ML-DSA differential (10^5 cases vs libcrux). Runs on version tags,
+  # weekly, and by hand. The required 10^4 run is part of scripts/ci.sh on every push.
+  release-differential:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master @ 2026-12-06
+        with:
+          toolchain: "1.100.1"
+      - run: cargo test --release --locked -p bbc-crypto --all-features --test mldsa_conformance -- --include-ignored

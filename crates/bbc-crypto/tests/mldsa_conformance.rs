@@ -207,8 +207,10 @@ fn differential_case(rng: &mut Rng) {
     }
 }
 
-/// 10^3 keys x (sign + 5 verifies) by default; set BBC_DIFF_CASES for more (CI nightly
-/// runs 10^4; the ignored test below runs 10^5).
+/// 10^3 keys x (sign + 5 verifies) in the debug `cargo test` (debug builds of the crypto
+/// crates are ~7x slower). `scripts/ci.sh` additionally runs **10^4 as a required step in
+/// release mode** (`BBC_DIFF_CASES=10000`, ~40 s); the ignored test below runs 10^5 in
+/// release CI.
 #[test]
 fn differential_vs_libcrux() {
     let n: u64 = std::env::var("BBC_DIFF_CASES")
@@ -218,6 +220,24 @@ fn differential_vs_libcrux() {
     let mut rng = Rng(0xBBC0_0001);
     for _ in 0..n {
         differential_case(&mut rng);
+    }
+}
+
+/// I-FE-2: the production (hedged) `bbc-crypto` signer's output must verify under the
+/// independent implementation too, not only the deterministic internal path.
+#[cfg(feature = "signing")]
+#[test]
+fn hedged_bbc_crypto_signatures_verify_under_libcrux() {
+    use bbc_crypto::sig::signing::MlDsa65Keypair;
+    let mut rng = Rng(0xBBC0_0004);
+    for _ in 0..200 {
+        let seed: [u8; 32] = arr(&rng.bytes(32));
+        let kp = MlDsa65Keypair::from_seed(&seed);
+        let ml = rng.below(200);
+        let msg = rng.bytes(ml);
+        let sig = kp.sign(&msg, b"BBC/v1/tx").unwrap();
+        let vk = lc::MLDSA65VerificationKey::new(arr(&kp.public_key()));
+        assert!(lc::verify(&vk, &msg, b"BBC/v1/tx", &lc::MLDSA65Signature::new(arr(&sig))).is_ok());
     }
 }
 
