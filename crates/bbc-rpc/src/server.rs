@@ -386,7 +386,7 @@ pub fn http_status(e: &RpcError) -> StatusCode {
         errors::NOT_FOUND | errors::METHOD_NOT_FOUND => StatusCode::NOT_FOUND,
         errors::RATE_LIMITED => StatusCode::TOO_MANY_REQUESTS,
         errors::WRITES_DISABLED => StatusCode::FORBIDDEN,
-        errors::UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
+        errors::UNAVAILABLE | errors::BUSY => StatusCode::SERVICE_UNAVAILABLE,
         errors::TX_REJECTED => StatusCode::UNPROCESSABLE_ENTITY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }

@@ -8,6 +8,7 @@ use bbc_types::{Address, Hash32, Network, SignedTx};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A JSON-RPC error object. Messages are static: no internal details ever leak.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,11 +51,63 @@ impl RpcError {
 }
 
 /// Dispatcher configuration.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiConfig {
     /// Accept `Kind::Write` methods (relaying signed txs / work).
     /// Off by default, same as MCP write tools: operators must opt in.
     pub allow_writes: bool,
+    /// Max contract-executing calls (`bbc_simulate`, `bbc_call`) running at once across all
+    /// transports sharing one [`Api`]. When full, further calls fail at once with
+    /// [`errors::BUSY`] (never queued): VM memory is bounded per execution, so this bounds
+    /// the node's total simulation memory (default 8 × 32 MiB budget = 256 MiB worst case).
+    pub max_concurrent_simulations: usize,
+}
+
+/// Default for [`ApiConfig::max_concurrent_simulations`].
+pub const DEFAULT_MAX_CONCURRENT_SIMULATIONS: usize = 8;
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        ApiConfig {
+            allow_writes: false,
+            max_concurrent_simulations: DEFAULT_MAX_CONCURRENT_SIMULATIONS,
+        }
+    }
+}
+
+/// Non-blocking counting limiter: `try_acquire` either takes a slot or fails immediately.
+#[derive(Debug)]
+struct SlotLimiter {
+    in_flight: AtomicUsize,
+    max: usize,
+}
+
+struct Slot<'a>(&'a SlotLimiter);
+
+impl SlotLimiter {
+    fn try_acquire(&self) -> Option<Slot<'_>> {
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Slot(self)),
+                Err(now) => cur = now,
+            }
+        }
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Who is calling (decided by the transport).
@@ -71,6 +124,7 @@ pub struct Api {
     cfg: ApiConfig,
     network: Network,
     block_gas_limit: u64,
+    sims: Arc<SlotLimiter>,
 }
 
 impl std::fmt::Debug for Api {
@@ -192,7 +246,19 @@ impl Api {
             cfg,
             network: params.network,
             block_gas_limit: params.block_gas_limit,
+            sims: Arc::new(SlotLimiter {
+                in_flight: AtomicUsize::new(0),
+                max: cfg.max_concurrent_simulations,
+            }),
         }
+    }
+
+    /// Take a simulation slot or fail with [`errors::BUSY`].
+    fn sim_slot(&self) -> Result<Slot<'_>, RpcError> {
+        self.sims.try_acquire().ok_or(RpcError::new(
+            errors::BUSY,
+            "simulation capacity reached; retry shortly",
+        ))
     }
 
     /// Configuration.
@@ -320,6 +386,7 @@ impl Api {
             }
             "bbc_simulate" => {
                 let tx = self.tx(&p)?;
+                let _slot = self.sim_slot()?;
                 to_json(&b.simulate(&tx))
             }
             "bbc_call" => {
@@ -347,6 +414,7 @@ impl Api {
                     Some((_, v)) => parse_u64("gas_limit", v)?.min(self.block_gas_limit),
                     None => self.block_gas_limit,
                 };
+                let _slot = self.sim_slot()?;
                 to_json(&b.call(&addr, entry, &args, gas).map_err(backend_err)?)
             }
             "bbc_sendRawTransaction" => {

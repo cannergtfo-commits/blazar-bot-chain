@@ -44,6 +44,10 @@ fn error_table() -> Vec<(i32, &'static str)> {
             "backend unavailable or mempool full; retry later",
         ),
         (
+            errors::BUSY,
+            "too many simulations/calls in flight (HTTP 503); retry after a short delay",
+        ),
+        (
             errors::TX_REJECTED,
             "transaction rejected; data.reason is a stable name (BadNonce, FeeTooLow, ...)",
         ),
@@ -251,6 +255,12 @@ pub fn agent_md() -> String {
     let _ = writeln!(
         s,
         "- `bbc_call` gas is capped at the block gas limit; list pages at 100 items."
+    );
+    let _ = writeln!(
+        s,
+        "- At most {} contract executions (`bbc_simulate` + `bbc_call`) run at once per node; extra calls are not queued and fail with HTTP 503 / code {} (`BUSY`): wait a moment and retry.",
+        crate::api::DEFAULT_MAX_CONCURRENT_SIMULATIONS,
+        errors::BUSY
     );
     let _ = writeln!(
         s,

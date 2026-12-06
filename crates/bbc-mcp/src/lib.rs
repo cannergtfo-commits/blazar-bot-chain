@@ -150,7 +150,10 @@ impl McpServer {
     /// New server. `allow_writes` exposes and enables write tools (default: off).
     pub fn new(backend: Arc<dyn StateBackend>, allow_writes: bool) -> Self {
         McpServer {
-            api: Api::new(backend, ApiConfig { allow_writes }),
+            api: Api::new(backend, ApiConfig {
+                allow_writes,
+                ..ApiConfig::default()
+            }),
             tools: tools(allow_writes),
         }
     }

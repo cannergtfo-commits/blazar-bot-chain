@@ -288,6 +288,8 @@ pub mod errors {
     pub const WRITES_DISABLED: i32 = -32006;
     /// Backend temporarily unavailable.
     pub const UNAVAILABLE: i32 = -32007;
+    /// Too many contract executions in flight (`bbc_simulate` / `bbc_call`); retry shortly.
+    pub const BUSY: i32 = -32008;
     /// Transaction rejected (data carries a machine-readable reason, e.g. `BadNonce`).
     pub const TX_REJECTED: i32 = -32010;
 }

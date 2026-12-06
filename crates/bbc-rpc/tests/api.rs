@@ -89,6 +89,7 @@ fn api(b: &Arc<MockBackend>, writes: bool) -> Api {
         b.clone(),
         ApiConfig {
             allow_writes: writes,
+            ..ApiConfig::default()
         },
     )
 }
@@ -640,5 +641,156 @@ async fn loopback_rejects_rebound_host() {
     assert_eq!(
         send(&public, get(Some("node.example:8645"))).await.0,
         StatusCode::OK
+    );
+}
+
+// ------------------------------------------------------------ simulation concurrency cap
+
+/// Backend whose `simulate` parks until released, to hold simulation slots open.
+struct Gated {
+    inner: Arc<MockBackend>,
+    entered: std::sync::atomic::AtomicUsize,
+    release: std::sync::atomic::AtomicBool,
+}
+
+impl StateBackend for Gated {
+    fn params(&self) -> ChainParams {
+        self.inner.params()
+    }
+    fn chain_info(&self) -> bbc_rpc::backend::ChainInfo {
+        self.inner.chain_info()
+    }
+    fn head(&self) -> bbc_rpc::backend::Head {
+        self.inner.head()
+    }
+    fn block(
+        &self,
+        r: bbc_rpc::backend::BlockRef,
+    ) -> Result<bbc_rpc::backend::BlockInfo, bbc_rpc::backend::BackendError> {
+        self.inner.block(r)
+    }
+    fn transaction(
+        &self,
+        t: &bbc_types::Hash32,
+    ) -> Result<bbc_rpc::backend::TxInfo, bbc_rpc::backend::BackendError> {
+        self.inner.transaction(t)
+    }
+    fn receipt(
+        &self,
+        t: &bbc_types::Hash32,
+    ) -> Result<bbc_rpc::backend::ReceiptInfo, bbc_rpc::backend::BackendError> {
+        self.inner.receipt(t)
+    }
+    fn account(&self, a: &Address) -> bbc_rpc::backend::AccountInfo {
+        self.inner.account(a)
+    }
+    fn holdings(
+        &self,
+        a: &Address,
+        c: Option<&str>,
+        l: usize,
+    ) -> Result<bbc_rpc::backend::HoldingsPage, bbc_rpc::backend::BackendError> {
+        self.inner.holdings(a, c, l)
+    }
+    fn simulate(&self, tx: &SignedTx) -> bbc_rpc::backend::Simulation {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.entered.fetch_add(1, SeqCst);
+        while !self.release.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.inner.simulate(tx)
+    }
+    fn call(
+        &self,
+        c: &Address,
+        e: &str,
+        a: &[u8],
+        g: u64,
+    ) -> Result<bbc_rpc::backend::CallResult, bbc_rpc::backend::BackendError> {
+        self.inner.call(c, e, a, g)
+    }
+    fn submit(&self, tx: &SignedTx) -> Result<bbc_types::Hash32, bbc_rpc::backend::BackendError> {
+        self.inner.submit(tx)
+    }
+    fn work(&self, p: &Address) -> Result<bbc_rpc::backend::Work, bbc_rpc::backend::BackendError> {
+        self.inner.work(p)
+    }
+    fn submit_work(
+        &self,
+        t: &bbc_types::Hash32,
+        n: u64,
+        m: &bbc_types::Hash32,
+    ) -> Result<bbc_rpc::backend::WorkResult, bbc_rpc::backend::BackendError> {
+        self.inner.submit_work(t, n, m)
+    }
+    fn peers(&self) -> Vec<String> {
+        self.inner.peers()
+    }
+}
+
+#[test]
+fn simulate_concurrency_is_capped_with_a_typed_busy_error() {
+    use std::sync::atomic::Ordering::SeqCst;
+    assert_eq!(ApiConfig::default().max_concurrent_simulations, 8);
+    let (b, alice, bob) = setup();
+    let gated = Arc::new(Gated {
+        inner: b.clone(),
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    let a = Api::new(
+        gated.clone(),
+        ApiConfig {
+            max_concurrent_simulations: 2,
+            ..ApiConfig::default()
+        },
+    );
+    let tx = transfer(&b, &alice, &bob, 0, 1, true);
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"bbc_simulate","params":[hex_tx(&tx)]});
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (a, body) = (a.clone(), body.clone());
+        held.push(std::thread::spawn(move || rpc(&a, body)));
+    }
+    while gated.entered.load(SeqCst) < 2 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // Full: the third call fails immediately (does not queue, does not enter the backend).
+    let r = rpc(&a, body.clone());
+    assert_eq!(r["error"]["code"], errors::BUSY, "{r}");
+    assert_eq!(gated.entered.load(SeqCst), 2);
+    // Cheap reads are unaffected.
+    assert!(
+        rpc(&a, json!({"jsonrpc":"2.0","id":2,"method":"bbc_chainInfo"}))["result"].is_object()
+    );
+    // Release: both held calls succeed and the slots come back (even after errors).
+    gated.release.store(true, SeqCst);
+    for h in held {
+        assert_eq!(h.join().unwrap()["result"]["ok"], true);
+    }
+    assert_eq!(rpc(&a, body)["result"]["ok"], true, "slot released");
+}
+
+#[tokio::test]
+async fn busy_maps_to_http_503() {
+    let (b, alice, bob) = setup();
+    let cfg = ServerConfig {
+        api: ApiConfig {
+            max_concurrent_simulations: 0,
+            ..ApiConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    let app = http_app(&b, &cfg, "127.0.0.1:8645", "127.0.0.1:1");
+    let tx = transfer(&b, &alice, &bob, 0, 1, true);
+    let req = Request::post("/v1/simulate")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"tx": hex_tx(&tx)}).to_string()))
+        .unwrap();
+    let (st, body) = send(&app, req).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        body.to_string().contains(&errors::BUSY.to_string()),
+        "{body}"
     );
 }
