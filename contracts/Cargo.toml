@@ -1,0 +1,38 @@
+# Contract (guest) workspace. Builds to `wasm32v1-none` (WebAssembly 1.0 + mutable
+# globals: no floats needed, no bulk-memory/reference-types emitted). Not part of the node
+# workspace: guest code runs inside the VM sandbox. See README.md.
+[workspace]
+resolver = "3"
+members = ["bbc-contract-env", "examples/token", "examples/nft", "examples/game"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+bbc-contract-sdk = { path = "../crates/bbc-contract-sdk" }
+bbc-contract-env = { path = "bbc-contract-env" }
+
+[workspace.lints.rust]
+# Denied everywhere; the only exception is the audited FFI shim in bbc-contract-env.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+overflow-checks = true

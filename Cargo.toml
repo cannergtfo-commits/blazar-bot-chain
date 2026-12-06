@@ -22,6 +22,8 @@ bbc-runtime = { path = "crates/bbc-runtime" }
 bbc-mempool = { path = "crates/bbc-mempool" }
 bbc-p2p = { path = "crates/bbc-p2p" }
 bbc-rpc = { path = "crates/bbc-rpc" }
+bbc-vm = { path = "crates/bbc-vm" }
+bbc-contract-sdk = { path = "crates/bbc-contract-sdk", default-features = false }
 
 # external crates: keep this list short; every addition needs a line in docs/DEPENDENCIES.md
 sha3 = { version = "=0.12.0", default-features = false }
@@ -31,6 +33,22 @@ bech32 = { version = "=0.12.0", default-features = false, features = ["alloc"] }
 ruint = { version = "=1.21.1", default-features = false }
 thiserror = { version = "2", default-features = false }
 proptest = "1"
+
+# T5 VM. wasmi is pinned EXACTLY: its fuel schedule is consensus-critical.
+# portable-dispatch: loop dispatch, so native stack use never depends on LLVM performing
+# sibling-call optimisation (the tail-call backend overflows the host stack in debug builds).
+wasmi = { version = "=2.0.5", default-features = false, features = ["std", "validate", "prefer-btree-collections", "portable-dispatch"] }
+wasmparser = { version = "=0.228.0", default-features = false, features = ["std", "validate", "features"] }
+wat = "1"
+
+# T7 agent API
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "io-std"] }
+tower = { version = "0.5", default-features = false, features = ["limit", "timeout", "util"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+hex = { version = "0.4", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

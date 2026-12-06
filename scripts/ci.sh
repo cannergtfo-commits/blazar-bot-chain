@@ -27,6 +27,11 @@ step "no unsafe outside allow-list"; scripts/check-unsafe.sh
 # because debug builds of the crypto crates are ~7x slower; ~40 s.
 step "ML-DSA differential 10^4 (release)"
 BBC_DIFF_CASES=10000 cargo test --release --locked -p bbc-crypto --all-features --test mldsa_conformance
+step "contracts workspace (guest wasm)"
+( cd contracts && cargo fmt --all -- --check \
+    && cargo clippy --workspace --all-targets --locked -- -D warnings \
+    && cargo test --workspace --locked )
+step "contract fixtures reproducible"; scripts/build-contracts.sh --check
 
 if [[ "${1:-}" != "--quick" ]]; then
   if command -v cargo-deny >/dev/null; then

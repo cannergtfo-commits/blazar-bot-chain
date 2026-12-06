@@ -11,6 +11,10 @@ commits to — is:
    reject rather than "try their best".
 3. Keep consensus code free of `unsafe`, floating point, and silent integer wrap
    (workspace lints: `unsafe_code = forbid`, `arithmetic_side_effects = deny`).
+   The one sanctioned exception is guest-side: `contracts/bbc-contract-env` declares the
+   VM host imports (`unsafe extern` with `safe fn` items) and the `export!` macro emits
+   `#[unsafe(no_mangle)]`. That code runs only inside the VM sandbox; `scripts/check-unsafe.sh`
+   fails on any other `unsafe` under `contracts/`.
 4. Require independent review (head-of-security agent) per track before merge, then a
    professional external audit before any mainnet with real value.
 5. Run fuzzing, property tests and an adversarial testnet continuously.

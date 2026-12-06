@@ -1,28 +1,76 @@
 //! # bbc-rpc
 //!
-//! Agent/bot API catalog (track T7). One method table drives JSON-RPC 2.0, the REST
-//! mapping, the generated OpenRPC/OpenAPI documents and the MCP tool list, so the
-//! machine-readable docs can never drift from the implementation.
+//! Agent/bot API (track T7). One method table ([`METHODS`]) drives JSON-RPC 2.0, the REST
+//! mapping, the generated OpenRPC/OpenAPI/`llms.txt`/`agent.md` documents and the MCP tool
+//! list (`bbc-mcp`), so the machine-readable docs can never drift from the implementation.
 //!
 //! Rules for every method:
 //! * read methods are side-effect free and safe to retry;
+//! * write methods (`bbc_sendRawTransaction`, `bbc_submitWork`) are **off by default**
+//!   (same as MCP write tools); operators opt in with [`api::ApiConfig::allow_writes`];
 //! * `bbc_sendRawTransaction` is idempotent (txid is deterministic; resending the same
 //!   bytes returns the same id, never a second spend);
 //! * the node never holds user keys: transactions arrive already signed;
 //! * stable numeric error codes, no internal paths or stack traces in errors;
-//! * rate limited per client (token bucket), admin methods only on localhost + auth token.
+//! * rate limited per client (token bucket with per-method cost weights); request bodies,
+//!   batches and every list are size-capped; admin methods only on a loopback listener,
+//!   from a loopback peer, with a token.
+//!
+//! The server talks to chain state only through [`backend::StateBackend`]. Track T4 plugs
+//! the real node in there; [`mock::MockBackend`] is an in-memory implementation that runs
+//! the real runtime (`bbc_runtime::apply_tx`) and VM on sandbox copies.
 
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
+
+pub mod api;
+pub mod backend;
+pub mod docs;
+pub mod fees;
+pub mod jsonrpc;
+pub mod mock;
+pub mod ratelimit;
+pub mod rest;
+pub mod server;
 
 /// Method classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Pure read.
     Read,
-    /// Broadcasts a signed transaction.
+    /// Broadcasts a signed transaction or a mining result.
     Write,
     /// Node-local administration (disabled on public interfaces).
     Admin,
+}
+
+/// Parameter types (each maps to one JSON Schema).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamType {
+    /// bech32m address (`bbc1...` / `tbbc1...` / `rbbc1...`).
+    Address,
+    /// 32-byte hash as 64 lowercase hex chars.
+    Hash,
+    /// Hex-encoded bytes (no `0x` prefix).
+    Hex,
+    /// Block id (64 hex) or height (integer).
+    BlockRef,
+    /// Non-negative integer.
+    U64,
+    /// Short ASCII string.
+    Str,
+}
+
+/// One method parameter.
+#[derive(Clone, Copy, Debug)]
+pub struct Param {
+    /// Name (named params / REST path or query / MCP argument).
+    pub name: &'static str,
+    /// Type.
+    pub ty: ParamType,
+    /// Required?
+    pub required: bool,
+    /// Description.
+    pub description: &'static str,
 }
 
 /// One API method.
@@ -30,13 +78,28 @@ pub enum Kind {
 pub struct Method {
     /// JSON-RPC method name.
     pub name: &'static str,
-    /// REST route (`METHOD /path`).
+    /// REST route (`METHOD /path`), `{name}` segments are path params.
     pub rest: &'static str,
     /// Classification.
     pub kind: Kind,
     /// One-line description (used in OpenRPC and MCP tool descriptions).
     pub summary: &'static str,
+    /// Parameters, in positional order.
+    pub params: &'static [Param],
+    /// Rate-limit cost weight (tokens per call).
+    pub cost: u32,
 }
+
+const fn p(name: &'static str, ty: ParamType, required: bool, description: &'static str) -> Param {
+    Param {
+        name,
+        ty,
+        required,
+        description,
+    }
+}
+
+use ParamType as T;
 
 /// The method table.
 pub const METHODS: &[Method] = &[
@@ -45,107 +108,190 @@ pub const METHODS: &[Method] = &[
         rest: "GET /v1/chain",
         kind: Kind::Read,
         summary: "Chain id, genesis id, network, best height, ticker, decimals, protocol params.",
+        params: &[],
+        cost: 1,
     },
     Method {
         name: "bbc_getBlock",
         rest: "GET /v1/blocks/{id_or_height}",
         kind: Kind::Read,
         summary: "Block header and tx ids by id or height.",
+        params: &[p(
+            "id_or_height",
+            T::BlockRef,
+            true,
+            "Block id (64 hex) or height.",
+        )],
+        cost: 1,
     },
     Method {
         name: "bbc_getTransaction",
         rest: "GET /v1/txs/{txid}",
         kind: Kind::Read,
         summary: "Transaction, inclusion height and confirmations.",
+        params: &[p("txid", T::Hash, true, "Transaction id.")],
+        cost: 1,
     },
     Method {
         name: "bbc_getReceipt",
         rest: "GET /v1/txs/{txid}/receipt",
         kind: Kind::Read,
-        summary: "Execution receipt: status, gas used, fee burned, tip, events.",
+        summary: "Execution receipt: status, gas used, base_fee_to_miner, base_fee_to_vault, tip_to_miner, events.",
+        params: &[p("txid", T::Hash, true, "Transaction id.")],
+        cost: 1,
     },
     Method {
         name: "bbc_getAccount",
         rest: "GET /v1/accounts/{address}",
         kind: Kind::Read,
         summary: "Balance, next nonce, registered key scheme, storage deposit.",
+        params: &[p("address", T::Address, true, "Account address.")],
+        cost: 1,
     },
     Method {
         name: "bbc_getBalance",
         rest: "GET /v1/accounts/{address}/balance",
         kind: Kind::Read,
         summary: "Native BBC balance in base units and as a decimal string.",
+        params: &[p("address", T::Address, true, "Account address.")],
+        cost: 1,
     },
     Method {
         name: "bbc_getTokenBalances",
         rest: "GET /v1/accounts/{address}/tokens",
         kind: Kind::Read,
         summary: "Native token and NFT holdings (paginated).",
+        params: &[
+            p("address", T::Address, true, "Account address."),
+            p(
+                "cursor",
+                T::Str,
+                false,
+                "Opaque cursor from the previous page.",
+            ),
+            p("limit", T::U64, false, "Page size, 1..=100 (default 50)."),
+        ],
+        cost: 2,
     },
     Method {
         name: "bbc_estimateFee",
         rest: "GET /v1/fees",
         kind: Kind::Read,
-        summary: "Exact next-block base fee plus suggested tips; deterministic from the head header.",
+        summary: "Exact next-block base fee plus suggested tips and the no-burn 50/50 miner/vault split of gas_limit × base fee; deterministic from the head header.",
+        params: &[p(
+            "gas_limit",
+            T::U64,
+            false,
+            "Optional gas limit to price a whole tx.",
+        )],
+        cost: 1,
     },
     Method {
         name: "bbc_simulate",
         rest: "POST /v1/simulate",
         kind: Kind::Read,
-        summary: "Dry-run an unsigned or signed tx against head state: gas used, events, state diff, error.",
+        summary: "Dry-run a signed tx against head state: gas used, base_fee_to_miner / base_fee_to_vault / tip_to_miner, state diff, typed error. Never broadcasts.",
+        params: &[p(
+            "tx",
+            T::Hex,
+            true,
+            "Canonically encoded signed tx (hex).",
+        )],
+        cost: 10,
     },
     Method {
         name: "bbc_call",
         rest: "POST /v1/contracts/{address}/call",
         kind: Kind::Read,
-        summary: "Read-only contract view call.",
+        summary: "Read-only contract view call (writes are discarded).",
+        params: &[
+            p("address", T::Address, true, "Contract address."),
+            p("entry", T::Str, true, "Exported entry point."),
+            p("args", T::Hex, false, "Arguments (hex)."),
+            p(
+                "gas_limit",
+                T::U64,
+                false,
+                "Gas cap (default and max: block gas limit).",
+            ),
+        ],
+        cost: 10,
     },
     Method {
         name: "bbc_sendRawTransaction",
         rest: "POST /v1/txs",
         kind: Kind::Write,
-        summary: "Submit a signed, canonically encoded tx (hex). Idempotent; returns txid.",
+        summary: "Submit a signed, canonically encoded tx (hex). Idempotent; returns txid. Off by default (allow_writes).",
+        params: &[p(
+            "tx",
+            T::Hex,
+            true,
+            "Canonically encoded signed tx (hex).",
+        )],
+        cost: 5,
     },
     Method {
         name: "bbc_getWork",
         rest: "GET /v1/mining/work",
         kind: Kind::Read,
         summary: "Mining template: pow pre-image hash, height (epoch), target, for a payout address.",
+        params: &[p("address", T::Address, true, "Payout address.")],
+        cost: 2,
     },
     Method {
         name: "bbc_submitWork",
         rest: "POST /v1/mining/submit",
         kind: Kind::Write,
-        summary: "Submit nonce + mix for a template; returns accepted/stale/invalid.",
+        summary: "Submit nonce + mix for a template; returns accepted/stale/invalid. Off by default (allow_writes).",
+        params: &[
+            p("template", T::Hash, true, "Template id from bbc_getWork."),
+            p("nonce", T::U64, true, "Nonce."),
+            p("mix", T::Hash, true, "Mix hash."),
+        ],
+        cost: 2,
     },
     Method {
         name: "bbc_subscribe",
         rest: "GET /v1/events (SSE)",
         kind: Kind::Read,
-        summary: "Stream new heads, txs for an address, contract events.",
+        summary: "Stream new heads as server-sent events (REST/SSE only).",
+        params: &[],
+        cost: 5,
     },
     Method {
         name: "admin_peers",
         rest: "GET /admin/peers",
         kind: Kind::Admin,
-        summary: "Connected peers (localhost + token only).",
+        summary: "Connected peers (loopback listener + loopback peer + token only).",
+        params: &[],
+        cost: 1,
     },
 ];
 
 /// Stable JSON-RPC error codes.
 pub mod errors {
+    /// Body is not valid JSON.
+    pub const PARSE_ERROR: i32 = -32700;
     /// Malformed request.
     pub const INVALID_REQUEST: i32 = -32600;
     /// Unknown method.
     pub const METHOD_NOT_FOUND: i32 = -32601;
     /// Bad params.
     pub const INVALID_PARAMS: i32 = -32602;
-    /// Rate limited (retry after the `retry_after_ms` in error data).
-    pub const RATE_LIMITED: i32 = -32005;
-    /// Transaction rejected (data carries a machine-readable reason, e.g. `BadNonce`).
-    pub const TX_REJECTED: i32 = -32010;
+    /// Internal error (no details are ever returned).
+    pub const INTERNAL: i32 = -32603;
     /// Not found.
     pub const NOT_FOUND: i32 = -32004;
+    /// Rate limited (retry after the `retry_after_ms` in error data).
+    pub const RATE_LIMITED: i32 = -32005;
+    /// Write methods are disabled on this endpoint.
+    pub const WRITES_DISABLED: i32 = -32006;
+    /// Backend temporarily unavailable.
+    pub const UNAVAILABLE: i32 = -32007;
+    /// Too many contract executions in flight (`bbc_simulate` / `bbc_call`); retry shortly.
+    pub const BUSY: i32 = -32008;
+    /// Transaction rejected (data carries a machine-readable reason, e.g. `BadNonce`).
+    pub const TX_REJECTED: i32 = -32010;
 }
 
 /// Look up a method by name.
@@ -165,6 +311,11 @@ mod tests {
             assert!(seen.insert(m.name), "duplicate {}", m.name);
             assert!(m.name.starts_with("bbc_") || m.name.starts_with("admin_"));
             assert_eq!(m.name.starts_with("admin_"), m.kind == Kind::Admin);
+            assert!(m.cost >= 1);
+            let mut names = HashSet::new();
+            for p in m.params {
+                assert!(names.insert(p.name));
+            }
         }
         assert!(method("bbc_simulate").is_some());
     }

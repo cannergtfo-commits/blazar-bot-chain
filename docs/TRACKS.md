@@ -173,6 +173,8 @@ received within one block interval, decide with T3 relay data).
 * Token-bucket rate limits with cost weights.
 * `bbc_simulate` on the real runtime with a sandbox state.
 * MCP server (stdio and streamable HTTP).
+* Future: `bbc_quoteDeploy` and an optional x402 bridge so agents can mine (or pay)
+  the BBC they will spend on deploys and mints — see [AGENT-FUEL.md](AGENT-FUEL.md).
 
 **Acceptance:**
 * Generated docs list exactly the `METHODS` set.

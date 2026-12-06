@@ -526,6 +526,7 @@ asset logic. The EVM's tooling advantage is real, but its signature-based patter
 existing EVM wallets cannot sign. An **optional revm "EVM island"** can be added later,
 with `ecrecover` disabled and an ML-DSA precompile (decision D4). wasmtime stays an
 option if benchmarks show wasmi is too slow, and only after a dedicated JIT-risk review.
+The concrete v1 ABI, module rules and gas schedule are in [docs/VM-ABI.md](docs/VM-ABI.md).
 
 ### 5.2 Protocol-native modules (audited once, used by everyone)
 Most token and NFT exploits come from each project re-implementing the same logic:
