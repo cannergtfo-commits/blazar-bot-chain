@@ -60,8 +60,9 @@ pub mod sign {
         genesis_id: &Hash32,
         include_pk: bool,
     ) -> Result<SignedTx, CryptoError> {
-        let msg = body.signing_message(genesis_id);
-        let signature = kp.sign_deterministic(msg.as_bytes(), contexts::TX)?;
+        // Hedged (randomized) signing, scheme id bound into the message (R27-L5).
+        let msg = body.signing_message_for(genesis_id, SigScheme::MlDsa65.id());
+        let signature = kp.sign(msg.as_bytes(), contexts::TX)?;
         Ok(SignedTx {
             body,
             witness: Witness {

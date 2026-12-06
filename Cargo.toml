@@ -24,11 +24,11 @@ bbc-p2p = { path = "crates/bbc-p2p" }
 bbc-rpc = { path = "crates/bbc-rpc" }
 
 # external crates: keep this list short; every addition needs a line in docs/DEPENDENCIES.md
-sha3 = { version = "0.12", default-features = false }
+sha3 = { version = "=0.12.0", default-features = false }
 keccak = { version = "=0.2.2", default-features = false }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
-bech32 = { version = "0.12", default-features = false, features = ["alloc"] }
-ruint = { version = "1.21", default-features = false }
+bech32 = { version = "=0.12.0", default-features = false, features = ["alloc"] }
+ruint = { version = "=1.21.1", default-features = false }
 thiserror = { version = "2", default-features = false }
 proptest = "1"
 

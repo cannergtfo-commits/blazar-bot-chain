@@ -210,16 +210,25 @@ impl TxBody {
         tagged_hash(tags::TX_ID, &[&self.to_canonical_bytes()])
     }
 
-    /// The 32-byte message that is signed (with FIPS 204 context `BBC/v1/tx`).
-    pub fn signing_message(&self, genesis_id: &Hash32) -> Hash32 {
+    /// The 32-byte message signed by a witness of scheme `scheme_id` (FIPS 204 context
+    /// `BBC/v1/tx`): `H("BBC/v1/tx-sign", chain_id ‖ genesis_id ‖ scheme_id ‖ txid)`.
+    /// Binding the scheme id (security review R27-L5) means a signature can never be
+    /// re-interpreted under another scheme once a second scheme or session keys exist.
+    pub fn signing_message_for(&self, genesis_id: &Hash32, scheme_id: u8) -> Hash32 {
         tagged_hash(
             tags::TX_SIGN,
             &[
                 &self.chain_id.to_le_bytes(),
                 genesis_id.as_bytes(),
+                &[scheme_id],
                 self.txid().as_bytes(),
             ],
         )
+    }
+
+    /// [`Self::signing_message_for`] with ML-DSA-65 (the only active scheme).
+    pub fn signing_message(&self, genesis_id: &Hash32) -> Hash32 {
+        self.signing_message_for(genesis_id, SigScheme::MlDsa65.id())
     }
 }
 
@@ -304,7 +313,10 @@ pub enum AuthError {
 }
 
 impl SignedTx {
-    /// Witness-inclusive id (used in the block tx Merkle root).
+    /// Witness-inclusive id: hash over body **and** witness (scheme, optional public key,
+    /// signature). Used in the block tx Merkle root, and the key T3/T7 must use for
+    /// relay announcements, getdata and reject caches (security review R27-M2), since
+    /// many byte strings with different witnesses share one [`TxBody::txid`].
     pub fn wtxid(&self) -> Hash32 {
         tagged_hash(tags::TX_WITNESS, &[&self.to_canonical_bytes()])
     }
@@ -333,7 +345,7 @@ impl SignedTx {
         if self.witness.scheme != scheme.id() {
             return Err(AuthError::SchemeMismatch);
         }
-        let msg = self.body.signing_message(genesis_id);
+        let msg = self.body.signing_message_for(genesis_id, scheme.id());
         verify_signature(
             scheme,
             pk,
@@ -400,6 +412,31 @@ mod tests {
         assert!(
             tx.verify_with_key(0xBBC0_0003, &Hash32([1; 32]), SigScheme::MlDsa65, &pk)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn signing_message_binds_scheme_id() {
+        let kp = MlDsa65Keypair::from_seed(&[3; 32]);
+        let g = Hash32([1; 32]);
+        let tx = signed(&kp, &g);
+        assert_ne!(
+            tx.body.signing_message_for(&g, 1),
+            tx.body.signing_message_for(&g, 2)
+        );
+        // A signature over the scheme-2 message does not verify as a scheme-1 witness.
+        let mut bad = tx.clone();
+        bad.witness.signature = kp
+            .sign_deterministic(tx.body.signing_message_for(&g, 2).as_bytes(), contexts::TX)
+            .unwrap();
+        let pk = kp.public_key();
+        assert!(
+            bad.verify_with_key(tx.body.chain_id, &g, SigScheme::MlDsa65, &pk)
+                .is_err()
+        );
+        assert!(
+            tx.verify_with_key(tx.body.chain_id, &g, SigScheme::MlDsa65, &pk)
+                .is_ok()
         );
     }
 

@@ -3,8 +3,8 @@
 //! Order matters for DoS resistance: cheap structural checks first, PoW before anything
 //! that touches state, full block execution last (in the node/runtime).
 
-use crate::difficulty::{AsertAnchor, next_target};
-use crate::fees::next_base_fee;
+use crate::difficulty::{AsertAnchor, try_next_target};
+use crate::fees::try_next_base_fee;
 use bbc_pow::{PowAlgorithm, PowError};
 use bbc_types::BlockHeader;
 use bbc_types::header::HEADER_VERSION;
@@ -46,6 +46,12 @@ pub enum HeaderError {
     /// Proof of work failed.
     #[error("pow: {0}")]
     Pow(#[from] PowError),
+    /// The PoW verifier passed in is not the one the chain params mandate.
+    #[error("pow verifier does not match chain params")]
+    PowMismatch,
+    /// Difficulty or base-fee computation failed (impossible params or overflow).
+    #[error("consensus arithmetic failed")]
+    ConsensusMath,
 }
 
 /// Median of the last `mtp_window` timestamps (caller passes them, newest last).
@@ -77,6 +83,11 @@ pub fn validate_header(
     now: u64,
     pow: &dyn PowAlgorithm,
 ) -> Result<(), HeaderError> {
+    // R27-L1: the verifier must be the one these params mandate (no dev work on
+    // mainnet/testnet, no ProgPoW with other tuning), whatever the caller passed in.
+    if !pow.binds_to(params) {
+        return Err(HeaderError::PowMismatch);
+    }
     if header.version != HEADER_VERSION {
         return Err(HeaderError::Version);
     }
@@ -105,18 +116,22 @@ pub fn validate_header(
     if header.timestamp > now.saturating_add(params.max_future_drift_secs) {
         return Err(HeaderError::TimeTooNew);
     }
-    let expected = next_target(
+    // R27-L2: a failed computation rejects the header; it never means "easiest".
+    let expected = try_next_target(
         anchor,
         parent.height,
         parent.timestamp,
         params.target_block_time_secs,
         params.asert_half_life_secs,
         params.pow_limit,
-    );
+    )
+    .ok_or(HeaderError::ConsensusMath)?;
     if header.target != expected {
         return Err(HeaderError::Target);
     }
-    if header.base_fee != next_base_fee(params, parent.base_fee, parent.gas_used) {
+    let base_fee = try_next_base_fee(params, parent.base_fee, parent.gas_used)
+        .ok_or(HeaderError::ConsensusMath)?;
+    if header.base_fee != base_fee {
         return Err(HeaderError::BaseFee);
     }
     if header.gas_limit != params.block_gas_limit || header.gas_used > header.gas_limit {
@@ -129,9 +144,19 @@ pub fn validate_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::difficulty::next_target;
+    use crate::fees::next_base_fee;
     use bbc_crypto::Hash32;
     use bbc_pow::{DevSha3, search};
     use bbc_types::U256;
+
+    fn anchor(g: &BlockHeader, _p: &ChainParams) -> AsertAnchor {
+        AsertAnchor {
+            height: 0,
+            parent_time: g.timestamp - 30,
+            target: g.target,
+        }
+    }
 
     fn genesis(p: &ChainParams) -> BlockHeader {
         BlockHeader {
@@ -229,5 +254,40 @@ mod tests {
     fn mtp() {
         assert_eq!(median_time_past(&[5, 1, 9]), Some(5));
         assert_eq!(median_time_past(&[]), None);
+    }
+
+    #[test]
+    fn verifier_must_match_params() {
+        // R27-L1: DevSha3 handed in with mainnet params is rejected before anything else.
+        let mut p = ChainParams::mainnet();
+        p.pow_limit = U256::MAX >> 1;
+        let g = genesis(&p);
+        let a = anchor(&g, &p);
+        let h = child(&p, &a, &g);
+        assert_eq!(
+            validate_header(&p, &a, &g, &h, &[g.timestamp], h.timestamp, &DevSha3),
+            Err(HeaderError::PowMismatch)
+        );
+    }
+
+    #[test]
+    fn math_failure_rejects() {
+        // R27-L2: impossible params reject instead of falling back.
+        let p = ChainParams::regtest();
+        let g = genesis(&p);
+        let a = anchor(&g, &p);
+        let h = child(&p, &a, &g);
+        let mut bad = p.clone();
+        bad.base_fee_change_denominator = 0;
+        assert_eq!(
+            validate_header(&bad, &a, &g, &h, &[g.timestamp], h.timestamp, &DevSha3),
+            Err(HeaderError::ConsensusMath)
+        );
+        let mut bad = p.clone();
+        bad.asert_half_life_secs = 0;
+        assert_eq!(
+            validate_header(&bad, &a, &g, &h, &[g.timestamp], h.timestamp, &DevSha3),
+            Err(HeaderError::ConsensusMath)
+        );
     }
 }

@@ -21,10 +21,35 @@ pub struct AsertAnchor {
     pub target: U256,
 }
 
-/// Target for the block after `parent` (height `parent_height`, time `parent_time`).
-///
-/// Always returns a value in `1..=pow_limit`; never panics. `half_life_secs` and
-/// `spacing_secs` must be non-zero (enforced: zero falls back to `pow_limit`).
+/// **Consensus entry point.** Target for the block after `parent` (height
+/// `parent_height`, time `parent_time`), or `None` if the computation is impossible
+/// (zero spacing/half-life, zero anchor target, parent below the anchor, or an internal
+/// overflow). Consensus rejects the header on `None` (security review R27-L2): an error
+/// never turns into the easiest difficulty. Results are always in `1..=pow_limit`.
+pub fn try_next_target(
+    anchor: &AsertAnchor,
+    parent_height: u64,
+    parent_time: u64,
+    spacing_secs: u64,
+    half_life_secs: u64,
+    pow_limit: U256,
+) -> Option<U256> {
+    if pow_limit.is_zero() {
+        return None;
+    }
+    compute(
+        anchor,
+        parent_height,
+        parent_time,
+        spacing_secs,
+        half_life_secs,
+        pow_limit,
+    )
+}
+
+/// Convenience wrapper for miners, tools and tests: like [`try_next_target`], but on
+/// failure returns the **hardest** target (1), which no honest block can meet, never
+/// `pow_limit`. Consensus code must call [`try_next_target`] and reject on `None`.
 pub fn next_target(
     anchor: &AsertAnchor,
     parent_height: u64,
@@ -41,7 +66,7 @@ pub fn next_target(
         half_life_secs,
         pow_limit,
     )
-    .unwrap_or(pow_limit)
+    .unwrap_or(U256::from(1u8))
 }
 
 fn compute(
@@ -107,11 +132,14 @@ pub fn asert_raw(
             t.wrapping_shr(s)
         };
     } else {
+        // Left shift that would exceed 256 significant bits is certainly above any
+        // pow_limit: clamp (BCH semantics) without relying on `checked_shl` overflow
+        // flags (RUSTSEC-2026-0220 affected them in older `ruint`).
         let s = usize::try_from(net_shift).ok()?;
-        t = match t.checked_shl(s) {
-            Some(v) => v,
-            None => return Some(pow_limit),
-        };
+        if t.bit_len().saturating_add(s) > 256 {
+            return Some(pow_limit);
+        }
+        t = t.wrapping_shl(s);
     }
     let limit = U512::from(pow_limit);
     if t > limit {
@@ -192,7 +220,7 @@ mod tests {
         let t = next_target(&a, 1_000_000, 0, T, HL, limit());
         assert!(t >= U256::from(1u8));
         // zero params fail safe
-        assert_eq!(next_target(&a, 1, 1, 0, HL, limit()), limit());
+        assert_eq!(next_target(&a, 1, 1, 0, HL, limit()), U256::from(1u8)); // R27-L2: hardest, not easiest
     }
 
     #[test]
@@ -201,6 +229,29 @@ mod tests {
             work_from_target(U256::from(1u8) << 100) > work_from_target(U256::from(1u8) << 101)
         );
         assert_eq!(work_from_target(U256::MAX), U256::from(1u8));
+    }
+
+    #[test]
+    fn failures_reject_instead_of_easiest() {
+        let a = anchor();
+        // Zero spacing / half-life / anchor target, parent below anchor: None.
+        assert_eq!(try_next_target(&a, 10, 0, 0, HL, limit()), None);
+        assert_eq!(try_next_target(&a, 10, 0, T, 0, limit()), None);
+        let z = AsertAnchor {
+            target: U256::ZERO,
+            ..a
+        };
+        assert_eq!(try_next_target(&z, 10, 0, T, HL, limit()), None);
+        let high = AsertAnchor { height: 100, ..a };
+        assert_eq!(try_next_target(&high, 10, 0, T, HL, limit()), None);
+        assert_eq!(try_next_target(&a, 10, 0, T, HL, U256::ZERO), None);
+        // The convenience wrapper falls back to the HARDEST target, never pow_limit.
+        assert_eq!(next_target(&a, 10, 0, 0, HL, limit()), U256::from(1u8));
+        // Clamping (not a failure) still reaches pow_limit for very late blocks.
+        assert_eq!(
+            try_next_target(&a, 1, u64::MAX, T, HL, limit()),
+            Some(limit())
+        );
     }
 
     #[test]

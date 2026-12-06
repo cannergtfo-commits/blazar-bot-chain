@@ -7,7 +7,11 @@ all-features = true
 # explicitly ignored here with a reason and an expiry note.
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+  # See .cargo/audit.toml: unmaintained proc-macro reached only via the test-only
+  # libcrux-ml-dsa dev-dependency (differential oracle). Added 2026-12-06 (T1).
+  { id = "RUSTSEC-2026-0173", reason = "dev-only proc-macro via libcrux-ml-dsa test oracle" },
+]
 
 [licenses]
 version = 2

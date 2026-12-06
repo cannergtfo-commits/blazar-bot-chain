@@ -5,7 +5,7 @@ use bbc_consensus::emission::{block_reward, total_issued};
 use bbc_consensus::fees::next_base_fee;
 use bbc_consensus::validate::{HeaderError, validate_header};
 use bbc_crypto::Hash32;
-use bbc_pow::{DevSha3, PowError, search, verifier_for};
+use bbc_pow::{DevSha3, search, verifier_for};
 use bbc_types::header::HEADER_VERSION;
 use bbc_types::{BASE_UNITS_PER_BBC, BlockHeader, ChainParams, U256};
 use proptest::prelude::*;
@@ -129,15 +129,16 @@ fn no_header_validates_off_regtest_in_phase1() {
         h.timestamp = g.timestamp + T;
         h.target = next_target(&a, 0, g.timestamp, T, p.asert_half_life_secs, p.pow_limit);
         let r = validate_header(&p, &a, &g, &h, &[g.timestamp], h.timestamp, pow.as_ref());
-        assert_eq!(r, Err(HeaderError::Pow(PowError::NotImplemented)));
+        // ProgPoW is now real (T2): the header carries no valid work, so it is rejected by
+        // the PoW check (was `NotImplemented` while ProgPoW was a stub).
+        assert!(matches!(r, Err(HeaderError::Pow(_))), "{r:?}");
     }
 }
 
-/// GAP R27-L1 (review-27d0059.md): `validate_header` trusts the caller-supplied PoW
-/// verifier instead of deriving it from `params.pow`, so a node wiring mistake could
-/// validate mainnet headers with dev SHA3 work. Desired: rejected.
+/// R27-L1 (review-27d0059.md), fixed on wave1-crypto-consensus: `validate_header` now
+/// checks `pow.binds_to(params)`, so dev SHA3 work handed in with mainnet params is
+/// rejected (`HeaderError::PowMismatch`). Was an ignored GAP test.
 #[test]
-#[ignore = "GAP R27-L1: validate_header does not bind the verifier to params.pow"]
 fn dev_pow_cannot_validate_mainnet_headers_even_if_passed_in() {
     let mut p = ChainParams::mainnet();
     p.pow_limit = U256::MAX >> 1; // make dev-PoW search instant; network stays Mainnet

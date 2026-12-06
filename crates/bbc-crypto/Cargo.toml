@@ -22,16 +22,16 @@ thiserror.workspace = true
 zeroize = { version = "1.8", default-features = false, features = ["derive", "alloc"] }
 subtle = { version = "2.6", default-features = false }
 getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
-argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"], optional = true }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"], optional = true }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
 # Same crates as the optional `signing` / `keystore` deps, so unit tests build without features.
 getrandom = { version = "0.4", features = ["sys_rng"] }
 ml-dsa = { workspace = true, features = ["getrandom"] }
-argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 # Differential reference for ML-DSA-65 (formally verified arithmetic/NTT/serialisation).
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 

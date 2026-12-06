@@ -5,11 +5,23 @@
 
 use bbc_types::params::ChainParams;
 
-/// Base fee for the child of a block with `parent_base_fee` and `parent_gas_used`.
+/// **Consensus entry point.** Base fee for the child of a block with `parent_base_fee`
+/// and `parent_gas_used`, or `None` on impossible parameters (zero gas target or change
+/// denominator) or overflow. Consensus rejects the header on `None` (security review
+/// R27-L2) instead of silently keeping the parent's fee. Never below `min_base_fee`.
+pub fn try_next_base_fee(
+    params: &ChainParams,
+    parent_base_fee: u128,
+    parent_gas_used: u64,
+) -> Option<u128> {
+    compute(params, parent_base_fee, parent_gas_used).map(|f| f.max(params.min_base_fee))
+}
+
+/// Convenience wrapper for wallets and tools: [`try_next_base_fee`], falling back to
+/// `u128::MAX` (a fee nobody can pay, so a block built on it is invalid anyway) rather
+/// than to the parent's fee. Consensus code must call [`try_next_base_fee`].
 pub fn next_base_fee(params: &ChainParams, parent_base_fee: u128, parent_gas_used: u64) -> u128 {
-    compute(params, parent_base_fee, parent_gas_used)
-        .unwrap_or(parent_base_fee)
-        .max(params.min_base_fee)
+    try_next_base_fee(params, parent_base_fee, parent_gas_used).unwrap_or(u128::MAX)
 }
 
 fn compute(params: &ChainParams, base: u128, used: u64) -> Option<u128> {
@@ -28,7 +40,7 @@ fn compute(params: &ChainParams, base: u128, used: u64) -> Option<u128> {
             .checked_div(target)?
             .checked_div(denom)?
             .max(1);
-        Some(base.saturating_add(delta))
+        base.checked_add(delta)
     } else {
         let delta = base
             .checked_mul(target.checked_sub(used)?)?

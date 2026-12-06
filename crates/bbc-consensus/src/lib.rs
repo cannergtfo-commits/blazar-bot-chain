@@ -16,7 +16,7 @@ pub mod validate;
 pub mod vault;
 
 pub use coinbase::{BlockFees, CoinbaseSettlement, settle_coinbase};
-pub use difficulty::{AsertAnchor, asert_raw, next_target, work_from_target};
+pub use difficulty::{AsertAnchor, asert_raw, next_target, try_next_target, work_from_target};
 pub use emission::block_reward;
-pub use fees::{BaseFeeSplit, next_base_fee, split_base_fee};
+pub use fees::{BaseFeeSplit, next_base_fee, split_base_fee, try_next_base_fee};
 pub use validate::{HeaderError, validate_header};

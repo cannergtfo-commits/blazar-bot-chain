@@ -1,0 +1,9 @@
+# cargo-audit configuration. Every ignore needs a reason and a review trigger.
+[advisories]
+ignore = [
+  # proc-macro-error2 (unmaintained, no vulnerability). Pulled only by hax-lib-macros, a
+  # build-time proc-macro of libcrux-ml-dsa, which is a TEST-ONLY dev-dependency of
+  # bbc-crypto (differential ML-DSA oracle, R27-M1). Never linked into node/miner/wallet
+  # binaries. Revisit when libcrux drops it or on any libcrux bump. Added 2026-12-06 (T1).
+  "RUSTSEC-2026-0173",
+]

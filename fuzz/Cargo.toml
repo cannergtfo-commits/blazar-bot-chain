@@ -18,6 +18,8 @@ bbc-pow = { path = "../crates/bbc-pow" }
 bbc-state = { path = "../crates/bbc-state" }
 bbc-runtime = { path = "../crates/bbc-runtime" }
 bbc-mempool = { path = "../crates/bbc-mempool" }
+# Added by T1 (wave1-crypto-consensus) for verify_sig_differential.
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 
 [[bin]]
 name = "decode_tx"
@@ -76,5 +78,18 @@ doc = false
 [[bin]]
 name = "mempool"
 path = "fuzz_targets/mempool.rs"
+test = false
+doc = false
+
+# Added by T1/T2 (wave1-crypto-consensus).
+[[bin]]
+name = "verify_sig_differential"
+path = "fuzz_targets/verify_sig_differential.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "verify_header_pow"
+path = "fuzz_targets/verify_header_pow.rs"
 test = false
 doc = false
