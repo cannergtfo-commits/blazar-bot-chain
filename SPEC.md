@@ -110,23 +110,38 @@ The honest limits:
 * Signatures use the FIPS 204 **context string** (`BBC/v1/tx`, `BBC/v1/p2p-handshake`,
   `BBC/v1/channel-state`), so a signature made for one purpose cannot be reused for
   another.
-* Signed message = `H("BBC/v1/tx-sign", chain_id ‖ genesis_id ‖ txid)`. Binding the
-  genesis id as well as the chain id stops replay on forks that keep the chain id.
+* Signed message = `H("BBC/v1/tx-sign", chain_id ‖ genesis_id ‖ scheme_id ‖ txid)`.
+  Binding the genesis id as well as the chain id stops replay on forks that keep the
+  chain id; binding the witness `scheme_id` (security review R27-L5) stops a signature
+  being re-read under another scheme once a second scheme or session keys exist.
 * **Malleability:** ML-DSA signing is randomized (hedged), so one body has many valid
   signatures. The **txid hashes only the body**, and the witness has a separate `wtxid`
   that goes into the block Merkle root. The SegWit lesson applies: nothing keys on
   signature bytes.
-* Implementation: RustCrypto `ml-dsa` (pure Rust, `no_std`, no `unsafe` in our tree).
-  Assurance plan (T1):
-  1. NIST ACVP / KAT vectors in CI.
-  2. Differential tests against a second independent implementation (`libcrux-ml-dsa`,
-     whose ML-KEM sibling is formally verified, or `aws-lc-rs`, which comes from a
-     FIPS-validated module) on random and edge inputs.
-  3. Fuzzing the decode paths.
-  4. A pinned exact version, upgraded only through review.
+* Implementation: RustCrypto `ml-dsa` **pinned `=0.1.2`** (pure Rust, `no_std`, no
+  `unsafe` in our tree). **Audit gap (flagged):** no ML-DSA crate is both audited and fits
+  our constraints. `aws-lc-rs` is FIPS-validated but only exposes pure ML-DSA with an
+  *empty* context (we need context strings), needs a C toolchain and carries the OpenSSL
+  license; `libcrux-ml-dsa` is partly formally verified (arithmetic, NTT, serialisation)
+  but pre-1.0 and had verify bugs fixed in 0.0.8/0.0.9 (RUSTSEC-2026-0076/0077,
+  0125/0126). RustCrypto `ml-dsa` has never been independently audited. We therefore
+  rely on layered testing and an external audit before mainnet. Assurance (T1, done):
+  1. NIST ACVP ML-DSA-65 vectors in CI: keyGen (25), sigGen (60: external/pure with
+     context and internal, deterministic and hedged), sigVer (30, 24 negative), all pass.
+  2. Differential tests against `libcrux-ml-dsa =0.0.12` (portable backend, after the
+     advisories above; test-only dev-dependency): byte-identical keys and signatures and
+     identical accept/reject on valid and mutated inputs (10^3 cases per CI run, 10^4 run
+     for Wave 1, 10^5 in an ignored test), plus the `verify_sig_differential` fuzz target.
+  3. 10^4 random/mutated invalid signatures never panic; fuzzing of the verify path.
+  4. Exact pins for `ml-dsa`, `sha3`, `keccak`, `bech32`, `ruint`; upgrades only through
+     review.
 * The node only **verifies**. Signing lives in the SDK and wallet behind the `signing`
-  feature. Production signing is hedged (randomized), as FIPS 204 recommends; the
-  deterministic mode is for tests only.
+  feature. Production signing is hedged (randomized, OS CSPRNG), as FIPS 204 recommends;
+  the deterministic mode is for tests and vectors only. Seeds are held in a zeroizing,
+  non-`Debug`, constant-time-compared `SecretSeed`; wallets store them in an encrypted
+  keystore (`keystore` feature): Argon2id (default 256 MiB, 3 passes) + XChaCha20-Poly1305
+  with the header as associated data, one error for wrong-password and tamper, bounded
+  KDF parameters on open.
 
 ### 3.3 Addresses
 * `address = H("BBC/v1/address", scheme_id ‖ public_key)`, **32 bytes**. Ethereum uses 20
@@ -137,7 +152,13 @@ The honest limits:
   bech32, mixed case, the wrong network and the wrong length.
 * **Key rotation:** an account's key can be replaced (`Action::RotateKey`) while the
   address stays the same. This covers compromised keys and future scheme migration
-  ("crypto agility").
+  ("crypto agility"). Rules (`bbc-crypto::keys`): the new key's scheme must be active and
+  its length exact; rotating to the same key is rejected; the rotation is authorised by
+  the current key (the tx signature) **and** carries a proof of possession by the new key
+  over `H("BBC/v1/key-rotation", chain_id ‖ genesis_id ‖ address ‖ new_key_epoch ‖
+  scheme_id ‖ new_pk)` with context `BBC/v1/key-rotation`; `key_epoch` increments by one
+  per rotation so old proofs cannot roll an account back. The PoP stops a typo bricking
+  an account (review I-4). Adding the PoP field to `RotateKey` is T4's encoding change.
 * A public key is **revealed on first spend** and stored in state, so later transactions
   omit it and save about 1.9 KB each. Unspent addresses expose only a hash.
 
@@ -187,34 +208,71 @@ orders of magnitude lower. Block size, gas limit and per-byte gas are tuned on t
 ### 4.1 Algorithm choice
 | Option | GPU-friendly | ASIC status | Maturity | Verdict |
 |---|---|---|---|---|
-| **ProgPoW 0.9.4** | Yes, designed to use the whole GPU (memory, cache, math) | No mass-market ASICs for KawPow (ProgPoW core) after 5+ years on Ravencoin | Spec (EIP-1057 lineage), reference code, public test vectors; the 2019 "light-evaluation" bypass was fixed in 0.9.3 | **Chosen** |
+| **ProgPoW 0.9.4** | Yes, designed to use the whole GPU (memory, cache, math) | No mass-market ASICs for KawPow (ProgPoW core) after 5+ years on Ravencoin | Spec (EIP-1057 lineage), reference code, public test vectors; the 2019 light-evaluation bypass (Kik) was fixed in **0.9.4** (512 DAG parents + `hash_init ‖ digest` final pass); 0.9.3 changed the period and op counts | **Chosen** |
 | RandomX | No (CPU-only by design) | CPU | Very mature (Monero) | Fails the GPU requirement |
 | Ethash/Etchash | Yes | ASICs exist | Mature | ASIC-dominated |
 | Autolykos v2 | Yes | Mostly GPU | Smaller review base | Runner-up |
 | Equihash, kHeavyHash, SHA-256d, Scrypt | — | ASICs exist | — | ASIC-dominated |
 | New custom hash | ? | ? | Unreviewed | **Rejected**: novel PoW is a top risk |
 
-**Chain-specific parameters:** the epoch length is 15,000 blocks (about 5.2 days at 30 s)
-and the epoch seed is domain-tagged `BBC/v1/progpow-epoch-seed`. That gives BBC its own
-DAG schedule. The ProgPoW core is left exactly as specified, so published test vectors
-still validate our implementation. The DAG starts at about 1 GB and grows about 8 MB per
-epoch, which takes roughly 13 years to reach 8 GB, so an RTX 2070 Super (8 GB) stays
-viable for a long time.
+**Chain-specific parameters:** BBC runs the unmodified ProgPoW 0.9.4 *algorithm* with
+its own *parameters* (`ChainParams::progpow`, §4.1.1) and a domain-tagged epoch seed
+`BBC/v1/progpow-epoch-seed`. The implementation reproduces all eight published 0.9.4
+`progPowHash` vectors (and the primitive vectors) with the reference parameters, and our
+own generated vectors pin the BBC parameters.
+
+**Conformance note (reviewer flag):** the 0.9.4 README prose, its CUDA kernel, the
+upstream `ethash.h` (256 parents on master) and the published vectors do not fully agree.
+We follow the **vectors** (512 parents, `hash_init ‖ digest` final pass, seed =
+`hash_init[1]<<32 | hash_init[0]`, no Keccak padding words), the only externally checkable
+definition; GPU kernels must match these vectors, not the README pseudocode.
+
+#### 4.1.1 BBC-specific ProgPoW parameters (PROPOSED, flagged for review)
+Rented hashpower is the main launch risk. Quantus (a post-quantum PoW chain) saw
+difficulty rise ~3,100x in its first 40 hours as rented rigs arrived; Nember forked
+KawPow with its own parameters (fixed 2.5 GB DAG, changed counts) so NiceHash KawPow rigs
+cannot simply point at it. A different epoch seed alone needs only a one-line miner
+patch, so BBC also changes the program shape and DAG size:
+
+| Param | ProgPoW 0.9.4 ref | KawPow | **BBC proposal** | Why |
+|---|---|---|---|---|
+| Epoch length | 30,000 | 7,500 | **15,000** (~5.2 d) | Similar wall-clock to Ethash at 30 s blocks |
+| `PROGPOW_PERIOD` | 10 | 3 | **4** (~2 min) | Same wall-clock program lifetime as reference (10 x 13 s); shorter period raises FPGA/ASIC precompile cost |
+| `CNT_DAG` | 64 | 64 | **64** | Sets DAG bandwidth per hash, the memory-hard core; unchanged |
+| `CNT_CACHE` | 11 | 11 | **12** | Different program shape: reference/KawPow kernels give wrong hashes |
+| `CNT_MATH` | 18 | 18 | **20** | Same; +11% math keeps Turing/RDNA compute-to-bandwidth balance close |
+| LANES / REGS / DAG_LOADS / cache | 16 / 32 / 4 / 16 KiB | same | **same** | Shape warp layout, registers, shared memory; changing them is a kernel redesign |
+| DAG init / growth | 1 GiB / 8 MiB per epoch | Ethash growth on RVN's epochs | **3 GiB / 4 MiB per epoch** | A DAG size and schedule no rental-market chain uses, so stock miner builds don't fit; slow growth (~280 MiB/year) for 8 GB cards |
+| Light cache | 16 MiB / 128 KiB | | **48 MiB / 64 KiB** (1/64 of DAG) | Verifier memory: 3 cached epochs ≈ 150 MiB |
+| Epoch cap | | | **2047** | ~58 years; beyond it headers fail closed |
+
+*Consumer cards:* an RTX 2070 Super (8 GB) keeps the DAG plus driver headroom (DAG < 7.5
+GiB) for ≥ 1,100 epochs, about 15 years (unit-tested). 4 GB cards are excluded from
+launch (3 GiB DAG + overhead); 6 GB cards last ~6 years. Hashrate is bandwidth-bound, so
+the counts change hashes, not who is fastest.
+
+*Honest limit:* modified parameters raise the **switching cost** for renters (they need a
+retuned kernel and a 3 GiB-DAG miner build, and NiceHash's KawPow pool cannot be pointed
+at BBC) but they **do not stop a determined attacker**, who can retune open-source
+kernels in days. They buy time during the slow start, nothing more; the real defences are
+§4.11. Final values must be set after GPU benchmarking (T2/T8 kernel on 2070S, 3060,
+RX 6600) and reviewed; they are not locked in (`PROGPOW_BBC_PROPOSED`).
 
 **Anti-ASIC stance, with tradeoffs:** ProgPoW narrows the ASIC advantage to roughly the
 gain from a custom memory controller. It does not prevent ASICs. Remaining risks:
 * GPU farms and rented hashpower (NiceHash-style) dominate. That is still more
   distributed than ASIC fabs.
-* A big ProgPoW/KawPow chain's hashrate could be pointed at BBC. Our distinct DAG seed
-  needs only a small miner patch, so it is a speed bump, not protection (§4.11).
+* A big ProgPoW/KawPow chain's hashrate could be pointed at BBC. Our own seed,
+  program shape and DAG size (§4.1.1) need a retuned kernel, so it is a bigger speed bump,
+  still not protection (§4.11).
 * **Botnet resistance:** botnets mostly control CPUs on compromised PCs and servers. That
   is why CPU-only algorithms such as RandomX are a magnet for botnet mining. A
   GPU-memory-hard algorithm makes stolen CPUs nearly worthless. Stolen *gaming* GPUs
   (malware on gaming PCs) remain a risk; §9.2 covers how the official app avoids looking
   or acting like malware.
 * **Consumer-GPU friendliness:** ProgPoW runs on any NVIDIA or AMD card from about 2016
-  onward with at least 4 GB of VRAM at launch. The DAG grows slowly (§4.1), so an 8 GB
-  card works for about a decade. A gaming laptop or desktop is competitive per watt with a
+  onward with at least 6 GB of VRAM at launch (3 GiB DAG, §4.1.1). The DAG grows slowly,
+  so an 8 GB card works for about 15 years. A gaming laptop or desktop is competitive per watt with a
   farm GPU, because the algorithm uses the card the way games do.
 * We do not pre-commit to "fork away ASICs": emergency PoW changes are themselves a
   governance and centralization risk. Revisit only with evidence.
@@ -223,8 +281,15 @@ gain from a custom memory controller. It does not prevent ASICs. Remaining risks
 `pow_preimage = H("BBC/v1/pow-header", header without nonce and mix)`, then
 `ProgPoW(pow_preimage, height, nonce) → (mix_hash, value)`. The header is valid iff
 `mix_hash` matches and `value ≤ target`. `target` is a full 256-bit value in the header
-(no lossy "compact bits"). Light verification needs only the 16 MB-class cache, not the
-DAG, so headers can be checked cheaply before any body is downloaded.
+(no lossy "compact bits"). Light verification needs only the light cache (48 MiB at
+launch), not the DAG, so headers can be checked cheaply before any body is downloaded.
+* The verifier is **bound to the chain params** (`PowAlgorithm::binds_to`, review R27-L1):
+  `validate_header` rejects any verifier that is not the one `params.pow`/`params.progpow`
+  mandate, so dev SHA3 work can never pass with mainnet or testnet params.
+* DoS bounds (review spec item 2): PoW is checked last, only for headers that connect to
+  a known parent and pass every cheap check; a header's epoch is at most its parent's + 1
+  by construction (height = parent + 1); epoch caches live in an LRU of 3; epochs above
+  the cap fail closed. Per-peer rate limits are T5's.
 
 ### 4.3 How "agent mining" works, and what it is not
 **Sound design (adopted):** an agent is an *operator*. It runs `bbc-miner` (CPU, OpenCL or
@@ -258,17 +323,31 @@ participation, not profit, and the docs will say so.
 * `T` = 30 s. Half-life = 2 h (240 blocks) as a starting value: it must react to rented
   hashpower swings without being noisy. Tuned on testnet.
 * It has no window to game, and the Bitcoin timewarp attack (window-boundary timestamps)
-  does not apply. T2 must port BCH's published ASERT test vectors.
+  does not apply. All 12 BCH aserti3-2d vector runs pass with BCH parameters, plus a port
+  to 30 s / 2 h and property tests (target always in `[1, pow_limit]`, monotone in time
+  and height, holding timestamps back only hardens, max future drift is a one-off
+  ≤ 1.2% easing).
+* **Fail closed (review R27-L2):** consensus calls `try_next_target`/`try_next_base_fee`;
+  impossible parameters or overflow reject the header. Errors never mean "easiest
+  target" or "keep the parent fee".
 
 ### 4.5 Timestamps
-`timestamp > median(last 11)` and `timestamp ≤ local_now + 120 s`. Timestamps are
+`timestamp > median(last 11)` and `timestamp ≤ local_now + 120 s`. The MTP window is
+taken from the header tree and must be exactly `min(11, parent_height + 1)` timestamps
+ending with the parent's (callers cannot under-supply it). Timestamps are
 miner-influenced, so contracts must not use them for randomness or tight deadlines (§5.7).
 
 ### 4.6 Fork choice, finality and reorgs
 * The chain with the most cumulative work, `Σ floor(2^256/(target+1))`, wins. The chain
   with more blocks does not automatically win.
-* Ties keep the first-seen tip. T2 evaluates uniform-random tie-breaking, which removes
-  the "γ" advantage from selfish miners on fast networks. Selfish mining remains
+* Implemented in `bbc-consensus::chain` (`ChainIndex`): a deeper equal-work fork does not
+  switch; a more-work fork switches even with fewer blocks (tests).
+* Ties keep the first-seen tip. T2 evaluated uniform-random tie-breaking, which removes
+  the "γ" advantage from selfish miners on fast networks (Eyal-Sirer: threshold rises
+  from ~0% at γ=1 toward 25% at γ=1/2) but makes honest nodes flip between equal tips and
+  needs a shared notion of "arrived together". Recommendation: keep first-seen for v1
+  (implemented), revisit random tie-breaking among equal-work tips seen within one block
+  interval once T3 has relay-latency data. Selfish mining remains
   profitable above roughly 25–33% of hashrate. That is a known PoW property; fast block
   relay (compact blocks) narrows it.
 * Finality is **probabilistic**. Recommended confirmations: under 100 BBC, 20 blocks
@@ -282,12 +361,12 @@ miner-influenced, so contracts must not use them for randomness or tight deadlin
 ### 4.7 Emission (BBC)
 | Parameter | Value |
 |---|---|
-| Premine / dev fee | **None** (fair launch, decision D2) |
+| Premine / dev fee | **None. Decided (D2, confirmed by the owner)** (fair launch) |
 | Slow start | Reward ramps linearly from ~0 to 2.5 BBC over the first 86,400 blocks (≈30 days); implemented in `bbc-consensus::emission` |
 | Full reward | 2.5 BBC from block 86,400 |
 | Halving | Every 4,200,000 blocks (≈ 3.99 years) |
 | Supply cap | Converges to ≈ **20.89 M BBC** (the slow start permanently forgoes ≈108,000 BBC); hard ceiling 21,000,000 (unit-tested) |
-| Tail emission | Parameter `tail_emission`, default 0 (hard cap). Recommended: 0.1 BBC/block once halvings fall below it (decision D1) |
+| Tail emission | **None. Decided (D1, 2026-12-06): hard cap.** `EmissionPolicy::HardCap`; a 0.1 BBC/block tail exists only as a documented, disabled constant (`TAIL_0_1_BBC`) and enabling it would be a hard fork reversing D1 |
 | Year-1 issuance | ≈ 2.52 M BBC (2.63 M minus the slow-start ramp) |
 
 **Why this curve favors broad early participation:**
@@ -300,10 +379,11 @@ miner-influenced, so contracts must not use them for randomness or tight deadlin
 * *No premine and no dev fee.* No one starts with a stake that later miners must dilute.
 * *Decentralized pool with low minimum payout (§9.3).* A small miner gets frequent small
   payouts instead of waiting months for a solo block.
-* *Optional tail emission (D1).* It keeps mining worthwhile for latecomers and keeps the
-  network secure.
+* *Hard cap (D1, decided).* Every BBC that will ever exist is mined under one published
+  schedule. Long-run security comes from fees (§4.8: miners keep half of every base fee
+  plus all tips), not perpetual issuance.
 
-**Premine argument (D2).** Our recommendation is **none**:
+**Premine argument (D2, decided: none).** The reasoning, kept for the record:
 * A premine is the clearest sign of insider advantage.
 * It can strengthen a "securities" reading (§11).
 * It contradicts the "gamers earn it" story.
@@ -315,14 +395,57 @@ to a published address, time-locked with linear vesting over 4 years, and spent 
 audits, bounties and infrastructure, with public reports.** The better route is to
 fund those costs off-chain (grants, sponsors) and keep the launch clean.
 
-The reason to consider a tail: with a hard cap and burned base fees, the miner security
-budget eventually depends on tips alone. Small PoW chains need a durable budget to resist
-51% attacks. Monero's tail emission is the precedent.
+**Why no tail, and what replaces it.** The original case for a tail (Monero precedent) was
+that with a hard cap *and burned base fees* the security budget would shrink to tips. The
+owner decided both: hard cap (D1) and **no burn** (§4.8). Nothing is burned, so the
+long-run budget is subsidy (falling to zero) + 50% of base fees + 100% of tips. Supply
+changes only by subsidy, never by fees (unit- and property-tested). The residual risk is
+a fee-poor chain after the halvings run down; that is monitored on testnet and is the
+main input if D1 is ever revisited (a hard fork).
 
 ### 4.8 Fee market
 * EIP-1559 style. `base_fee` is in the header and computed exactly from the parent
-  (±12.5% per block around a 50% gas target, with a floor of `min_base_fee`). The base fee
-  is **burned** and the tip goes to the miner.
+  (±12.5% per block around a 50% gas target, with a floor of `min_base_fee`).
+* **Nothing is burned (owner decision, 2026-12-06).** Of each transaction's base fee
+  (`gas_used × base_fee`), **50% goes to the block's miner** (rounded down) and **50% to
+  the holder staking vault** (the remainder, so the two halves sum to the base fee
+  exactly). **100% of tips go to the miner.** Constants `BASE_FEE_MINER_NUM/DEN = 1/2`,
+  `split_base_fee` in `bbc-consensus::fees`.
+* **Coinbase settlement** (`bbc-consensus::coinbase`): the coinbase may claim at most
+  `subsidy + miner_half(base_fees) + tips`; fees are claimed first, then subsidy. Any
+  unclaimed fee goes to the vault; unclaimed subsidy is never minted (forgone). At most
+  1,024 coinbase outputs, each ≥ 0.0001 BBC. Invariants (tested): miner half + vault half
+  = base fee; outputs + vault inflow = minted + base fees + tips; minted ≤ subsidy; total
+  supply changes only by subsidy.
+* **Incentive note:** paying base fees to miners reintroduces a small block-stuffing
+  incentive that a full burn removes: a miner can fill its own block with its own
+  transactions and recover 50% of the base fee it pays. It still loses the other 50%
+  (to the vault) on every unit of gas, so stuffing is never free, and each stuffed block
+  raises the next base fee by up to 12.5% (the EIP-1559 elasticity bound of 2x target),
+  so sustained manipulation of the base fee costs the miner more each block. Bounded,
+  monitored on testnet, not eliminated.
+
+#### 4.8.1 Holder staking vault (native module; state machine is T4)
+* Protocol-native module with **no admin key and no owner**; parameters change only by
+  hard fork. Opt-in: holders stake BBC to earn a share of the vault's base-fee inflow.
+* **Accounting:** reward-per-share accumulator, O(1) per action. `acc_per_share` is fixed
+  point with 10^30 scale; each staker's debt and the undistributed carry are kept exactly
+  in scaled `U256` units, and payouts round down, so the vault **never pays out more than
+  it received** (property-tested, including the classic MasterChef floor-of-sum leak).
+* **Stake / unstake:** stake ≥ `MIN_STAKE` (0.01 BBC, bounds the precision loss per
+  staker); unstaking starts an **unbonding delay** (`UNBONDING_BLOCKS` = 20,160, ~7 days)
+  during which the stake earns nothing and cannot move; new stake earns only after a
+  **warm-up** (`WARMUP_BLOCKS` = 2,880, ~1 day), which defeats just-in-time staking
+  around large-fee blocks. Both values are proposals for testnet tuning.
+* **No stakers:** when effective stake is zero, the vault share **rolls over** (carried
+  into the next distribution), never burned or paid to anyone else.
+* **Claim** at any time; claiming does not reset warm-up.
+* Interface: `bbc_consensus::vault::StakingVault` (`stake`, `unstake`, `withdraw`,
+  `claim`, `on_block`) and the accumulator math (`VaultAcc`, `pending`) are fixed in Wave
+  1; T4 implements the state machine, storage and the `Stake`/`Unstake`/`Claim` actions.
+* Invariant for T4: Σ claims + Σ pending + carry ≤ Σ vault inflows, at every block.
+* **Runtime gap (for T4):** `bbc-runtime` still burns the base fee in `apply_tx`; it must
+  route it through the settlement above before testnet.
 * Because the next base fee is deterministic, `bbc_estimateFee` returns the **exact**
   minimum for the next block. Bots never guess.
 * Single-dimensional gas in v1, with bytes priced through per-byte gas. Separate
@@ -342,7 +465,17 @@ hashpower. Mitigations, from cheap to costly:
 1. Confirmation guidance by value (§4.6).
 2. Reorg monitoring and public alerts.
 3. Hard-coded release checkpoints.
-4. Tail emission (security budget).
+4. Security budget from fees: no burn, miners keep 50% of base fees and all tips (§4.8).
+   (Tail emission was considered and **rejected**, D1.)
+
+**Launch window (review spec item 1).** The 30-day slow start (§4.7) lowers miner revenue
+exactly when hashrate is smallest, and KawPow-class hashrate is rentable (Quantus: ~3,100x
+difficulty in 40 hours). Treat the first months as **no value at risk**: no exchange or
+bridge listings during the ramp, confirmation guidance ≥ 240 blocks, a checkpoint in every
+release, public reorg alerts, and a published launch time so honest miners arrive
+together. BBC-specific ProgPoW parameters (§4.1.1) raise the switching cost for renters
+during this window but do not stop a determined attacker. Whether the ramp should be
+shorter is an open owner question.
 5. Optional finality layer, such as a PoS or federated checkpointing gadget. Each adds new
    attack surface and trust, so this is user decision D3 and not in v1.
 
@@ -555,15 +688,16 @@ Full threat model: docs/THREAT-MODEL.md. Process: docs/SECURITY-PROCESS.md.
 
 | Threat | Mitigation |
 |---|---|
-| 51% / double-spend | §4.11: confirmations by value, monitoring, checkpoints, tail emission, optional finality (D3) |
+| 51% / double-spend | §4.11: confirmations by value, monitoring, checkpoints, fee-funded security budget (no burn), BBC-specific ProgPoW params, optional finality (D3) |
 | Selfish mining | Fast relay, tie-break study (§4.6); residual risk documented |
 | Timewarp / timestamp games | ASERT absolute schedule, MTP-11, +120 s future limit |
 | Difficulty manipulation | Per-block ASERT, integer math, clamped to `[1, pow_limit]`, property-tested |
-| PoW bypass | Standard ProgPoW 0.9.4 (post-bypass fix), test vectors, mix check before target |
+| PoW bypass | ProgPoW 0.9.4 (post-bypass fix), published vectors pass, mix check before target, verifier bound to params (R27-L1), epoch cap fails closed |
 | Header/block DoS | Cheap checks then PoW before bodies, size caps on every message and field, misbehavior bans |
 | Eclipse / sybil peers | Bucketed addrman (/16, /32, ASN), anchors, feelers, outbound diversity, PQ-authenticated peers |
 | Tx malleability | txid = body only; canonical encoding (fuzzed round-trip) |
-| Replay (cross-chain, fork, in-chain) | chain_id + genesis id in the signed message; per-account nonce; `valid_until` |
+| Replay (cross-chain, fork, in-chain, cross-scheme) | chain_id + genesis id + scheme id in the signed message; per-account nonce; `valid_until` |
+| Fee / vault accounting | Exact 50/50 split, settlement invariants, vault never pays more than inflow (property tests); no admin key |
 | Signature forgery (quantum) | ML-DSA-65; no ECDSA anywhere; key rotation; SLH-DSA reserved |
 | Integer overflow | `arithmetic_side_effects = deny`, checked math, `overflow-checks = true` in release |
 | Nondeterminism | No floats, no hash-map order, no clock; validator bans float/SIMD/threads; cross-node replay tests |
@@ -581,7 +715,7 @@ be justified in this file.
 
 **Verification layers (all required before mainnet):** unit and negative tests →
 property tests (proptest) → invariant tests (supply conservation, no negative balances,
-fee burn accounting) → fuzzing (`cargo-fuzz`) of every decoder, ASERT, `apply_tx`, the
+fee split and vault accounting) → fuzzing (`cargo-fuzz`) of every decoder, ASERT, `apply_tx`, the
 WASM validator and p2p parsers → cross-implementation differential tests (crypto,
 ProgPoW vs reference) → multi-node devnet with fault injection → **adversarial public
 testnet with a bug bounty** → **professional external audit** of consensus, crypto, VM
@@ -775,6 +909,7 @@ jurisdictions.
 | Risk | Why it matters | Mitigation in this design |
 |---|---|---|
 | **Securities law** (e.g. US Howey test, others abroad) | Tokens sold or promised with profit expectations from a promoter's efforts can be securities. | No sale, no premine (or a small disclosed one, D2), PoW fair launch, no earnings promises, no "investment" marketing, decentralized development |
+| **Securities law: staking vault fee revenue (QUESTION FOR A LAWYER)** | Paying protocol fee revenue to holders who stake (§4.8.1) looks more like a passive return on holding than mining does, which can strengthen a securities (Howey "expectation of profit from the efforts of others") reading in the US and elsewhere. | Native module with no admin, owner or operator; opt-in; no marketing of yield or APY; no promises; same rules for everyone. **Get counsel before testnet incentives or mainnet**, and before any UI shows a staking rate |
 | **EU MiCA** and similar regimes | Offering crypto-assets to the public or providing crypto services can trigger white-paper and licensing duties. | No public offer or sale. Avoid operating custodial or exchange services. Get counsel on whether any white paper is needed |
 | **Money transmission / custody** | A custodial pool or wallet service that holds and pays out others' coins can be a regulated activity. | Decentralized, non-custodial P2Pool payouts. Non-custodial wallet. No official custodial pool unless licensed (D5) |
 | **Tax** | Mined coins are commonly taxable income at receipt, and disposal may trigger gains. | App exports a mining-rewards CSV with timestamps. Docs tell users to check local rules |
@@ -788,8 +923,10 @@ jurisdictions.
 ## 12. Decisions that need the owner
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | Hard cap 21 M vs tail emission | Tail emission of 0.1 BBC/block after halvings fall below it (security budget) |
-| D2 | Premine / dev fund (for example, to pay for audits) | **None** (fair launch, §4.7). If wanted: ≤ 2%, disclosed, time-locked 4-year vesting, audits/bounties only |
+| D1 | Hard cap 21 M vs tail emission | **Decided 2026-12-06: hard cap, no tail emission** (§4.7) |
+| D2 | Premine / dev fund (for example, to pay for audits) | **Decided: none** (fair launch, §4.7) |
+| D6 | Fee model | **Decided 2026-12-06: nothing burned; base fee 50% miner / 50% holder staking vault; tips 100% miner** (§4.8). Securities question flagged (§11) |
+| D7 | BBC-specific ProgPoW parameters (§4.1.1) | **Open:** proposal `PROGPOW_BBC_PROPOSED`; confirm after GPU benchmarks and review |
 | D3 | Pure PoW vs adding a finality/checkpoint layer later | Pure PoW + release checkpoints + monitoring at launch; revisit after testnet |
 | D4 | Add an EVM-compatible island (revm) later for Solidity tooling | Not in v1; reconsider after the WASM ecosystem exists |
 | D5 | Run an official hosted (custodial) pool in addition to the decentralized pool? | No: decentralized non-custodial pool only (legal and custody risk, §11). Third parties may run pools |
@@ -811,6 +948,11 @@ testnet by the tracks and do not need the owner.
 | Slow start | 86,400 blocks | 86,400 | 0 |
 | Gas limit / block bytes | 30 M / 2 MiB | same | same |
 | Base fee change / elasticity | 1/8 / 2 | same | same |
+| Base fee split | 50% miner / 50% vault, no burn | same | same |
+| Tips | 100% miner | same | same |
+| Tail emission | none (hard cap, D1) | same | same |
+| ProgPoW params | `PROGPOW_BBC_PROPOSED` (§4.1.1, under review) | same | n/a |
+| Vault warm-up / unbonding / min stake | 2,880 / 20,160 blocks / 0.01 BBC (proposal) | same | same |
 
 ### 13.2 Encoding
 docs/ENCODING.md.

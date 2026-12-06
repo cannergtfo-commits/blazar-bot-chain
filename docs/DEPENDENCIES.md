@@ -2,10 +2,17 @@
 
 | Crate | Used by | License | Why / assurance |
 |---|---|---|---|
-| `sha3` 0.12 (RustCrypto) | bbc-crypto | MIT/Apache-2.0 | FIPS 202; widely used; KAT-tested here |
-| `ml-dsa` 0.1.2 (RustCrypto) | bbc-crypto | MIT/Apache-2.0 | FIPS 204 pure Rust. **Young crate, not known to be audited.** T1 adds ACVP vectors and differential tests vs a second implementation; exact pin |
-| `bech32` 0.12 (rust-bitcoin) | bbc-crypto | MIT | BIP 350 reference-quality implementation |
-| `ruint` 1.21 | bbc-types, bbc-consensus | MIT | 256/512-bit integers (alloy/reth ecosystem); only checked/explicit wrapping ops used |
+| `sha3` =0.12.0 (RustCrypto) | bbc-crypto, bbc-pow | MIT/Apache-2.0 | FIPS 202; widely used; KAT-tested here |
+| `keccak` =0.2.2 (RustCrypto) | bbc-pow | MIT/Apache-2.0 | Keccak-f\[800\] for ProgPoW; checked by the published ProgPoW vectors |
+| `ml-dsa` =0.1.2 (RustCrypto) | bbc-crypto | MIT/Apache-2.0 | FIPS 204 pure Rust. **Not independently audited** (SPEC §3.2 audit gap). NIST ACVP keyGen/sigGen/sigVer vectors + libcrux differential tests + fuzzing; exact pin |
+| `bech32` =0.12.0 (rust-bitcoin) | bbc-crypto | MIT | BIP 350 reference-quality implementation |
+| `ruint` =1.21.1 | bbc-types, bbc-consensus | MIT | 256/512-bit integers (alloy/reth ecosystem); only checked/explicit wrapping ops used; ≥1.20 required (RUSTSEC-2026-0220 `checked_shl` flags; ASERT no longer relies on it) |
+| `zeroize` 1.8 | bbc-crypto | MIT/Apache-2.0 | Wipes secret seeds and derived keys |
+| `subtle` 2.6 | bbc-crypto | BSD-3-Clause | Constant-time seed comparison |
+| `getrandom` 0.4 (optional, `signing`) | bbc-crypto | MIT/Apache-2.0 | OS CSPRNG for keygen, hedged signing, keystore salt/nonce |
+| `argon2` =0.5.3 (optional, `keystore`) | bbc-crypto | MIT/Apache-2.0 | Argon2id password KDF for the wallet keystore |
+| `chacha20poly1305` =0.10.1 (optional, `keystore`) | bbc-crypto | MIT/Apache-2.0 | XChaCha20-Poly1305 AEAD for the wallet keystore |
+| `libcrux-ml-dsa` =0.0.12 (dev + fuzz only) | bbc-crypto tests, fuzz/ | Apache-2.0 | Differential ML-DSA oracle (portable backend). Post RUSTSEC-2026-0076/0077 (fixed 0.0.8) and 0125/0126 (AVX2, fixed 0.0.9). Pulls `hax-lib-macros` → `proc-macro-error2` (unmaintained, RUSTSEC-2026-0173, ignored with reason in `.cargo/audit.toml` and `deny.toml`; never in shipped binaries) |
 | `thiserror` 2 | many | MIT/Apache-2.0 | Error derive, no runtime code |
 | `proptest` 1 (dev) | tests | MIT/Apache-2.0 | Property testing |
 | `libfuzzer-sys` 0.4 (fuzz only) | fuzz/ | MIT/Apache-2.0 + NCSA | cargo-fuzz harness |
@@ -17,5 +24,3 @@ Planned (each needs a review when added):
 * `jmt`, `redb` or `rocksdb` (T4).
 * `axum`, `tower` (T7).
 * `cudarc`, `opencl3` (T6).
-* `libcrux-ml-dsa` (T1, dev-only differential).
-* `argon2`, `chacha20poly1305`, `zeroize` (T1/T9).

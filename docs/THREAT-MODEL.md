@@ -39,3 +39,40 @@
 
 See SPEC §8 for the threat → mitigation table. Each track appends its own delta here in
 its PR.
+
+## Delta: T1 crypto + T2 consensus (Wave 1, branch wave1-crypto-consensus)
+* **ML-DSA single point of failure (R27-M1).** Every account's safety reduces to
+  `verify_signature` on an unaudited crate. Mitigations: exact pin, NIST ACVP vectors,
+  libcrux differential tests and fuzzing, 10^4 invalid-signature sweep. Residual: no
+  audited, context-capable pure-Rust implementation exists; external audit required
+  before mainnet.
+* **Cross-scheme signature reuse (R27-L5).** Scheme id now bound into the tx signing
+  message.
+* **Key rotation to an unusable key (I-4).** Proof-of-possession message and check fixed in
+  `bbc-crypto::keys`; T4 must carry it in `RotateKey`.
+* **Wallet seed theft at rest.** Argon2id + XChaCha20-Poly1305 keystore; bounded KDF params
+  on open so a hostile file cannot exhaust memory; wrong password = tamper = one error.
+* **PoW verifier mis-wiring (R27-L1).** `validate_header` rejects verifiers not bound to
+  the chain params.
+* **Fail-open consensus math (R27-L2).** Difficulty and base-fee failures reject the
+  header.
+* **ProgPoW epoch-cache DoS.** PoW checked last, only on connecting headers; epoch ≤
+  parent epoch + 1 by construction; LRU of 3 contexts (~150 MiB at launch); epochs above
+  2047 fail closed. Residual: a peer can still force one 48 MiB cache build per new epoch
+  on side branches at old epochs; T5 per-peer rate limiting must cover it.
+* **ProgPoW conformance ambiguity.** Upstream prose/kernel/vectors disagree; we follow the
+  published vectors. GPU miners (T6) must match the CPU verifier byte-for-byte or their
+  blocks are rejected (lost revenue, not a consensus split, since all nodes run one
+  verifier).
+* **Rented hashpower at launch.** BBC-specific ProgPoW parameters raise switching cost; do
+  not stop a determined attacker (SPEC §4.1.1, §4.11).
+* **MTP under-supply (I-7).** MTP window derived from the header tree and length-checked.
+* **Fee and vault accounting.** Nothing burned: base fee split exactly 50/50 miner/vault,
+  tips to miner. Invariants: halves sum exactly; supply changes only by subsidy; vault
+  payouts ≤ inflows (exact scaled accumulator, rounding down). Vault has no admin key;
+  warm-up defeats just-in-time staking; unbonding delay bounds fast exits. Residual: a
+  miner can recover 50% of the base fee it pays to stuff its own blocks (bounded by the
+  1559 elasticity, SPEC §4.8); vault overflow is impossible for realistic supply (21 M
+  BBC × 10^30 scale fits U256 comfortably) but `MIN_STAKE` must be enforced by T4.
+* **Regulatory.** Fee revenue to stakers raises securities risk (SPEC §11, lawyer
+  question).

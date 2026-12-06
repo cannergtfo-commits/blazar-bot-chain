@@ -33,6 +33,13 @@ updates SPEC.md in the same commit.
 * The keystore round-trips, and a wrong password fails in constant-ish time.
 * `cargo deny` stays clean with the new deps.
 
+**Wave 1 status (branch `wave1-crypto-consensus`):** ✅ hedged signing; ✅ ACVP keyGen
+(25) / sigGen (60) / sigVer (30) pass; ✅ libcrux differential (0 mismatches; 10^3 per CI
+run, 10^4 run once, 10^5 ignored test); ✅ 10^4 invalid signatures; ✅ keystore;
+✅ `SecretSeed`, key-rotation types + PoP; ✅ fuzz `verify_sig_differential`.
+Not done: SLH-DSA (scheme id stays reserved/inactive); PK-decode fuzz is covered by the
+existing `verify_sig` target only.
+
 ## T2 Consensus + PoW (`bbc-consensus`, `bbc-pow`)
 **Interfaces:**
 * ✅ `PowAlgorithm`, `verifier_for`, `search`.
@@ -57,6 +64,15 @@ updates SPEC.md in the same commit.
 * Reorg tests: a deeper equal-work fork does not switch, and a more-work fork switches
   even if it has fewer blocks.
 * Supply invariant: Σ coinbase ≤ `total_issued(h)` + fees.
+
+**Wave 1 status (branch `wave1-crypto-consensus`):** ✅ ProgPoW 0.9.4 light verifier (all
+8 published hash vectors + primitive vectors) with per-chain `ProgPowParams` (BBC proposal
+flagged, own pinned vectors); ✅ BCH aserti3-2d runs 01–12 + 30 s/2 h port + properties;
+✅ `ChainIndex` reorg tests; ✅ coinbase settlement, 50/50 fee split, vault math, supply
+invariants; ✅ fail-closed math (R27-L2), verifier binding (R27-L1); ✅ fuzz
+`verify_header_pow`. Not done: genesis builder, release checkpoints, random tie-breaking
+(evaluated: SPEC §4.6 keeps first-seen; recommend uniform-random among equal-work tips
+received within one block interval, decide with T3 relay data).
 
 ## T3 P2P + Mempool (`bbc-p2p`, `bbc-mempool`)
 **Interfaces:** ✅ `Message`, limits, `Violation`/`penalty`; ✅ `Mempool`, `PoolLimits`.
