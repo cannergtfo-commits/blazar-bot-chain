@@ -7,7 +7,7 @@
 //! Runs only with `--features cuda` and/or `--features opencl` AND a usable device.
 //! Without one it prints `SKIP` and passes, unless `BBC_REQUIRE_GPU=1`, which turns a
 //! missing device into a failure (use that on the GPU box so a broken driver can't pass
-//! silently). Case count: `BBC_GPU_CASES` (default 10000). Needs ~3.5 GiB free VRAM.
+//! silently). Case count: `BBC_GPU_CASES` (default 10000); device: `BBC_GPU_DEVICE` (default 0). Needs ~3.5 GiB free VRAM.
 //!
 //! ```text
 //! BBC_REQUIRE_GPU=1 cargo test --release -p bbc-miner-gpu --features cuda \
@@ -42,9 +42,17 @@ fn cases() -> usize {
         .unwrap_or(10_000)
 }
 
-/// Open device 0 of `backend`, or explain why the test is skipped.
+/// Device index: `BBC_GPU_DEVICE` (default 0), e.g. to test a second OpenCL device.
+fn device() -> usize {
+    std::env::var("BBC_GPU_DEVICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Open device `BBC_GPU_DEVICE` of `backend`, or explain why the test is skipped.
 fn open_or_skip(backend: Backend) -> Option<Box<dyn GpuMiner>> {
-    match host::open(backend, 0) {
+    match host::open(backend, device()) {
         Ok(m) => {
             eprintln!("{backend:?}: testing on {}", m.name());
             Some(m)
