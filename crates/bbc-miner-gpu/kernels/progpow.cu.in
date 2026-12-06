@@ -13,9 +13,14 @@ extern "C" __global__ void bbc_dag_generate(const unsigned int *__restrict__ cac
     unsigned int index = start_item + gid;
     unsigned int item[16];
     pp_dataset_item(cache, n_items, index, item);
-    for (unsigned int k = 0u; k < 4u; k++)
-        dag[(unsigned long long)index * 4u + k] =
-            make_uint4(item[4u * k], item[4u * k + 1u], item[4u * k + 2u], item[4u * k + 3u]);
+    for (unsigned int k = 0u; k < 4u; k++) {
+        uint4 v; /* no make_uint4: keep the kernel free of non-builtin helpers under NVRTC */
+        v.x = item[4u * k];
+        v.y = item[4u * k + 1u];
+        v.z = item[4u * k + 2u];
+        v.w = item[4u * k + 3u];
+        dag[(unsigned long long)index * 4u + k] = v;
+    }
 }
 
 extern "C" __global__ void bbc_progpow_search(const uint4 *__restrict__ dag,
