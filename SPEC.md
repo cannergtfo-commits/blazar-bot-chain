@@ -246,7 +246,7 @@ patch, so BBC also changes the program shape and DAG size:
 | `CNT_MATH` | 18 | 18 | **20** | Same; +11% math keeps Turing/RDNA compute-to-bandwidth balance close |
 | LANES / REGS / DAG_LOADS / cache | 16 / 32 / 4 / 16 KiB | same | **same** | Shape warp layout, registers, shared memory; changing them is a kernel redesign |
 | DAG init / growth | 1 GiB / 8 MiB per epoch | Ethash growth on RVN's epochs | **3 GiB / 4 MiB per epoch** | A DAG size and schedule no rental-market chain uses, so stock miner builds don't fit; slow growth (~280 MiB/year) for 8 GB cards |
-| Light cache | 16 MiB / 128 KiB | | **48 MiB / 64 KiB** (1/64 of DAG) | Verifier memory: 3 cached epochs ≈ 150 MiB |
+| Light cache | 16 MiB / 128 KiB | | **48 MiB / 64 KiB** (1/64 of DAG) | Verifier memory: 4-slot epoch LRU ≈ 200 MiB (tip-1..tip+1 pinned) |
 | Epoch cap | | | **2047** | ~58 years; beyond it headers fail closed |
 
 *Consumer cards:* an RTX 2070 Super (8 GB) keeps the DAG plus driver headroom (DAG < 7.5

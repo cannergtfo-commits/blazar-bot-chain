@@ -57,7 +57,7 @@ its PR.
 * **Fail-open consensus math (R27-L2).** Difficulty and base-fee failures reject the
   header.
 * **ProgPoW epoch-cache DoS.** PoW checked last, only on connecting headers; epoch ≤
-  parent epoch + 1 by construction; LRU of 3 contexts (~150 MiB at launch); epochs above
+  parent epoch + 1 by construction; 4-slot LRU (~200 MiB at launch; tip-1..tip+1 pinned, single-flight builds); epochs above
   2047 fail closed. Residual: a peer can still force one 48 MiB cache build per new epoch
   on side branches at old epochs; T5 per-peer rate limiting must cover it.
 * **ProgPoW conformance ambiguity.** Upstream prose/kernel/vectors disagree; we follow the

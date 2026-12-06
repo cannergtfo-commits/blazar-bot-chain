@@ -106,6 +106,11 @@ received within one block interval, decide with T3 relay data).
 * Session keys with scopes, caps, expiry and revocation.
 * Native modules: tokens (1), NFTs/items (2), channels (3), agents registry (4).
 * Coinbase handling.
+* **Vault drip (R-FE-L1, head of security).** The vault carry drips per *credit call*, not
+  per height. The runtime must call `on_block` **exactly once per block**, with a
+  consecutive-height guard (reject or no-op a repeated, skipped or out-of-order height).
+  Otherwise state forks between nodes and inflow is stranded. `tests/adversarial/tests/vault_drip.rs`
+  pins this behaviour and must stay.
 
 **Acceptance:**
 * Invariants under a random tx stream (proptest, 10^5 cases):
@@ -219,6 +224,25 @@ add all of the following before testnet, each with a test:**
 * **Tests:** an adversarial run that cycles 100 distinct old epochs from many peers keeps
   the tip epoch cached, builds at most 1 cache at a time, and keeps header-accept
   latency for the tip bounded.
+
+**R-FE-M1b (MEDIUM, node-level; head of security re-check of ca0fc54). Required T8
+acceptance, each with a test:**
+* **Separate build lock for pinned-window epochs.** Today one global build lock serialises
+  all epoch-cache builds, so a pinned-window epoch that is not built yet (at tip+1 on an
+  epoch boundary, or at node start) queues behind off-window builds. Measured: a real
+  48 MiB cache miss took 1.6 s idle, 10.9 s with 4 flooders and 26.5 s with 8 flooders
+  behind the global lock. Pinned-window builds must use their own lock (or lane) that
+  off-window builds can never hold. It is not a standalone remote DoS (the attacker needs
+  headers that pass the claimed-mix pre-check and have a known parent), but it delays the
+  node's own line.
+* **PoW only inside the window.** Verify PoW only for headers in the tip-epoch window
+  (`[tip_epoch - 1, tip_epoch + 1]`) or within a bounded reorg depth.
+* **Cheap checks first.** Check the expected difficulty target and the parent link
+  *before* any PoW call.
+* **Rate-limit cache misses.** Per-peer and global limits on epoch-cache misses (see the
+  per-peer build budgets above).
+* **Note:** `bbc_pow::progpow::pin_tip_epoch` has no caller until T8, so none of the
+  pinning protection is active in a running node before then.
 
 ## T9 SDKs + Wallet (`bbc-sdk`, TS/Python)
 **Work:**
