@@ -6,6 +6,8 @@
 //!
 //! Rules for every method:
 //! * read methods are side-effect free and safe to retry;
+//! * write methods (`bbc_sendRawTransaction`, `bbc_submitWork`) are **off by default**
+//!   (same as MCP write tools); operators opt in with [`api::ApiConfig::allow_writes`];
 //! * `bbc_sendRawTransaction` is idempotent (txid is deterministic; resending the same
 //!   bytes returns the same id, never a second spend);
 //! * the node never holds user keys: transactions arrive already signed;
@@ -219,7 +221,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_sendRawTransaction",
         rest: "POST /v1/txs",
         kind: Kind::Write,
-        summary: "Submit a signed, canonically encoded tx (hex). Idempotent; returns txid.",
+        summary: "Submit a signed, canonically encoded tx (hex). Idempotent; returns txid. Off by default (allow_writes).",
         params: &[p(
             "tx",
             T::Hex,
@@ -240,7 +242,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_submitWork",
         rest: "POST /v1/mining/submit",
         kind: Kind::Write,
-        summary: "Submit nonce + mix for a template; returns accepted/stale/invalid.",
+        summary: "Submit nonce + mix for a template; returns accepted/stale/invalid. Off by default (allow_writes).",
         params: &[
             p("template", T::Hash, true, "Template id from bbc_getWork."),
             p("nonce", T::U64, true, "Nonce."),

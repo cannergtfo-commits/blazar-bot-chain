@@ -53,12 +53,15 @@ impl RpcError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiConfig {
     /// Accept `Kind::Write` methods (relaying signed txs / work).
+    /// Off by default, same as MCP write tools: operators must opt in.
     pub allow_writes: bool,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
-        ApiConfig { allow_writes: true }
+        ApiConfig {
+            allow_writes: false,
+        }
     }
 }
 

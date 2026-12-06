@@ -225,6 +225,25 @@ fn writes_can_be_disabled_and_admin_is_hidden() {
 }
 
 #[test]
+fn rpc_writes_off_by_default() {
+    let (b, alice, bob) = setup();
+    let a = Api::new(b.clone(), ApiConfig::default());
+    assert!(!a.config().allow_writes);
+    let tx = transfer(&b, &alice, &bob, 0, 1, true);
+    let r = rpc(
+        &a,
+        json!({"jsonrpc":"2.0","id":1,"method":"bbc_sendRawTransaction","params":[hex_tx(&tx)]}),
+    );
+    assert_eq!(r["error"]["code"], errors::WRITES_DISABLED);
+    assert_eq!(b.mempool_len(), 0);
+    assert_eq!(
+        ServerConfig::default().api.allow_writes,
+        false,
+        "HTTP server must inherit the same default"
+    );
+}
+
+#[test]
 fn fees_are_deterministic() {
     let (b, _, _) = setup();
     let a = api(&b, true);
