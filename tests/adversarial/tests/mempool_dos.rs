@@ -101,3 +101,25 @@ fn one_big_tx_cannot_evict_many_small_ones_for_a_one_unit_bump() {
         before - p.len()
     );
 }
+
+/// GAP R27-M3: when a new tx needs more room than evicting cheaper txs can free, `insert`
+/// returns `PoolFull` but the evictions it already made stand, so a tx that is never
+/// admitted (and never pays) can still clear honest txs from the pool. Desired: compute
+/// the eviction set first and only evict if the new tx is actually admitted.
+#[test]
+#[ignore = "GAP R27-M3: rejected insert still evicts"]
+fn rejected_insert_does_not_evict() {
+    // Byte cap fits three ~3.4 KB txs. Pool: tips 10, 10, 1000.
+    let mut p = Mempool::new(PoolLimits {
+        max_txs: 100,
+        max_bytes: 3 * 3_500,
+        max_per_sender: 4,
+    });
+    p.insert(tx(1, 0, 10, 3309)).expect("a");
+    p.insert(tx(2, 0, 10, 3309)).expect("b");
+    p.insert(tx(3, 0, 1_000, 3309)).expect("c");
+    // Needs ~3 slots of room; can only evict the two tip-10 txs, then hits tip 1000.
+    let r = p.insert(tx(4, 0, 500, 3 * 3_300));
+    assert_eq!(r, Err(PoolError::PoolFull));
+    assert_eq!(p.len(), 3, "rejected tx evicted {} honest txs", 3 - p.len());
+}
