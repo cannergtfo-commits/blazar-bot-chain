@@ -10,7 +10,9 @@
 //! * per-client rate limit charged with the full request cost before any work;
 //! * admin only when the listener is loopback AND the peer is loopback AND the
 //!   `x-bbc-admin-token` header matches (constant-time); otherwise admin methods look like
-//!   unknown methods.
+//!   unknown methods;
+//! * on a loopback listener, the `Host` header must be `localhost`, `127.0.0.1`, `[::1]`,
+//!   or an operator-configured name (DNS-rebinding guard for local reads).
 
 use crate::api::{Api, ApiConfig, Caller, RpcError};
 use crate::backend::StateBackend;
@@ -18,8 +20,9 @@ use crate::ratelimit::{RateConfig, RateLimiter};
 use crate::{docs, errors, jsonrpc, method, rest};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -59,6 +62,9 @@ pub struct ServerConfig {
     pub sse_max_lifetime: Duration,
     /// SSE head poll interval.
     pub sse_poll: Duration,
+    /// Extra hostnames accepted on a loopback listener in addition to localhost /
+    /// 127.0.0.1 / [::1] (DNS-rebinding allowlist). Compared as hostnames, without a port.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -75,6 +81,7 @@ impl Default for ServerConfig {
             max_sse: 64,
             sse_max_lifetime: Duration::from_secs(3600),
             sse_poll: Duration::from_secs(1),
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -104,6 +111,65 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+/// Hostname of a `Host` header value (`name`, `name:port`, `[::1]`, `[::1]:port`).
+fn hostname_of(host: &str) -> Option<&str> {
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'/' || b == b'@' || b == b'\\')
+    {
+        return None;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some(addr);
+        }
+        let port = tail.strip_prefix(':')?;
+        port.parse::<u16>().ok()?;
+        return Some(addr);
+    }
+    match host.rsplit_once(':') {
+        Some((name, port))
+            if !name.is_empty() && !name.contains(':') && port.parse::<u16>().is_ok() =>
+        {
+            Some(name)
+        }
+        None if !host.contains(':') => Some(host),
+        _ => None,
+    }
+}
+
+/// Whether `Host` is a loopback name or in `extra` (hostnames, no port, case-insensitive).
+/// A missing or malformed header is rejected.
+pub fn host_allowed(host: Option<&HeaderValue>, extra: &[String]) -> bool {
+    let Some(raw) = host.and_then(|v| v.to_str().ok()).and_then(hostname_of) else {
+        return false;
+    };
+    let name = raw.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name == "127.0.0.1" || name == "::1" {
+        return true;
+    }
+    extra.iter().any(|e| {
+        let e = e
+            .trim()
+            .trim_end_matches('.')
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        !e.is_empty() && e == name
+    })
+}
+
+async fn dns_rebind_guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    if s.loopback_listener && !host_allowed(req.headers().get(header::HOST), &s.allowed_hosts) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+
 /// Validate a configuration before binding.
 pub fn check_config(cfg: &ServerConfig) -> Result<(), ServerError> {
     if !cfg.bind.ip().is_loopback() && !cfg.allow_public_bind {
@@ -126,6 +192,7 @@ struct AppState {
     sse_max_lifetime: Duration,
     sse_poll: Duration,
     docs: Arc<Docs>,
+    allowed_hosts: Arc<[String]>,
 }
 
 struct Docs {
@@ -165,6 +232,7 @@ pub fn router(backend: Arc<dyn StateBackend>, cfg: &ServerConfig, listener: Sock
         timeout: cfg.timeout,
         sse_max_lifetime: cfg.sse_max_lifetime,
         sse_poll: cfg.sse_poll,
+        allowed_hosts: Arc::from(cfg.allowed_hosts.clone()),
         docs: Arc::new(Docs {
             openrpc: docs::openrpc().to_string(),
             openapi: docs::openapi().to_string(),
@@ -201,11 +269,13 @@ pub fn router(backend: Arc<dyn StateBackend>, cfg: &ServerConfig, listener: Sock
             }),
         )
         .fallback(rest_handler)
-        .with_state(state)
+        .with_state(state.clone())
         .layer(DefaultBodyLimit::max(cfg.max_body))
         .layer(tower::limit::ConcurrencyLimitLayer::new(
             cfg.max_concurrency,
         ))
+        // Outermost: reject rebound Host headers before doing any work.
+        .layer(middleware::from_fn_with_state(state, dns_rebind_guard))
 }
 
 fn doc(body: &str, ct: &'static str) -> Response {
@@ -473,4 +543,48 @@ pub async fn serve(backend: Arc<dyn StateBackend>, cfg: ServerConfig) -> Result<
     )
     .await
     .map_err(ServerError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_allowed;
+    use axum::http::HeaderValue;
+
+    fn hv(s: &str) -> HeaderValue {
+        HeaderValue::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn host_allowlist_loopback_and_configured() {
+        let extra = vec!["bbc.local".to_string()];
+        assert!(!host_allowed(None, &[]));
+        for ok in [
+            "localhost",
+            "localhost:8645",
+            "LocalHost",
+            "127.0.0.1",
+            "127.0.0.1:80",
+            "[::1]",
+            "[::1]:8645",
+            "localhost.",
+        ] {
+            assert!(host_allowed(Some(&hv(ok)), &[]), "{ok}");
+        }
+        assert!(host_allowed(Some(&hv("bbc.local")), &extra));
+        assert!(host_allowed(Some(&hv("BBC.LOCAL:443")), &extra));
+        for bad in [
+            "evil.example",
+            "localhost.evil.example",
+            "127.0.0.1.nip.io",
+            "[::1]x",
+            "localhost:",
+            "localhost:99999",
+            "user@localhost",
+            "http://localhost",
+            "::1", // unbracketed IPv6 is not a valid Host
+            "0.0.0.0",
+        ] {
+            assert!(!host_allowed(Some(&hv(bad)), &extra), "{bad}");
+        }
+    }
 }

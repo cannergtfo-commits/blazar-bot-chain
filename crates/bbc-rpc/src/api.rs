@@ -50,19 +50,11 @@ impl RpcError {
 }
 
 /// Dispatcher configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ApiConfig {
     /// Accept `Kind::Write` methods (relaying signed txs / work).
     /// Off by default, same as MCP write tools: operators must opt in.
     pub allow_writes: bool,
-}
-
-impl Default for ApiConfig {
-    fn default() -> Self {
-        ApiConfig {
-            allow_writes: false,
-        }
-    }
 }
 
 /// Who is calling (decided by the transport).

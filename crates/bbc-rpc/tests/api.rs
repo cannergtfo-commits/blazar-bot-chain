@@ -8,7 +8,7 @@
 
 use axum::body::{Body, to_bytes};
 use axum::extract::connect_info::MockConnectInfo;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderValue, Request, StatusCode};
 use bbc_crypto::sig::{SigScheme, contexts, signing::MlDsa65Keypair};
 use bbc_rpc::api::{Api, ApiConfig, Caller};
 use bbc_rpc::backend::{Holding, StateBackend};
@@ -236,9 +236,8 @@ fn rpc_writes_off_by_default() {
     );
     assert_eq!(r["error"]["code"], errors::WRITES_DISABLED);
     assert_eq!(b.mempool_len(), 0);
-    assert_eq!(
-        ServerConfig::default().api.allow_writes,
-        false,
+    assert!(
+        !ServerConfig::default().api.allow_writes,
         "HTTP server must inherit the same default"
     );
 }
@@ -351,13 +350,18 @@ fn contract_view_call_and_pagination() {
 
 // ---- HTTP layer ----
 
-fn app(b: &Arc<MockBackend>, cfg: &ServerConfig, listener: &str, peer: &str) -> axum::Router {
+fn http_app(b: &Arc<MockBackend>, cfg: &ServerConfig, listener: &str, peer: &str) -> axum::Router {
     let l: SocketAddr = listener.parse().unwrap();
     let p: SocketAddr = peer.parse().unwrap();
     router(b.clone(), cfg, l).layer(MockConnectInfo(p))
 }
 
-async fn send(app: &axum::Router, req: Request<Body>) -> (StatusCode, Value) {
+async fn send(app: &axum::Router, mut req: Request<Body>) -> (StatusCode, Value) {
+    // Default Host so existing tests exercise the loopback allowlist, not the reject path.
+    if req.headers().get("host").is_none() {
+        req.headers_mut()
+            .insert("host", HeaderValue::from_static("127.0.0.1"));
+    }
     let res = app.clone().oneshot(req).await.unwrap();
     let st = res.status();
     let body = to_bytes(res.into_body(), 4 << 20).await.unwrap();
@@ -383,7 +387,7 @@ async fn admin_only_from_loopback_with_token() {
     };
     let call = || json!({"jsonrpc":"2.0","id":1,"method":"admin_peers"}).to_string();
     // loopback listener + loopback peer + token: allowed
-    let ok = app(&b, &cfg, "127.0.0.1:8645", "127.0.0.1:5000");
+    let ok = http_app(&b, &cfg, "127.0.0.1:8645", "127.0.0.1:5000");
     assert!(send(&ok, post_rpc(call(), Some(TOKEN))).await.1["result"].is_object());
     // wrong / missing token
     assert_eq!(
@@ -395,13 +399,13 @@ async fn admin_only_from_loopback_with_token() {
         errors::METHOD_NOT_FOUND
     );
     // non-loopback peer, even with the token
-    let remote = app(&b, &cfg, "127.0.0.1:8645", "203.0.113.7:5000");
+    let remote = http_app(&b, &cfg, "127.0.0.1:8645", "203.0.113.7:5000");
     assert_eq!(
         send(&remote, post_rpc(call(), Some(TOKEN))).await.1["error"]["code"],
         errors::METHOD_NOT_FOUND
     );
     // public listener, even from a loopback peer with the token
-    let public = app(&b, &cfg, "0.0.0.0:8645", "127.0.0.1:5000");
+    let public = http_app(&b, &cfg, "0.0.0.0:8645", "127.0.0.1:5000");
     assert_eq!(
         send(&public, post_rpc(call(), Some(TOKEN))).await.1["error"]["code"],
         errors::METHOD_NOT_FOUND
@@ -450,7 +454,7 @@ async fn body_limit_content_type_and_rate_limit() {
         },
         ..ServerConfig::default()
     };
-    let app = app(&b, &cfg, "127.0.0.1:8645", "198.51.100.1:1");
+    let app = http_app(&b, &cfg, "127.0.0.1:8645", "198.51.100.1:1");
     let big = format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"bbc_simulate","params":["{}"]}}"#,
         "00".repeat(2048)
@@ -486,7 +490,12 @@ async fn body_limit_content_type_and_rate_limit() {
     assert_eq!(body["error"]["code"], errors::RATE_LIMITED);
     let res = app
         .clone()
-        .oneshot(Request::get("/v1/chain").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::get("/v1/chain")
+                .header("host", "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -496,7 +505,7 @@ async fn body_limit_content_type_and_rate_limit() {
 #[tokio::test]
 async fn rest_and_docs() {
     let (b, alice, bob) = setup();
-    let app = app(
+    let app = http_app(
         &b,
         &ServerConfig::default(),
         "127.0.0.1:8645",
@@ -551,9 +560,85 @@ async fn rest_and_docs() {
     for path in ["/openapi.json", "/openrpc.json", "/llms.txt", "/agent.md"] {
         let res = app
             .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(path)
+                    .header("host", "127.0.0.1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK, "{path}");
     }
+}
+
+#[tokio::test]
+async fn loopback_rejects_rebound_host() {
+    let (b, _, _) = setup();
+    let app = http_app(
+        &b,
+        &ServerConfig::default(),
+        "127.0.0.1:8645",
+        "127.0.0.1:1",
+    );
+    let get = |host: Option<&str>| {
+        let mut r = Request::get("/v1/chain");
+        if let Some(h) = host {
+            r = r.header("host", h);
+        }
+        r.body(Body::empty()).unwrap()
+    };
+    for ok in [
+        "localhost",
+        "localhost:8645",
+        "LOCALHOST",
+        "127.0.0.1",
+        "127.0.0.1:8645",
+        "[::1]",
+        "[::1]:8645",
+        "localhost.",
+    ] {
+        assert_eq!(send(&app, get(Some(ok))).await.0, StatusCode::OK, "{ok}");
+    }
+    for bad in [
+        "evil.example",
+        "localhost.evil.example",
+        "127.0.0.1.nip.io",
+        "0.0.0.0",
+        "192.168.1.1",
+        "localhost:65536",
+        "user@localhost",
+        "",
+    ] {
+        assert_eq!(
+            send(&app, get(Some(bad))).await.0,
+            StatusCode::FORBIDDEN,
+            "{bad}"
+        );
+    }
+    // Missing Host is rejected (send() would default it, so call the app directly).
+    let res = app
+        .clone()
+        .oneshot(Request::get("/v1/chain").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let cfg = ServerConfig {
+        allowed_hosts: vec!["bbc.local".into()],
+        ..ServerConfig::default()
+    };
+    let app = http_app(&b, &cfg, "127.0.0.1:8645", "127.0.0.1:1");
+    assert_eq!(send(&app, get(Some("bbc.local:9"))).await.0, StatusCode::OK);
+    assert_eq!(
+        send(&app, get(Some("other.local"))).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Public listener: Host is not restricted to loopback names.
+    let public = http_app(&b, &cfg, "0.0.0.0:8645", "203.0.113.7:1");
+    assert_eq!(
+        send(&public, get(Some("node.example:8645"))).await.0,
+        StatusCode::OK
+    );
 }

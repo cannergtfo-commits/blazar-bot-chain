@@ -241,6 +241,10 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
+        "- Loopback listeners reject requests whose `Host` is not `localhost`, `127.0.0.1`, `[::1]`, or an operator-configured name (DNS-rebinding guard)."
+    );
+    let _ = writeln!(
+        s,
         "- Per-client token bucket (default burst 100, 20/s); IPv6 grouped by /64. HTTP 429 / code {} with `retry_after_ms`.",
         errors::RATE_LIMITED
     );
