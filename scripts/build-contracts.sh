@@ -17,11 +17,12 @@ mkdir -p "$out"
 export RUSTFLAGS="-C link-arg=--max-memory=4194304"
 export RUSTC_WRAPPER="${root}/scripts/wasm-rustc-wrapper.sh"
 export BBC_BUILD_ROOT="${root}"
-export CARGO_TARGET_DIR="${root}/contracts/target"
+# Override (e.g. to keep build output off a small /workspace disk): BBC_CONTRACTS_TARGET_DIR.
+export CARGO_TARGET_DIR="${BBC_CONTRACTS_TARGET_DIR:-${root}/contracts/target}"
 (cd contracts && cargo build --quiet --release --locked --target wasm32v1-none)
 stale=0
 for n in token nft game; do
-  src="contracts/target/wasm32v1-none/release/bbc_example_${n}.wasm"
+  src="${CARGO_TARGET_DIR}/wasm32v1-none/release/bbc_example_${n}.wasm"
   dst="${out}/${n}.wasm"
   if [[ "${1:-}" == "--check" ]]; then
     if ! cmp -s "$src" "$dst"; then echo "STALE: $dst (run scripts/build-contracts.sh)"; stale=1; fi
