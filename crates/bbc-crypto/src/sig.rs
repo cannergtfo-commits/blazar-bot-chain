@@ -74,6 +74,8 @@ pub mod contexts {
     pub const P2P_HANDSHAKE: &[u8] = b"BBC/v1/p2p-handshake";
     /// Off-chain game/session channel state updates.
     pub const CHANNEL_STATE: &[u8] = b"BBC/v1/channel-state";
+    /// Key-rotation proof of possession (signature by the new key).
+    pub const KEY_ROTATION: &[u8] = b"BBC/v1/key-rotation";
 }
 
 /// Verify `sig` over `msg` with public key `pk` under `scheme` and FIPS 204 context `ctx`.
@@ -120,9 +122,11 @@ pub fn verify_signature(
 #[cfg(any(feature = "signing", test))]
 pub mod signing {
     use super::*;
+    use crate::secret::SecretSeed;
     use ml_dsa::{B32, SigningKey};
 
-    /// An ML-DSA-65 key pair. Debug output never shows secret material.
+    /// An ML-DSA-65 key pair. Debug output never shows secret material, and the secret key
+    /// (seed and expanded form) is zeroized on drop (`ml-dsa` `zeroize` feature).
     pub struct MlDsa65Keypair {
         sk: SigningKey<MlDsa65>,
     }
@@ -135,12 +139,31 @@ pub mod signing {
 
     impl MlDsa65Keypair {
         /// Derive a key pair from a 32-byte seed (FIPS 204 KeyGen_internal).
-        /// The seed IS the secret key: store it encrypted, never log it.
+        /// The seed IS the secret key: store it encrypted, never log it. Prefer
+        /// [`MlDsa65Keypair::from_secret_seed`] so the caller's copy is zeroized too.
         pub fn from_seed(seed: &[u8; 32]) -> Self {
             let s = B32::from(*seed);
             Self {
                 sk: SigningKey::<MlDsa65>::from_seed(&s),
             }
+        }
+
+        /// Derive a key pair from a zeroizing [`SecretSeed`].
+        pub fn from_secret_seed(seed: &SecretSeed) -> Self {
+            Self::from_seed(seed.expose())
+        }
+
+        /// Generate a fresh key pair from the operating-system CSPRNG.
+        pub fn generate() -> Result<Self, CryptoError> {
+            let seed = SecretSeed::random()?;
+            Ok(Self::from_secret_seed(&seed))
+        }
+
+        /// The 32-byte seed, for encrypted backup (see `keystore`). Zeroized on drop.
+        pub fn secret_seed(&self) -> SecretSeed {
+            let mut b = [0u8; 32];
+            b.copy_from_slice(self.sk.as_seed().as_slice());
+            SecretSeed::from_bytes(b)
         }
 
         /// Encoded public key (1952 bytes).
@@ -149,8 +172,30 @@ pub mod signing {
             self.sk.verifying_key().encode().as_slice().to_vec()
         }
 
-        /// Deterministic signature with context. The SDK track adds hedged (randomized)
-        /// signing, which FIPS 204 recommends for side-channel/fault resistance.
+        /// Typed public key (scheme + bytes), for addresses and key rotation.
+        pub fn typed_public_key(&self) -> crate::keys::PublicKey {
+            crate::keys::PublicKey::from_trusted(SigScheme::MlDsa65, self.public_key())
+        }
+
+        /// **Hedged** (randomized) FIPS 204 signature with context: `rnd` comes from the OS
+        /// CSPRNG. This is the default signing mode for wallets and nodes; FIPS 204 recommends
+        /// it because it resists fault and side-channel attacks that target the deterministic
+        /// variant. Verification is identical for both modes.
+        pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            if ctx.len() > 255 {
+                return Err(CryptoError::ContextTooLong);
+            }
+            let mut rng = getrandom::SysRng;
+            let sig = self
+                .sk
+                .expanded_key()
+                .sign_randomized(msg, ctx, &mut rng)
+                .map_err(|_| CryptoError::Rng)?;
+            Ok(sig.encode().as_slice().to_vec())
+        }
+
+        /// Deterministic signature with context (`rnd` = 0). Reproducible, so used for
+        /// tests and known-answer vectors; production code should call [`Self::sign`].
         pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, CryptoError> {
             let sig = self
                 .sk
@@ -242,6 +287,29 @@ mod tests {
         ));
         assert!(SigScheme::from_id(0).is_err());
         assert!(SigScheme::from_id(3).is_err());
+    }
+
+    #[test]
+    fn hedged_signatures_differ_and_verify() {
+        let k = kp();
+        let pk = k.public_key();
+        let a = k.sign(b"hello", contexts::TX).unwrap();
+        let b = k.sign(b"hello", contexts::TX).unwrap();
+        assert_ne!(a, b, "hedged signing must use fresh randomness");
+        for s in [&a, &b] {
+            verify_signature(SigScheme::MlDsa65, &pk, b"hello", contexts::TX, s).unwrap();
+        }
+        assert_eq!(k.sign(b"m", &[0u8; 256]), Err(CryptoError::ContextTooLong));
+    }
+
+    #[test]
+    fn seed_roundtrip_and_generate() {
+        let k = kp();
+        let again = MlDsa65Keypair::from_secret_seed(&k.secret_seed());
+        assert_eq!(k.public_key(), again.public_key());
+        let g1 = MlDsa65Keypair::generate().unwrap();
+        let g2 = MlDsa65Keypair::generate().unwrap();
+        assert_ne!(g1.public_key(), g2.public_key());
     }
 
     #[test]

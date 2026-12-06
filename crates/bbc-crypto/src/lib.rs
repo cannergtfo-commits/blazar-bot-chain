@@ -7,6 +7,9 @@
 //! * [`sig`]: post-quantum signatures. ML-DSA-65 (FIPS 204) is the only scheme enabled
 //!   at launch; SLH-DSA (FIPS 205) has a reserved scheme id for conservative accounts.
 //! * [`address`]: 32-byte addresses, bech32m encoded (`bbc1...`).
+//! * [`keys`]: typed public keys and the key-rotation rules (address stays, key changes).
+//! * [`secret`]: zeroizing secret seed with constant-time comparison.
+//! * `keystore` (feature `keystore`): Argon2id + XChaCha20-Poly1305 encrypted seed file.
 //!
 //! No `unsafe` code. No custom cryptography: we only compose standardized primitives.
 
@@ -14,10 +17,16 @@
 
 pub mod address;
 pub mod hash;
+pub mod keys;
+#[cfg(any(feature = "keystore", test))]
+pub mod keystore;
+pub mod secret;
 pub mod sig;
 
 pub use address::{Address, Network};
 pub use hash::{Hash32, tagged_hash};
+pub use keys::{AccountKey, KeyRotation, PublicKey};
+pub use secret::SecretSeed;
 pub use sig::{SigScheme, verify_signature};
 
 /// Errors from this crate. Messages never include key or signature bytes.
@@ -41,4 +50,17 @@ pub enum CryptoError {
     /// Address string failed to parse.
     #[error("invalid address: {0}")]
     BadAddress(&'static str),
+    /// The operating-system random number generator failed.
+    #[error("random number generator failure")]
+    Rng,
+    /// Key rotation rejected (reason is static text, never key bytes).
+    #[error("key rotation rejected: {0}")]
+    Rotation(&'static str),
+    /// Keystore could not be opened: wrong password or corrupted file (deliberately one
+    /// error for both, so the failure mode leaks nothing).
+    #[error("keystore decryption failed")]
+    KeystoreDecrypt,
+    /// Keystore file is malformed or uses unsupported/unsafe parameters.
+    #[error("keystore format error: {0}")]
+    KeystoreFormat(&'static str),
 }

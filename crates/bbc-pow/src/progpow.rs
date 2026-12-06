@@ -6,12 +6,16 @@
 //! 2. the final Keccak-f\[800\] absorbs `hash_init ‖ digest` with padding instead of
 //!    `header ‖ seed ‖ digest` (fix for Kik's memory-hardness bypass).
 //!
-//! The core is parameterised by [`ProgPowConfig`] only in the epoch length, the epoch
-//! seed and an epoch cap. [`SPEC_0_9_4`] reproduces the published test vectors (Ethash
-//! epochs of 30,000 blocks and Ethash seeds); [`BBC`] is the chain configuration (15,000
-//! block epochs, domain-tagged seed). Everything else is the unmodified 0.9.4 algorithm.
+//! The core is parameterised by [`ProgPowConfig`]: the epoch seed, the release
+//! [`Variant`] and the per-chain [`ProgPowParams`] tuning (epoch length, period,
+//! `CNT_DAG`/`CNT_CACHE`/`CNT_MATH`, DAG and cache sizes, epoch cap). [`SPEC_0_9_4`]
+//! reproduces the published test vectors with the reference parameters; [`BBC`] is the
+//! chain configuration (domain-tagged seed + [`PROGPOW_BBC_PROPOSED`], pinned by our own
+//! generated vectors). `LANES`, `REGS`, `DAG_LOADS` and the 16 KiB cache stay at the
+//! 0.9.4 values (compile-time constants shaping the kernel).
 
 use crate::ethash::{self, Item, LightCache, SeedKind};
+pub use bbc_types::params::{PROGPOW_BBC_PROPOSED, PROGPOW_REFERENCE_0_9_4, ProgPowParams};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Lanes that work together on one hash.
@@ -24,16 +28,11 @@ pub const DAG_LOADS: usize = 4;
 pub const CACHE_BYTES: usize = 16 * 1024;
 /// Words of the cached DAG prefix.
 pub const CACHE_WORDS: usize = CACHE_BYTES / 4;
-/// Main loop iterations.
-pub const CNT_DAG: u32 = 64;
-/// Cache operations per loop (0.9.3+).
-pub const CNT_CACHE: usize = 11;
-/// Math operations per loop (0.9.3+).
-pub const CNT_MATH: usize = 18;
 /// Dataset parents (0.9.4).
 pub const DATASET_PARENTS: u32 = 512;
-/// Blocks per random program (0.9.3+).
-pub const PERIOD_LENGTH: u64 = 10;
+/// Upper bound on `cnt_cache`/`cnt_math`/`cnt_dag` accepted from parameters (keeps a
+/// misconfigured chain from turning verification into a DoS).
+pub const MAX_CNT: u32 = 256;
 /// Bytes in one DAG entry read per loop (LANES * DAG_LOADS words).
 pub const ENTRY_BYTES: u64 = (LANES * DAG_LOADS * 4) as u64;
 
@@ -100,40 +99,45 @@ pub const V0_9_4_README_PADDED: Variant = Variant {
     ..V0_9_4
 };
 
-/// Chain-specific parameters around the fixed ProgPoW 0.9.4 core.
+/// Full configuration: tuning parameters, epoch seed and release variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgPowConfig {
-    /// Blocks per DAG epoch.
-    pub epoch_length: u64,
+    /// Chain tuning (epoch length, period, op counts, sizes, epoch cap). Higher heights
+    /// than `params.max_epoch` fail closed with [`ProgPowError::EpochTooHigh`].
+    pub params: ProgPowParams,
     /// Epoch seed derivation.
     pub seed: SeedKind,
-    /// Highest epoch this build will evaluate (bounds light-cache memory, see
-    /// [`MAX_EPOCH`]). Higher heights fail closed with [`ProgPowError::EpochTooHigh`].
-    pub max_epoch: u32,
     /// Algorithm variant (BBC: [`V0_9_4`]).
     pub variant: Variant,
 }
 
-/// Highest supported epoch: light cache ~272 MiB, DAG ~17.4 GiB. At BBC's 15,000-block
-/// epochs (30 s blocks) that is about 29 years. Raising it is a reviewed code change, not
-/// a fork (it only removes a refusal).
+/// Highest supported epoch for both configurations. BBC: DAG 3 GiB + 2047 x 4 MiB ~ 11 GiB
+/// and light cache ~176 MiB; at 15,000-block epochs about 58 years. Raising it is a
+/// reviewed code change, not a fork (it only removes a refusal).
 pub const MAX_EPOCH: u32 = 2047;
 
-/// The published ProgPoW 0.9.4 parameters (Ethash epochs and seeds). Used for test vectors.
+/// The published ProgPoW 0.9.4 parameters (Ethash epochs, sizes and seeds). Test vectors.
 pub const SPEC_0_9_4: ProgPowConfig = ProgPowConfig {
-    epoch_length: 30_000,
+    params: PROGPOW_REFERENCE_0_9_4,
     seed: SeedKind::Ethash,
-    max_epoch: MAX_EPOCH,
     variant: V0_9_4,
 };
 
-/// Blazar Bot Chain: 15,000-block epochs and the `BBC/v1/progpow-epoch-seed` seed.
+/// Blazar Bot Chain: [`PROGPOW_BBC_PROPOSED`] and the `BBC/v1/progpow-epoch-seed` seed.
 pub const BBC: ProgPowConfig = ProgPowConfig {
-    epoch_length: crate::progpow_params::EPOCH_LENGTH,
+    params: PROGPOW_BBC_PROPOSED,
     seed: SeedKind::Bbc,
-    max_epoch: MAX_EPOCH,
     variant: V0_9_4,
 };
+
+/// Build a BBC-seeded config for arbitrary chain parameters.
+pub fn bbc_config(params: ProgPowParams) -> ProgPowConfig {
+    ProgPowConfig {
+        params,
+        seed: SeedKind::Bbc,
+        variant: V0_9_4,
+    }
+}
 
 /// Evaluation failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -141,7 +145,7 @@ pub enum ProgPowError {
     /// Height maps to an epoch above `max_epoch`.
     #[error("epoch too high")]
     EpochTooHigh,
-    /// Internal size computation failed (unreachable for supported epochs).
+    /// Internal size computation failed, or parameters are out of the supported range.
     #[error("bad epoch parameters")]
     BadEpoch,
 }
@@ -165,6 +169,7 @@ pub struct EpochContext {
     l1: Vec<u32>,
     num_entries: u32,
     parents: u32,
+    params: ProgPowParams,
 }
 
 impl core::fmt::Debug for EpochContext {
@@ -178,10 +183,31 @@ impl core::fmt::Debug for EpochContext {
 }
 
 impl EpochContext {
-    /// Build the context for `epoch` (expensive: ~16 MiB+ light cache).
+    /// Build the reference-sized context for `epoch` (Ethash sizes, 0.9.4 op counts).
     pub fn build(seed: SeedKind, epoch: u32, parents: u32) -> Result<EpochContext, ProgPowError> {
-        let cache_bytes = ethash::cache_size(epoch).ok_or(ProgPowError::BadEpoch)?;
-        let dataset_bytes = ethash::dataset_size(epoch).ok_or(ProgPowError::BadEpoch)?;
+        Self::build_with(seed, epoch, parents, PROGPOW_REFERENCE_0_9_4)
+    }
+
+    /// Build the context for `epoch` under `params` (expensive: tens of MiB light cache).
+    pub fn build_with(
+        seed: SeedKind,
+        epoch: u32,
+        parents: u32,
+        params: ProgPowParams,
+    ) -> Result<EpochContext, ProgPowError> {
+        check_params(&params)?;
+        if epoch > params.max_epoch {
+            return Err(ProgPowError::EpochTooHigh);
+        }
+        let cache_bytes =
+            ethash::cache_size_with(params.cache_bytes_init, params.cache_bytes_growth, epoch)
+                .ok_or(ProgPowError::BadEpoch)?;
+        let dataset_bytes = ethash::dataset_size_with(
+            params.dataset_bytes_init,
+            params.dataset_bytes_growth,
+            epoch,
+        )
+        .ok_or(ProgPowError::BadEpoch)?;
         let s = ethash::epoch_seed(seed, epoch);
         let cache = LightCache::build(&s, cache_bytes).ok_or(ProgPowError::BadEpoch)?;
         let num_entries = u32::try_from(
@@ -205,7 +231,13 @@ impl EpochContext {
             l1,
             num_entries,
             parents,
+            params,
         })
+    }
+
+    /// Tuning parameters this context was built for.
+    pub fn params(&self) -> &ProgPowParams {
+        &self.params
     }
 
     /// Epoch number.
@@ -392,14 +424,34 @@ enum Op {
     },
 }
 
-/// The random program of one period, "compiled" once (identical for all 64 loops).
+/// The random program of one period, "compiled" once (identical for all loops).
 #[derive(Clone, Debug)]
 struct Program {
     ops: Vec<Op>,
     dag_merges: [(usize, u32); DAG_LOADS],
 }
 
-fn compile(prog_seed: u64) -> Program {
+/// Reject parameter sets the verifier must never run (zero counts, absurd sizes).
+pub fn check_params(p: &ProgPowParams) -> Result<(), ProgPowError> {
+    let ok = p.epoch_length > 0
+        && p.period_length > 0
+        && (1..=MAX_CNT).contains(&p.cnt_dag)
+        && p.cnt_cache <= MAX_CNT
+        && p.cnt_math <= MAX_CNT
+        && p.cache_bytes_init >= 1 << 20
+        && p.cache_bytes_init <= 1 << 30
+        && p.cache_bytes_growth <= 1 << 24
+        && p.dataset_bytes_init >= 1 << 28
+        && p.dataset_bytes_growth <= 1 << 28
+        && p.max_epoch <= MAX_EPOCH;
+    if ok {
+        Ok(())
+    } else {
+        Err(ProgPowError::BadEpoch)
+    }
+}
+
+fn compile(prog_seed: u64, cnt_cache: usize, cnt_math: usize) -> Program {
     let (mut rnd, dst_seq, src_seq) = prog_init(prog_seed);
     let mut dst_cnt: usize = 0;
     let mut src_cnt: usize = 0;
@@ -408,16 +460,16 @@ fn compile(prog_seed: u64) -> Program {
         *cnt = cnt.wrapping_add(1);
         d
     };
-    let mut ops = Vec::with_capacity(CNT_CACHE.wrapping_add(CNT_MATH));
-    for i in 0..CNT_CACHE.max(CNT_MATH) {
-        if i < CNT_CACHE {
+    let mut ops = Vec::with_capacity(cnt_cache.wrapping_add(cnt_math));
+    for i in 0..cnt_cache.max(cnt_math) {
+        if i < cnt_cache {
             let src = src_seq.get(src_cnt % REGS).copied().unwrap_or(0);
             src_cnt = src_cnt.wrapping_add(1);
             let dst = next_dst(&mut dst_cnt);
             let sel = rnd.next_u32();
             ops.push(Op::Cache { src, dst, sel });
         }
-        if i < CNT_MATH {
+        if i < cnt_math {
             let regs = REGS_U32;
             let src_rnd = rnd.next_u32() % (REGS_U32 * (REGS_U32 - 1));
             let src1 = usize::try_from(src_rnd % regs).unwrap_or(0);
@@ -529,7 +581,7 @@ pub fn hash(ctx: &EpochContext, height: u64, header: &[u8; 32], nonce: u64) -> P
 }
 
 /// [`hash`] with explicit release knobs. `ctx` must have been built with
-/// `variant.dataset_parents`.
+/// `variant.dataset_parents`; the tuning (period, op counts) comes from `ctx.params()`.
 pub fn hash_variant(
     ctx: &EpochContext,
     variant: &Variant,
@@ -537,7 +589,8 @@ pub fn hash_variant(
     header: &[u8; 32],
     nonce: u64,
 ) -> ProgPowResult {
-    let prog_seed = height / PERIOD_LENGTH;
+    let p = ctx.params;
+    let prog_seed = height.checked_div(p.period_length).unwrap_or(0);
     let header_words = bytes_to_words(header);
 
     let mut st = [0u32; 25];
@@ -560,8 +613,12 @@ pub fn hash_variant(
     for (l, row) in (0u32..).zip(mix.iter_mut()) {
         *row = fill_mix(seed, l);
     }
-    let prog = compile(prog_seed);
-    for i in 0..CNT_DAG {
+    let prog = compile(
+        prog_seed,
+        usize::try_from(p.cnt_cache).unwrap_or(0),
+        usize::try_from(p.cnt_math).unwrap_or(0),
+    );
+    for i in 0..p.cnt_dag {
         prog_loop(ctx, &prog, i, &mut mix);
     }
 
@@ -612,13 +669,20 @@ fn contexts() -> &'static Mutex<Vec<Arc<EpochContext>>> {
     C.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn same(c: &EpochContext, cfg: &ProgPowConfig, epoch: u32) -> bool {
+    c.epoch == epoch
+        && c.seed == cfg.seed
+        && c.parents == cfg.variant.dataset_parents
+        && c.params == cfg.params
+}
+
 /// Epoch of `height` under `cfg`, refusing epochs above `cfg.max_epoch`.
 pub fn epoch_of(cfg: &ProgPowConfig, height: u64) -> Result<u32, ProgPowError> {
     let e = height
-        .checked_div(cfg.epoch_length)
+        .checked_div(cfg.params.epoch_length)
         .ok_or(ProgPowError::BadEpoch)?;
     let e = u32::try_from(e).map_err(|_| ProgPowError::EpochTooHigh)?;
-    if e > cfg.max_epoch {
+    if e > cfg.params.max_epoch {
         return Err(ProgPowError::EpochTooHigh);
     }
     Ok(e)
@@ -629,23 +693,19 @@ pub fn context_for(cfg: &ProgPowConfig, height: u64) -> Result<Arc<EpochContext>
     let epoch = epoch_of(cfg, height)?;
     {
         let guard = contexts().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(c) = guard.iter().find(|c| {
-            c.epoch == epoch && c.seed == cfg.seed && c.parents == cfg.variant.dataset_parents
-        }) {
+        if let Some(c) = guard.iter().find(|c| same(c, cfg, epoch)) {
             return Ok(Arc::clone(c));
         }
     }
     // Build outside the lock; a racing duplicate build is harmless.
-    let built = Arc::new(EpochContext::build(
+    let built = Arc::new(EpochContext::build_with(
         cfg.seed,
         epoch,
         cfg.variant.dataset_parents,
+        cfg.params,
     )?);
     let mut guard = contexts().lock().unwrap_or_else(|p| p.into_inner());
-    if !guard
-        .iter()
-        .any(|c| c.epoch == epoch && c.seed == cfg.seed && c.parents == cfg.variant.dataset_parents)
-    {
+    if !guard.iter().any(|c| same(c, cfg, epoch)) {
         if guard.len() >= CONTEXT_CACHE_SLOTS {
             guard.remove(0);
         }

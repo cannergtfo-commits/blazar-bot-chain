@@ -33,6 +33,8 @@ pub const DATASET_BYTES_GROWTH: u64 = 1 << 23;
 pub const CACHE_ROUNDS: u32 = 3;
 /// Ethash FNV prime.
 const FNV_PRIME: u32 = 0x0100_0193;
+/// Domain tag for the BBC epoch seed (makes BBC's DAG distinct from other ProgPoW chains).
+pub const EPOCH_SEED_TAG: &str = "BBC/v1/progpow-epoch-seed";
 
 /// One 512-bit item as 16 little-endian words.
 pub type Item = [u32; 16];
@@ -59,13 +61,7 @@ pub fn epoch_seed(kind: SeedKind, epoch: u32) -> [u8; 32] {
             }
             s
         }
-        SeedKind::Bbc => {
-            tagged_hash(
-                crate::progpow_params::EPOCH_SEED_TAG,
-                &[&u64::from(epoch).to_le_bytes()],
-            )
-            .0
-        }
+        SeedKind::Bbc => tagged_hash(EPOCH_SEED_TAG, &[&u64::from(epoch).to_le_bytes()]).0,
     }
 }
 
@@ -91,9 +87,19 @@ fn is_prime(n: u64) -> bool {
 
 /// Light-cache size in bytes for `epoch` (Ethash formula). `None` on overflow.
 pub fn cache_size(epoch: u32) -> Option<u64> {
-    let mut sz = CACHE_BYTES_GROWTH
+    cache_size_with(CACHE_BYTES_INIT, CACHE_BYTES_GROWTH, epoch)
+}
+
+/// Full dataset (DAG) size in bytes for `epoch` (Ethash formula). `None` on overflow.
+pub fn dataset_size(epoch: u32) -> Option<u64> {
+    dataset_size_with(DATASET_BYTES_INIT, DATASET_BYTES_GROWTH, epoch)
+}
+
+/// Ethash cache-size formula with custom init/growth (largest prime item count below).
+pub fn cache_size_with(init: u64, growth: u64, epoch: u32) -> Option<u64> {
+    let mut sz = growth
         .checked_mul(u64::from(epoch))?
-        .checked_add(CACHE_BYTES_INIT)?
+        .checked_add(init)?
         .checked_sub(HASH_BYTES)?;
     while !is_prime(sz.checked_div(HASH_BYTES)?) {
         sz = sz.checked_sub(HASH_BYTES.checked_mul(2)?)?;
@@ -101,11 +107,11 @@ pub fn cache_size(epoch: u32) -> Option<u64> {
     Some(sz)
 }
 
-/// Full dataset (DAG) size in bytes for `epoch` (Ethash formula). `None` on overflow.
-pub fn dataset_size(epoch: u32) -> Option<u64> {
-    let mut sz = DATASET_BYTES_GROWTH
+/// Ethash dataset-size formula with custom init/growth.
+pub fn dataset_size_with(init: u64, growth: u64, epoch: u32) -> Option<u64> {
+    let mut sz = growth
         .checked_mul(u64::from(epoch))?
-        .checked_add(DATASET_BYTES_INIT)?
+        .checked_add(init)?
         .checked_sub(MIX_BYTES)?;
     while !is_prime(sz.checked_div(MIX_BYTES)?) {
         sz = sz.checked_sub(MIX_BYTES.checked_mul(2)?)?;

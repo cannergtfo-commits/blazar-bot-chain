@@ -13,6 +13,74 @@ pub enum PowKind {
     DevSha3,
 }
 
+/// ProgPoW tuning knobs that are free to differ per chain without touching the kernel's
+/// structure. `LANES` (16), `REGS` (32), `DAG_LOADS` (4) and the 16 KiB cache are fixed
+/// at compile time in `bbc-pow`: they shape the GPU kernel (warp layout, register file,
+/// shared memory) and changing them is a much larger, separately reviewed change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProgPowParams {
+    /// Blocks per DAG epoch.
+    pub epoch_length: u64,
+    /// Blocks per random program (`PROGPOW_PERIOD`).
+    pub period_length: u64,
+    /// Main-loop iterations = DAG accesses per hash (`PROGPOW_CNT_DAG`).
+    pub cnt_dag: u32,
+    /// Cache (shared-memory) ops per loop (`PROGPOW_CNT_CACHE`).
+    pub cnt_cache: u32,
+    /// Random math ops per loop (`PROGPOW_CNT_MATH`).
+    pub cnt_math: u32,
+    /// Light-cache bytes at epoch 0.
+    pub cache_bytes_init: u64,
+    /// Light-cache growth per epoch.
+    pub cache_bytes_growth: u64,
+    /// DAG bytes at epoch 0.
+    pub dataset_bytes_init: u64,
+    /// DAG growth per epoch.
+    pub dataset_bytes_growth: u64,
+    /// Highest epoch a verifier evaluates; beyond it headers fail closed.
+    pub max_epoch: u32,
+}
+
+const MIB: u64 = 1 << 20;
+
+/// The published ProgPoW 0.9.4 parameters (Ethash sizes, 30,000-block epochs). Only used
+/// to check the reference test vectors.
+pub const PROGPOW_REFERENCE_0_9_4: ProgPowParams = ProgPowParams {
+    epoch_length: 30_000,
+    period_length: 10,
+    cnt_dag: 64,
+    cnt_cache: 11,
+    cnt_math: 18,
+    cache_bytes_init: 16 * MIB,
+    cache_bytes_growth: 128 * 1024,
+    dataset_bytes_init: 1024 * MIB,
+    dataset_bytes_growth: 8 * MIB,
+    max_epoch: 2047,
+};
+
+/// **PROPOSED, NOT FINAL (flagged for review, SPEC section 4.2.1)**: BBC-specific ProgPoW
+/// parameters. Goal: off-the-shelf KawPow/ProgPoW kernels and rented rigs cannot point at
+/// BBC unchanged, while an 8 GB consumer card (RTX 2070 Super class) stays viable for
+/// about 15 years of DAG growth.
+/// * 15,000-block epochs (~5.2 days at 30 s).
+/// * Period 4 blocks (~2 min, the same wall-clock period as reference ProgPoW at 13 s).
+/// * `cnt_cache` 12 / `cnt_math` 20 (reference 11 / 18): a different program shape, so
+///   reference kernels produce wrong hashes; compute/bandwidth balance stays close.
+/// * `cnt_dag` 64 unchanged (keeps memory bandwidth per hash, the memory-hard core).
+/// * DAG 3 GiB at launch, +4 MiB per epoch (~280 MiB per year); light cache 1/64 of it.
+pub const PROGPOW_BBC_PROPOSED: ProgPowParams = ProgPowParams {
+    epoch_length: 15_000,
+    period_length: 4,
+    cnt_dag: 64,
+    cnt_cache: 12,
+    cnt_math: 20,
+    cache_bytes_init: 48 * MIB,
+    cache_bytes_growth: 64 * 1024,
+    dataset_bytes_init: 3 * 1024 * MIB,
+    dataset_bytes_growth: 4 * MIB,
+    max_epoch: 2047,
+};
+
 /// Supply policy (owner decision D1, **decided 2026-12-06: hard cap, no tail emission**).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmissionPolicy {
@@ -57,6 +125,8 @@ pub struct ChainParams {
     pub chain_id: u32,
     /// PoW function.
     pub pow: PowKind,
+    /// ProgPoW tuning (used when `pow` is [`PowKind::ProgPow094`]).
+    pub progpow: ProgPowParams,
     /// Target seconds between blocks.
     pub target_block_time_secs: u64,
     /// ASERT difficulty half-life in seconds.
@@ -110,6 +180,7 @@ impl ChainParams {
             network,
             chain_id,
             pow,
+            progpow: PROGPOW_BBC_PROPOSED,
             target_block_time_secs: 30,
             asert_half_life_secs: 2 * 60 * 60,
             pow_limit,

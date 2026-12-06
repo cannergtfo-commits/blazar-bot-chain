@@ -56,6 +56,8 @@ pub mod tags {
     pub const MERKLE_NODE: &str = "BBC/v1/merkle-node";
     /// Contract address derivation.
     pub const CONTRACT_ADDRESS: &str = "BBC/v1/contract-address";
+    /// Key-rotation proof-of-possession message (signed by the NEW key).
+    pub const KEY_ROTATION: &str = "BBC/v1/key-rotation";
 }
 
 /// `SHA3-256(len(tag) || tag || part_0 || part_1 || ...)`.
