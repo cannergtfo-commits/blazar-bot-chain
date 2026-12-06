@@ -1,0 +1,27 @@
+[package]
+name = "bbc-adversarial"
+description = "Adversarial property and invariant tests for Blazar Bot Chain (security track T10)"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# Stand-alone workspace so the root Cargo.toml (owned by the build tracks) needs no edit.
+# Run from this directory:  cargo test --release
+[workspace]
+
+[dependencies]
+bbc-crypto = { path = "../../crates/bbc-crypto", features = ["signing"] }
+bbc-types = { path = "../../crates/bbc-types" }
+bbc-consensus = { path = "../../crates/bbc-consensus" }
+bbc-pow = { path = "../../crates/bbc-pow" }
+bbc-state = { path = "../../crates/bbc-state" }
+bbc-runtime = { path = "../../crates/bbc-runtime" }
+
+[dev-dependencies]
+bbc-mempool = { path = "../../crates/bbc-mempool" }
+proptest = "1"
+
+[profile.test]
+opt-level = 2
+overflow-checks = true

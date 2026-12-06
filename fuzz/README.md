@@ -2,10 +2,27 @@
 
 Requires nightly + cargo-fuzz: `cargo install cargo-fuzz`, then from repo root:
 
-    cargo +nightly fuzz run decode_tx -- -max_total_time=600
-    cargo +nightly fuzz run decode_header -- -max_total_time=600
-    cargo +nightly fuzz run parse_address -- -max_total_time=600
+    cargo +nightly fuzz run <target> -- -max_total_time=600
+
+| Target | Entry point | Properties checked |
+|---|---|---|
+| `decode_tx` | `SignedTx::decode_untrusted` | no panic; decode ⇒ re-encode is byte-identical (canonical) |
+| `decode_header` | `BlockHeader::from_canonical_bytes` | same |
+| `parse_address` | `Address::decode` | no panic; lowercase canonical round trip |
+| `verify_sig` | `bbc_crypto::verify_signature` (ML-DSA-65) | no panic on any input; random/mutated signature, key, message or context never verifies (malleability / domain-separation smoke test) |
+| `asert` | `difficulty::next_target` | always in `1..=pow_limit`; monotone in time and height; on-schedule = anchor target |
+| `emission` | `emission::{block_reward,total_issued}` | no premine; reward non-increasing after slow start; closed form = running sum; ≤ 21 M BBC |
+| `base_fee` | `fees::{next_base_fee,effective_tip}` | ≥ floor; ≤ 1/8 step; direction follows gas vs target; tip bounds |
+| `validate_header` | `validate::validate_header` | no panic; accepted ⇒ real child with ASERT target and valid PoW; nothing validates off regtest in Phase 1 |
+| `apply_tx` | `bbc_runtime::apply_tx` | error ⇒ state unchanged; success ⇒ correct signature by the authoritative key, supply − burn conserved, nonce +1, gas bounds |
+| `mempool` | `Mempool::{insert,remove}` | no panic; count cap; duplicate handling; accounting drains to empty |
+
+`apply_tx` and `verify_sig` sign/verify ML-DSA per run, so they are slow (~200–300 exec/s);
+give them the longest budgets. Pending until the code exists: block/body decoding,
+WASM validator + gas metering (T5), p2p message parsers (T3), ProgPoW verifier (T2),
+pool share-chain messages (T11).
 
 Every consensus-facing decoder, the ASERT function, the runtime `apply_tx`, the WASM
 validator and every p2p message parser gets a target (see docs/SECURITY-PROCESS.md).
-Crashes found are committed as regression tests in the owning crate.
+Crashes found are committed as regression tests in the owning crate (or in
+`tests/adversarial/`).

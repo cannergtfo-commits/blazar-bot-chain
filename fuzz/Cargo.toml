@@ -10,8 +10,14 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
 bbc-types = { path = "../crates/bbc-types" }
-bbc-crypto = { path = "../crates/bbc-crypto" }
+bbc-crypto = { path = "../crates/bbc-crypto", features = ["signing"] }
+bbc-consensus = { path = "../crates/bbc-consensus" }
+bbc-pow = { path = "../crates/bbc-pow" }
+bbc-state = { path = "../crates/bbc-state" }
+bbc-runtime = { path = "../crates/bbc-runtime" }
+bbc-mempool = { path = "../crates/bbc-mempool" }
 
 [[bin]]
 name = "decode_tx"
@@ -28,5 +34,47 @@ doc = false
 [[bin]]
 name = "parse_address"
 path = "fuzz_targets/parse_address.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "verify_sig"
+path = "fuzz_targets/verify_sig.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "asert"
+path = "fuzz_targets/asert.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "emission"
+path = "fuzz_targets/emission.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "base_fee"
+path = "fuzz_targets/base_fee.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "validate_header"
+path = "fuzz_targets/validate_header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "apply_tx"
+path = "fuzz_targets/apply_tx.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "mempool"
+path = "fuzz_targets/mempool.rs"
 test = false
 doc = false
