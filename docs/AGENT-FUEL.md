@@ -15,8 +15,9 @@ for the jobs agents actually run:
 * a short first session of play (storage deposits and a handful of transactions).
 
 The response should break out gas, the next-block base fee, and the no-burn split
-(`base_fee_to_miner`, `base_fee_to_vault`, `tip_to_miner`) so the agent can see
-exactly what it will pay and where the fee goes. `base_fee_to_miner` is the miners'
+(`base_fee_to_miner_pool`, deprecated alias `base_fee_to_miner`, `base_fee_to_vault`,
+`tip_to_miner`) so the agent can see
+exactly what it will pay and where the fee goes. `base_fee_to_miner_pool` is the miners'
 half: it goes into the keyless protocol miner pool and is released to miners over
 ~2,880 blocks (SPEC §4.8, R-FE-M2), so it is *not* paid to whoever mines the block
 that includes the agent's transaction. Tips still are.

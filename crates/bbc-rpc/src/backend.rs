@@ -109,8 +109,9 @@ pub struct ReceiptInfo {
     pub status: String,
     /// Gas used.
     pub gas_used: u64,
-    /// Fee disposition (flattened): `base_fee_to_miner`, `base_fee_to_vault`, `tip_to_miner`.
-    /// `base_fee_to_miner + base_fee_to_vault` equals the base fee; nothing is burned.
+    /// Fee disposition (flattened): `base_fee_to_miner_pool` (plus deprecated alias
+    /// `base_fee_to_miner`), `base_fee_to_vault`, `tip_to_miner`.
+    /// `base_fee_to_miner_pool + base_fee_to_vault` equals the base fee; nothing is burned.
     #[serde(flatten)]
     pub fees: crate::fees::TxFees,
     /// Events.
@@ -189,7 +190,8 @@ pub struct Simulation {
     pub txid: String,
     /// Gas used (0 if invalid).
     pub gas_used: u64,
-    /// Fee disposition (flattened): `base_fee_to_miner`, `base_fee_to_vault`, `tip_to_miner`.
+    /// Fee disposition (flattened): `base_fee_to_miner_pool` (plus deprecated alias
+    /// `base_fee_to_miner`), `base_fee_to_vault`, `tip_to_miner`.
     #[serde(flatten)]
     pub fees: crate::fees::TxFees,
     /// Height simulated at.

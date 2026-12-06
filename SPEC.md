@@ -442,8 +442,13 @@ main input if D1 is ever revisited (a hard fork).
   pool** at the keyless address `H("BBC/v1/miner-pool")` (`bbc-consensus::miner_pool`),
   and every block pays its miner a release from that pool:
   * `release = floor(pool_before / K)` with `K = pool_release_blocks = 2,880` (~1 day,
-    same on every network); if `pool_before < K` base units the **whole pool** is released,
-    so no dust is ever stuck.
+    same on every network); if `pool_before < K` base units the **whole pool** is released.
+    The pool math itself therefore drains to zero when no new fees arrive.
+  * **INFO (dust residue, review of 5af7a67):** the coinbase dust floor is 0.0001 BBC. If
+    the subsidy is zero (past about 260 M blocks) and fees are tiny, a release below that
+    floor cannot be claimed. The pool then idles at roughly `K × dust` = 0.288 BBC and is
+    released once fees lift it. Funds are not lost. Pinned by
+    `stranded_pool_floor_when_subsidy_is_zero`. No action.
   * `pool_before` is the pool balance in the **parent** block's post-state. The release
     is computed once per height (consecutive-height guard in `MinerPool::settle`), and
     the block's own miner half is credited **after** the release is computed:
@@ -536,22 +541,57 @@ measured blocks, same block winners in every run. Full table:
 
 Pure self-dealing (ε = 1, no base-fee uplift): the miner recovers ≈ `(1 + s)/2` of each
 unit it stuffs under the old rule and ≈ `(h + s)/2` with smoothing (test
-`recovery_matches_closed_form`), so stuffing is always a loss in both regimes, and a
+`recovery_matches_closed_form`), so stuffing is a loss in both regimes at ε = 1, and a
 much bigger one with smoothing.
 
 **Reading.** Smoothing lowers the stuffing payoff in every cell (CI asserts this on a
-smaller grid), and removes it entirely for a pure miner (`s = 0`) at every tested `h` and
-ε. What remains is **base-fee manipulation**: when organic demand is very inelastic
-(ε = 0.25) and the miner also holds a large share of the effective vault stake
-(`s ≥ 0.25` with `h ≥ 0.4`, or `s = 0.5`), pushing the base fee up extracts more from
-organic users than stuffing costs, and the miner gets that back through its pool *and*
-vault shares. No fee split that pays base fees to parties the miner can also be removes
-this entirely (only a burn does, which the owner rejected, D6). Mitigations: the
-±12.5%/block elasticity bound, the vault warm-up and unbonding, and testnet monitoring of
-base fee vs utilisation and of vault stake concentration among large miners. The
-lawyer-friendly variant (both halves through the pool, no holder vault, §11) would cap
-recovery at `h` and make the `s` column irrelevant; this pool mechanism already
-implements it.
+smaller grid; the extended grid in `tests/adversarial/tests/fee_stuffing_extra.rs` held it
+too: smoothed Δ ≤ immediate Δ + 0.5 pt across 64 cells × 3 seeds).
+
+"Pure self-dealing is always a loss" for a miner with no vault stake (`s = 0`) holds
+**only for ε ≥ 0.25** (every `s = 0` cell in the table above is negative, −11% to −27%
+smoothed). It does **not** hold at lower elasticity (R-FM-M1):
+
+* **ε = 0.1, s = 0:** stuffing still pays at `h ≥ 0.25` under smoothing, roughly +2% at
+  `h = 0.25` and +33% at `h = 0.40` (up to +70% at `h = 0.5`). With ±20% demand noise it
+  is about +2.6% and +34.5%. The immediate rule is much worse (about +120% at `h = 0.4`).
+  Smoothing cuts the gain by 2–4×, not to zero.
+* **ε = 0 (price-insensitive demand):** a very large gain under both rules, because
+  stuffing ratchets the base fee up and nothing pulls it down until the model's 16×B*
+  cutoff. Demand noise does not fix it. This is the degenerate edge, but it shows the
+  attack works whenever demand barely reacts to price.
+
+The remaining profitable region at ε ≥ 0.25 is **base-fee manipulation**, not
+self-dealing recovery: when organic demand is very inelastic (ε = 0.25) and the miner
+also holds a large share of the effective vault stake (`s ≥ 0.25` with `h ≥ 0.4`, or
+`s = 0.5`), pushing the base fee up extracts more from organic users than stuffing
+costs, and the miner gets that back through its pool *and* vault shares. At ε ≤ 0.1 the
+same manipulation pays even at `s = 0` (from organic users alone). No fee split that pays
+base fees to parties the miner can also be removes this entirely (only a burn does, which
+the owner rejected, D6).
+
+The ±12.5%/block base-fee change bound (the EIP-1559 step; denominators 8/16/32) does
+**not** help: a sweep of those denominators left the gain unchanged, because the gain
+comes from the new equilibrium, not the ramp speed. Do not rely on it as a mitigation.
+The vault warm-up and unbonding still bound just-in-time staking.
+
+**Testnet go/no-go and monitoring (R-FM-M1).** Measured demand elasticity ε is a go/no-go
+metric on testnet. If measured ε comes out below about 0.25, the economics must be
+revisited before mainnet. Monitor, with alert thresholds:
+
+* the share of effective vault stake held by the top 1, 5 and 10 addresses (alert if one
+  entity has more than 25%);
+* correlation of top miners with top stakers;
+* base fee vs utilisation (sustained base fee growth with blocks mostly above target from
+  one miner);
+* the per-miner share of full blocks.
+
+Candidate non-burn mitigations if monitoring shows trouble (design for later, not now): a
+per-address cap on effective vault stake, or sub-linear weight; the "both halves through
+the pool, no holder vault" variant (it removes the `s` column but not the ε ≤ 0.1
+miner-only case); a longer release window. The lawyer-friendly variant (both halves
+through the pool, no holder vault, §11) would cap recovery at `h` and make the `s` column
+irrelevant; this pool mechanism already implements that half of it.
 
 ### 4.9 Block limits (starting values)
 Block gas limit 30 M (fixed in v1, not miner-voted, so miners cannot ratchet it up). Max

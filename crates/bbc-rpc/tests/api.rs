@@ -127,10 +127,19 @@ fn simulate_matches_execution() {
     )["result"]
         .clone();
     assert_eq!(rcpt["gas_used"], sim["gas_used"]);
-    assert_eq!(rcpt["base_fee_to_miner"], sim["base_fee_to_miner"]);
+    assert_eq!(
+        rcpt["base_fee_to_miner_pool"],
+        sim["base_fee_to_miner_pool"]
+    );
+    assert_eq!(rcpt["base_fee_to_miner_pool"], rcpt["base_fee_to_miner"]);
+    assert_eq!(sim["base_fee_to_miner_pool"], sim["base_fee_to_miner"]);
     assert_eq!(rcpt["base_fee_to_vault"], sim["base_fee_to_vault"]);
     assert_eq!(rcpt["tip_to_miner"], sim["tip_to_miner"]);
-    let miner: u128 = rcpt["base_fee_to_miner"].as_str().unwrap().parse().unwrap();
+    let miner: u128 = rcpt["base_fee_to_miner_pool"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     let vault: u128 = rcpt["base_fee_to_vault"].as_str().unwrap().parse().unwrap();
     let tip: u128 = rcpt["tip_to_miner"].as_str().unwrap().parse().unwrap();
     // Invariant (matches `bbc_consensus::fees::split_base_fee`): miner + vault == base fee.

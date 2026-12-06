@@ -75,12 +75,19 @@ its PR.
   block's own fees; exactly one settlement per height; vault payouts ≤ inflows (exact
   scaled accumulator, rounding down). Pool and vault have no admin key; the pool address
   is refused as tx sender, recipient, block miner and coinbase output. Warm-up defeats
-  just-in-time staking; unbonding delay bounds fast exits. Residual (SPEC §4.8.2): pure
-  self-dealing recovers only ≈ (h + s)/2 per unit stuffed, always a loss; base-fee
-  manipulation stays profitable only with very inelastic demand and a miner that also
-  holds a large vault-stake share (e.g. h = 0.4, s = 0.25, ε = 0.25: +4.5%, down from
-  +25.9% without smoothing). Monitor base fee vs utilisation and vault stake
-  concentration on testnet; vault overflow is impossible for realistic supply (21 M
-  BBC × 10^30 scale fits U256 comfortably) but `MIN_STAKE` must be enforced by T4.
+  just-in-time staking; unbonding delay bounds fast exits. Residual (SPEC §4.8.2,
+  R-FM-M1): pure self-dealing recovers only ≈ (h + s)/2 per unit stuffed and is a loss at
+  ε = 1; "always a loss" for a pure miner (`s = 0`) holds only for ε ≥ 0.25. At ε ≤ 0.1,
+  base-fee ratcheting pays even at s = 0 (about +2% at h = 0.25 and +33% at h = 0.40
+  under smoothing; the immediate rule is much worse). At ε ≥ 0.25, base-fee manipulation
+  stays profitable only with very inelastic demand and a miner that also holds a large
+  vault-stake share (e.g. h = 0.4, s = 0.25, ε = 0.25: +4.5%, down from +25.9% without
+  smoothing). The ±12.5%/block fee-step denominator does not reduce that gain. Measured
+  ε is a testnet go/no-go metric (revisit economics before mainnet if ε < about 0.25).
+  Monitor, with alerts: top-1/5/10 effective vault-stake shares (alert if one entity has
+  more than 25%); correlation of top miners with top stakers; sustained base-fee growth
+  with blocks mostly above target from one miner; per-miner share of full blocks. Vault
+  overflow is impossible for realistic supply (21 M BBC × 10^30 scale fits U256
+  comfortably) but `MIN_STAKE` must be enforced by T4.
 * **Regulatory.** Fee revenue to stakers raises securities risk (SPEC §11, lawyer
   question).

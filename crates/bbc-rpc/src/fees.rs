@@ -9,7 +9,8 @@
 //! miner half is credited to the keyless protocol miner pool and released to miners over
 //! ~2,880 blocks (`floor(pool / 2880)` per block, R-FE-M2), not to the miner of the
 //! block that includes the tx. Tips go 100% to that block's miner. Nothing is burned.
-//! The JSON field keeps its name `base_fee_to_miner` (it is still the miners' share).
+//! The canonical JSON field is `base_fee_to_miner_pool`. `base_fee_to_miner` is kept as a
+//! deprecated serialized alias (same value, one release; R-FM-L1).
 
 use crate::backend::Head;
 use bbc_consensus::fees::next_base_fee;
@@ -81,9 +82,12 @@ fn mul_div_floor(a: u128, num: u128, den: u128) -> u128 {
 pub struct TxFees {
     /// Miner share of the base fee (`floor(base_fee_total / 2)`), credited to the miner
     /// pool and released to miners over ~2,880 blocks (not to this block's miner at once).
+    pub base_fee_to_miner_pool: String,
+    /// Deprecated serialized alias of [`Self::base_fee_to_miner_pool`] for one release
+    /// (R-FM-L1). Always the same value; agents should read the new name.
     pub base_fee_to_miner: String,
-    /// Vault share of the base fee (the remainder). `base_fee_to_miner + base_fee_to_vault`
-    /// equals the base fee total.
+    /// Vault share of the base fee (the remainder).
+    /// `base_fee_to_miner_pool + base_fee_to_vault` equals the base fee total.
     pub base_fee_to_vault: String,
     /// Tip paid to the miner (100% of the effective tip).
     pub tip_to_miner: String,
@@ -96,8 +100,10 @@ impl TxFees {
     /// Split `base_fee_total` and attach `tip`.
     pub fn new(base_fee_total: u128, tip: u128) -> Self {
         let s = split_base_fee(base_fee_total);
+        let miner = s.miner.to_string();
         TxFees {
-            base_fee_to_miner: s.miner.to_string(),
+            base_fee_to_miner_pool: miner.clone(),
+            base_fee_to_miner: miner,
             base_fee_to_vault: s.vault.to_string(),
             tip_to_miner: tip.to_string(),
             fee_split_live: FEE_SPLIT_LIVE,
@@ -130,7 +136,11 @@ pub struct FeeEstimate {
     pub max_total_fee: Option<String>,
     /// Gas limit used for `max_total_fee` and the split totals below.
     pub gas_limit: Option<u64>,
-    /// Miner share of `gas_limit × next_base_fee` (absent if no gas limit was given).
+    /// Miner-pool share of `gas_limit × next_base_fee` (absent if no gas limit was given).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_fee_to_miner_pool: Option<String>,
+    /// Deprecated serialized alias of [`Self::base_fee_to_miner_pool`] for one release
+    /// (R-FM-L1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_fee_to_miner: Option<String>,
     /// Vault share of `gas_limit × next_base_fee`.
@@ -154,7 +164,7 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
             u128::from(g).saturating_mul(normal),
         );
         (
-            fees.base_fee_to_miner,
+            fees.base_fee_to_miner_pool,
             fees.base_fee_to_vault,
             fees.tip_to_miner,
         )
@@ -168,6 +178,7 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         max_fee_per_gas: max_fee.to_string(),
         max_total_fee: gas_limit.map(|g| u128::from(g).saturating_mul(max_fee).to_string()),
         gas_limit,
+        base_fee_to_miner_pool: split.as_ref().map(|s| s.0.clone()),
         base_fee_to_miner: split.as_ref().map(|s| s.0.clone()),
         base_fee_to_vault: split.as_ref().map(|s| s.1.clone()),
         tip_to_miner: split.as_ref().map(|s| s.2.clone()),
@@ -206,9 +217,10 @@ mod tests {
         let s = split_base_fee(base_total);
         assert_eq!(s.miner.checked_add(s.vault), Some(base_total));
         assert_eq!(
-            a.base_fee_to_miner.as_deref(),
+            a.base_fee_to_miner_pool.as_deref(),
             Some(s.miner.to_string().as_str())
         );
+        assert_eq!(a.base_fee_to_miner, a.base_fee_to_miner_pool);
         assert_eq!(
             a.base_fee_to_vault.as_deref(),
             Some(s.vault.to_string().as_str())
@@ -218,7 +230,35 @@ mod tests {
             Some((21_000u128 * 2_000_000_000).to_string().as_str())
         );
         let no_g = estimate(&p, &head, None);
-        assert!(no_g.base_fee_to_miner.is_none() && no_g.tip_to_miner.is_none());
+        assert!(
+            no_g.base_fee_to_miner_pool.is_none()
+                && no_g.base_fee_to_miner.is_none()
+                && no_g.tip_to_miner.is_none()
+        );
+    }
+
+    #[test]
+    fn serializes_canonical_pool_field_and_deprecated_alias() {
+        let fees = TxFees::new(7, 3);
+        let v = serde_json::to_value(&fees).unwrap();
+        assert_eq!(v["base_fee_to_miner_pool"], "3");
+        assert_eq!(v["base_fee_to_miner"], "3");
+        assert_eq!(v["base_fee_to_vault"], "4");
+        assert!(v.get("fee_split_live") == Some(&serde_json::json!(false)));
+        let est = estimate(
+            &ChainParams::regtest(),
+            &Head {
+                height: 1,
+                id: Hash32::ZERO,
+                base_fee: 8_000_000_000,
+                gas_used: 0,
+                timestamp: 0,
+            },
+            Some(21_000),
+        );
+        let ev = serde_json::to_value(&est).unwrap();
+        assert_eq!(ev["base_fee_to_miner_pool"], ev["base_fee_to_miner"]);
+        assert!(ev["base_fee_to_miner_pool"].is_string());
     }
 
     #[test]
