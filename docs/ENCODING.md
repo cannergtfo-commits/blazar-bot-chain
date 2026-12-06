@@ -22,7 +22,8 @@ Layouts:
   gas_limit u64 ‖ nonce u64 ‖ mix_hash [32]`. The PoW pre-image omits the last two fields.
 * **TxBody:**
   `chain_id u32 ‖ sender [32] ‖ nonce u64 ‖ valid_until u64 ‖ gas_limit u64 ‖
-  max_fee u128 ‖ max_tip u128 ‖ action`.
+  max_fee u128 ‖ max_tip u128 ‖ action ‖ max_storage_deposit u128`
+  (`max_storage_deposit` added in T4 review M-1; signing tag bumped to `BBC/v2/tx-sign`).
 * **Action:**
   * tag 0 Transfer: `to [32] ‖ amount u128`;
   * tag 1 RotateKey: `scheme u8 ‖ pk bytes ‖ pop bytes` (T4: `pop` is the new key's

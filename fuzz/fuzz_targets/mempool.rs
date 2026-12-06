@@ -42,6 +42,7 @@ fn tx(sender: u8, nonce: u8, tip: u16, pad: u16) -> SignedTx {
                 to: Address([9; 32]),
                 amount: Amount(1),
             },
+            max_storage_deposit: 0,
         },
         witness: Witness {
             scheme: 1,

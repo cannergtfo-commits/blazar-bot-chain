@@ -185,6 +185,12 @@ pub struct TxBody {
     pub max_priority_fee_per_gas: u128,
     /// The action.
     pub action: Action,
+    /// Most BBC (base units) this tx may lock as storage deposits (SPEC §7.1, review M-1),
+    /// summed over every deposit it is charged (contract code and storage growth). Signed,
+    /// so a contract can never lock more of the sender's balance than the sender agreed
+    /// to; exceeding it fails the tx (fee still paid, effects rolled back). Encoded after
+    /// the action.
+    pub max_storage_deposit: u128,
 }
 
 impl Canonical for TxBody {
@@ -197,6 +203,7 @@ impl Canonical for TxBody {
         put::u128(out, self.max_fee_per_gas);
         put::u128(out, self.max_priority_fee_per_gas);
         self.action.encode_to(out);
+        put::u128(out, self.max_storage_deposit);
     }
 
     fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
@@ -209,6 +216,7 @@ impl Canonical for TxBody {
             max_fee_per_gas: r.u128()?,
             max_priority_fee_per_gas: r.u128()?,
             action: Action::decode_from(r)?,
+            max_storage_deposit: r.u128()?,
         };
         if body.max_priority_fee_per_gas > body.max_fee_per_gas {
             return Err(DecodeError::Invalid("tip above max fee"));
@@ -224,7 +232,7 @@ impl TxBody {
     }
 
     /// The 32-byte message signed by a witness of scheme `scheme_id` (FIPS 204 context
-    /// `BBC/v1/tx`): `H("BBC/v1/tx-sign", chain_id ‖ genesis_id ‖ scheme_id ‖ txid)`.
+    /// `BBC/v1/tx`): `H("BBC/v2/tx-sign", chain_id ‖ genesis_id ‖ scheme_id ‖ txid)`.
     /// Binding the scheme id (security review R27-L5) means a signature can never be
     /// re-interpreted under another scheme once a second scheme or session keys exist.
     pub fn signing_message_for(&self, genesis_id: &Hash32, scheme_id: u8) -> Hash32 {
@@ -388,6 +396,7 @@ mod tests {
                 to: Address([9; 32]),
                 amount: Amount(5),
             },
+            max_storage_deposit: 0,
         }
     }
 

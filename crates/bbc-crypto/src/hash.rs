@@ -46,8 +46,9 @@ pub mod tags {
     pub const TX_ID: &str = "BBC/v1/txid";
     /// Transaction witness commitment (body + signatures).
     pub const TX_WITNESS: &str = "BBC/v1/wtxid";
-    /// Signing message for a transaction.
-    pub const TX_SIGN: &str = "BBC/v1/tx-sign";
+    /// Signing message for a transaction. `v2` since the body gained the signed
+    /// `max_storage_deposit` field (T4 review M-1): no v1 signature verifies under it.
+    pub const TX_SIGN: &str = "BBC/v2/tx-sign";
     /// Account address derivation.
     pub const ADDRESS: &str = "BBC/v1/address";
     /// Merkle tree leaf.
@@ -56,6 +57,8 @@ pub mod tags {
     pub const MERKLE_NODE: &str = "BBC/v1/merkle-node";
     /// Contract address derivation.
     pub const CONTRACT_ADDRESS: &str = "BBC/v1/contract-address";
+    /// Storage-deposit ledger namespace of a contract (T4 review M-2).
+    pub const DEPOSIT_LEDGER: &str = "BBC/v1/deposit-ledger";
     /// Key-rotation proof-of-possession message (signed by the NEW key).
     pub const KEY_ROTATION: &str = "BBC/v1/key-rotation";
     /// Keyless protocol miner pool account (R-FE-M2): `H(MINER_POOL)` with no parts. No

@@ -66,6 +66,7 @@ fn transfer(
             to: to.addr,
             amount: Amount(amount),
         },
+        max_storage_deposit: 0,
     };
     let sig = from
         .kp
