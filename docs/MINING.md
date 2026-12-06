@@ -106,7 +106,7 @@ key to mine: it needs an address to be paid to.
 ## 6. Performance reference
 
 Measured on the 8-vCPU development box (no GPU), release build, BBC parameters:
-ProgPoW light-evaluation CPU mining ≈ 600 H/s on 8 threads (≈ 67 H/s per thread), epoch
+ProgPoW light-evaluation CPU mining ≈ 600-810 H/s on 8 threads (≈ 67-81 H/s per thread; varies with box load), epoch
 setup ≈ 1.6 s. The CPU miner exists for tests, regtest and verification; it is not
 competitive with GPUs. GPU numbers will be published in
 [BENCHMARKS-D7.md](BENCHMARKS-D7.md) once measured.

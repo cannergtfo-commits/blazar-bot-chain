@@ -84,6 +84,6 @@ you want a steady-state number: rerun with `-Seconds 120`).
 
 | Card | Driver | Backend | Set | H/s | setup s | Notes |
 |---|---|---|---|---|---|---|
-| (dev box, 8 vCPU, no GPU) | n/a | cpu | bbc-proposed | ≈ 600 | 1.5 | CPU light evaluation; reference only, not a GPU proxy |
+| (dev box, 8 vCPU, no GPU) | n/a | cpu | bbc-proposed | ≈ 600-810 | 1.5 | CPU light evaluation; reference only, not a GPU proxy |
 
 GPU rows: none yet.
