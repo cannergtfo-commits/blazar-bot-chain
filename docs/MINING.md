@@ -50,9 +50,11 @@ bbc-miner bench --backend cuda --seconds 30
 ```
 
 **GPU status:** the CUDA and OpenCL kernels are generated from the verifier's own
-parameters and checked on the CPU (emulator, host-compiled C, libclang syntax check), but
-they **have not yet run on real GPU hardware**. Before any testnet miner release the
-kernel-vs-verifier test must pass on NVIDIA and AMD:
+parameters and checked on the CPU (emulator, host-compiled C, libclang syntax check).
+On real hardware, both kernels pass the kernel-vs-verifier test (10,016 random triples,
+0 mismatches each) on an **NVIDIA RTX 2070 Super** (Turing, driver 610.88, CUDA via NVRTC 12
+and NVIDIA OpenCL), 2026-12-06. **AMD has not been tested yet.** Before any testnet miner
+release the test must also pass on AMD (OpenCL) and more NVIDIA generations:
 
 ```sh
 BBC_REQUIRE_GPU=1 cargo test --release -p bbc-miner-gpu --features cuda \
