@@ -259,3 +259,161 @@ fn every_op_kind_executes() {
     assert!(r.is_ok(), "{r:?}");
     assert!(used > 20_000);
 }
+
+// ---------------------------------------------------------------------------------------
+// Re-check of the R-B1-M1 fix (review-81e1ef0.md, "Re-check 5fb2bc7").
+
+/// Each frame grows by `grow` pages (a refused grow is not an error: the frame keeps its
+/// smaller memory), emits an event only if it ended up with the full `initial + grow` pages,
+/// then calls itself. Events = frames that obtained their full memory.
+fn nesting_module(initial: u32, grow: u32) -> Vec<u8> {
+    let want = initial + grow;
+    let src = format!(
+        r#"(module
+  (import "bbc" "call" (func $call (param i32 i32 i32 i32 i32 i32 i64) (result i32)))
+  (import "bbc" "self_address" (func $self (param i32)))
+  (import "bbc" "emit" (func $emit (param i32 i32 i32)))
+  (memory (export "memory") {initial} 256)
+  (func (export "run")
+    (drop (memory.grow (i32.const {grow})))
+    (if (i32.eq (memory.size) (i32.const {want}))
+      (then (call $emit (i32.const 0) (i32.const 0) (i32.const 0))))
+    (call $self (i32.const 0))
+    (drop (call $call (i32.const 0) (i32.const 32) (i32.const 64) (i32.const 3) (i32.const 0) (i32.const 0) (i64.const 0))))
+  (data (i32.const 64) "run"))"#
+    );
+    with_custom(
+        wat::parse_str(&src).expect("wat"),
+        "bbc.reentrancy",
+        b"allow",
+    )
+}
+
+fn frames_started(initial: u32, grow: u32) -> usize {
+    let mut host = MemoryHost::new();
+    let code = nesting_module(initial, grow);
+    host.deploy(ME, code.clone());
+    let (r, _) = run(&mut host, &code, 30_000_000);
+    r.expect("top-level call");
+    host.events.len()
+}
+
+/// The per-tx budget is 512 pages. It must bind whether the pages are declared or grown,
+/// and parents stay counted while children run.
+#[test]
+fn per_tx_memory_budget_binds_declared_and_grown_pages() {
+    assert_eq!(
+        frames_started(200, 0),
+        2,
+        "declared 200 pages: 2 frames fit in 512"
+    );
+    assert_eq!(
+        frames_started(1, 199),
+        2,
+        "grown to 200 pages: 2 frames fit in 512"
+    );
+    assert_eq!(frames_started(100, 0), 5, "100 pages: 5 frames fit in 512");
+    assert_eq!(frames_started(256, 0), 2, "two maximal frames");
+    // Small frames are not penalised: depth limit (64) binds first.
+    assert!(frames_started(1, 0) >= 60);
+    // Growth past the budget is refused (memory.grow returns -1), never granted.
+    assert_eq!(
+        frames_started(1, 255),
+        2,
+        "grown to 256 pages: only 2 frames get it"
+    );
+}
+
+/// The memory fix must not charge *less* than growing for any size, and the surcharge must
+/// not be a large fudge: compare declared-N against grow-to-N for several N.
+#[test]
+fn initial_memory_never_cheaper_than_grow_and_surcharge_is_small() {
+    let (_, base) = run(&mut MemoryHost::new(), &single_frame(1), 30_000_000);
+    for n in [1u32, 2, 3, 16, 100, 255, 256] {
+        let (_, decl) = run(&mut MemoryHost::new(), &single_frame(n), 30_000_000);
+        let src = format!(
+            r#"(module (memory (export "memory") 1 256) (func (export "run") (drop (memory.grow (i32.const {})))))"#,
+            n - 1
+        );
+        let (_, grown) = run(
+            &mut MemoryHost::new(),
+            &wat::parse_str(src).expect("wat"),
+            30_000_000,
+        );
+        println!("N={n}: declared {decl}, grow-to-N {grown}, base(1 page) {base}");
+        if n > 1 {
+            assert!(
+                decl >= grown,
+                "declared {n} pages ({decl}) cheaper than growing ({grown})"
+            );
+            assert!(
+                decl - grown < 64,
+                "surcharge slack {} gas is large",
+                decl - grown
+            );
+        }
+    }
+}
+
+/// Measurement: peak RSS of the worst legal nesting under the per-tx budget.
+#[test]
+#[ignore = "measurement"]
+fn nested_memory_pressure_probe_after_fix() {
+    let before = rss_kib();
+    for (init, label) in [
+        (256u32, "2 x 16 MiB"),
+        (128, "4 x 8 MiB"),
+        (8, "64 x 512 KiB"),
+    ] {
+        let mut host = MemoryHost::new();
+        let code = mem_module(init, true);
+        host.deploy(ME, code.clone());
+        let t = std::time::Instant::now();
+        let (r, used) = run(&mut host, &code, 30_000_000);
+        println!(
+            "{label}: {:?}, gas {used}, {:.1} ms, peak RSS +{} MiB",
+            r.map(|o| o.len()),
+            t.elapsed().as_secs_f64() * 1e3,
+            rss_kib().saturating_sub(before) / 1024
+        );
+    }
+}
+
+/// Measurement: nested frames of near-maximal code size (compiled module + value stack per
+/// live frame), bounded by gas rather than the memory budget.
+#[test]
+#[ignore = "measurement"]
+fn nested_big_code_probe() {
+    let filler = format!(
+        "(local $x i32) {}",
+        "(local.set $x (i32.add (local.get $x) (i32.const 3)))".repeat(8_000)
+    );
+    let src = format!(
+        r#"(module
+  (import "bbc" "call" (func $call (param i32 i32 i32 i32 i32 i32 i64) (result i32)))
+  (import "bbc" "self_address" (func $self (param i32)))
+  (memory (export "memory") 1 1)
+  (func $pad {filler})
+  (func (export "run")
+    (call $self (i32.const 0))
+    (drop (call $call (i32.const 0) (i32.const 32) (i32.const 64) (i32.const 3) (i32.const 0) (i32.const 0) (i64.const 0))))
+  (data (i32.const 64) "run"))"#
+    );
+    let code = with_custom(
+        wat::parse_str(&src).expect("wat"),
+        "bbc.reentrancy",
+        b"allow",
+    );
+    let before = rss_kib();
+    let mut host = MemoryHost::new();
+    host.deploy(ME, code.clone());
+    let t = std::time::Instant::now();
+    let (r, used) = run(&mut host, &code, 30_000_000);
+    println!(
+        "code {} KiB nested: {:?}, gas {used}, {:.1} ms, peak RSS +{} MiB",
+        code.len() / 1024,
+        r.map(|o| o.len()),
+        t.elapsed().as_secs_f64() * 1e3,
+        rss_kib().saturating_sub(before) / 1024
+    );
+}

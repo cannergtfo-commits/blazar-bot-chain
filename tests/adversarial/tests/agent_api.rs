@@ -236,3 +236,189 @@ proptest! {
         prop_assert!(block >= per_tx && block - per_tx <= fees.len() as u128 / 2);
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Re-check 5fb2bc7: simulation slot release on every path, Host rules on public listeners.
+
+use bbc_rpc::backend::{
+    AccountInfo, BackendError, BlockInfo, BlockRef, CallResult, ChainInfo, Head, Holding,
+    HoldingsPage, ReceiptInfo, Simulation, StateBackend, TxInfo, Work, WorkResult,
+};
+use bbc_rpc::server::{ServerError, check_config};
+use bbc_types::{Address, Hash32, SignedTx};
+
+/// Delegates to the mock; `call` panics when `boom` is set.
+struct Boom {
+    inner: Arc<MockBackend>,
+    boom: std::sync::atomic::AtomicBool,
+}
+
+impl StateBackend for Boom {
+    fn params(&self) -> ChainParams {
+        self.inner.params()
+    }
+    fn chain_info(&self) -> ChainInfo {
+        self.inner.chain_info()
+    }
+    fn head(&self) -> Head {
+        self.inner.head()
+    }
+    fn block(&self, r: BlockRef) -> Result<BlockInfo, BackendError> {
+        self.inner.block(r)
+    }
+    fn transaction(&self, t: &Hash32) -> Result<TxInfo, BackendError> {
+        self.inner.transaction(t)
+    }
+    fn receipt(&self, t: &Hash32) -> Result<ReceiptInfo, BackendError> {
+        self.inner.receipt(t)
+    }
+    fn account(&self, a: &Address) -> AccountInfo {
+        self.inner.account(a)
+    }
+    fn holdings(
+        &self,
+        a: &Address,
+        c: Option<&str>,
+        l: usize,
+    ) -> Result<HoldingsPage, BackendError> {
+        self.inner.holdings(a, c, l)
+    }
+    fn simulate(&self, tx: &SignedTx) -> Simulation {
+        self.inner.simulate(tx)
+    }
+    fn call(&self, c: &Address, e: &str, a: &[u8], g: u64) -> Result<CallResult, BackendError> {
+        if self.boom.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected backend panic");
+        }
+        self.inner.call(c, e, a, g)
+    }
+    fn submit(&self, tx: &SignedTx) -> Result<Hash32, BackendError> {
+        self.inner.submit(tx)
+    }
+    fn work(&self, p: &Address) -> Result<Work, BackendError> {
+        self.inner.work(p)
+    }
+    fn submit_work(&self, t: &Hash32, n: u64, m: &Hash32) -> Result<WorkResult, BackendError> {
+        self.inner.submit_work(t, n, m)
+    }
+    fn peers(&self) -> Vec<String> {
+        self.inner.peers()
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: Holding) {}
+
+#[test]
+fn simulation_slot_is_released_after_panic_and_error_paths() {
+    let b = Arc::new(Boom {
+        inner: backend(),
+        boom: true.into(),
+    });
+    let api = Api::new(
+        b.clone(),
+        ApiConfig {
+            max_concurrent_simulations: 1,
+            ..ApiConfig::default()
+        },
+    );
+    let addr = Address([7u8; 32]).encode(bbc_types::Network::Regtest);
+    let params = json!({"address": addr, "entry": "run"});
+    for i in 0..3 {
+        // A panic inside the backend unwinds through the slot guard (test/dev profile).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            api.call("bbc_call", &params, Caller::default())
+        }));
+        assert!(
+            r.is_err(),
+            "round {i}: expected the injected panic, got {r:?}"
+        );
+    }
+    b.boom.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Error path (unknown contract) must not be BUSY, i.e. the slot came back each time.
+    for _ in 0..3 {
+        let e = api.call("bbc_call", &params, Caller::default());
+        if let Err(e) = e {
+            assert_ne!(e.code, errors::BUSY, "slot leaked");
+        }
+    }
+}
+
+#[test]
+fn public_bind_requires_allowed_hosts_and_loopback_names_are_harmless_there() {
+    let mut cfg = ServerConfig::default();
+    cfg.bind = "0.0.0.0:8645".parse().expect("addr");
+    cfg.allow_public_bind = true;
+    assert!(matches!(
+        check_config(&cfg),
+        Err(ServerError::PublicBindNeedsAllowedHosts)
+    ));
+    cfg.allowed_hosts = vec!["   ".into(), String::new()];
+    assert!(
+        matches!(
+            check_config(&cfg),
+            Err(ServerError::PublicBindNeedsAllowedHosts)
+        ),
+        "blank names count as none"
+    );
+    cfg.allowed_hosts = vec!["node.example".into()];
+    assert!(check_config(&cfg).is_ok());
+}
+
+#[tokio::test]
+async fn public_listener_host_rules() {
+    let mut cfg = ServerConfig::default();
+    cfg.allowed_hosts = vec!["node.example".into()];
+    let app = router(
+        backend(),
+        &cfg,
+        "0.0.0.0:8645".parse::<SocketAddr>().expect("addr"),
+    )
+    .layer(MockConnectInfo(
+        "203.0.113.9:5555".parse::<SocketAddr>().expect("peer"),
+    ));
+    let get = |h: Option<&str>| {
+        let mut b = Request::builder().method("GET").uri("/health");
+        if let Some(h) = h {
+            b = b.header("host", h);
+        }
+        b.body(Body::empty()).expect("req")
+    };
+    assert_eq!(
+        status(&app, get(Some("node.example"))).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(&app, get(Some("NODE.example.:8645"))).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(&app, get(Some("evil.example"))).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(&app, get(Some("203.0.113.1"))).await,
+        StatusCode::FORBIDDEN,
+        "IP literal not configured"
+    );
+    assert_eq!(status(&app, get(None)).await, StatusCode::FORBIDDEN);
+    // Documented behaviour: loopback names are accepted on a public listener too.
+    assert_eq!(status(&app, get(Some("localhost"))).await, StatusCode::OK);
+    // Admin never reachable from a public listener even with loopback Host.
+    let admin = Request::builder()
+        .method("POST")
+        .uri("/rpc")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("x-bbc-admin-token", "x".repeat(40))
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"bbc_adminStatus"}"#,
+        ))
+        .expect("req");
+    let r = app.clone().oneshot(admin).await.expect("oneshot");
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    assert_eq!(v["error"]["code"], json!(errors::METHOD_NOT_FOUND), "{v}");
+}
