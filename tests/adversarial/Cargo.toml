@@ -20,6 +20,8 @@ bbc-runtime = { path = "../../crates/bbc-runtime" }
 
 [dev-dependencies]
 bbc-mempool = { path = "../../crates/bbc-mempool" }
+bbc-vm = { path = "../../crates/bbc-vm" }
+wat = "1"
 proptest = "1"
 
 [profile.test]

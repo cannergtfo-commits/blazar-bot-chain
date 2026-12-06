@@ -18,6 +18,8 @@ bbc-pow = { path = "../crates/bbc-pow" }
 bbc-state = { path = "../crates/bbc-state" }
 bbc-runtime = { path = "../crates/bbc-runtime" }
 bbc-mempool = { path = "../crates/bbc-mempool" }
+bbc-vm = { path = "../crates/bbc-vm" }
+wat = "1"
 
 [[bin]]
 name = "decode_tx"
@@ -76,5 +78,11 @@ doc = false
 [[bin]]
 name = "mempool"
 path = "fuzz_targets/mempool.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vm_gas_exact"
+path = "fuzz_targets/vm_gas_exact.rs"
 test = false
 doc = false
