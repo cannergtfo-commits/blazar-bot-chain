@@ -62,6 +62,9 @@ per-track details in [docs/TRACKS.md](docs/TRACKS.md).
 
 Fuzzing (nightly): see [fuzz/README.md](fuzz/README.md).
 
+A design note for a future “mine the fuel you build with” agent flow (`bbc_quoteDeploy`,
+optional x402 bridge) is in [docs/AGENT-FUEL.md](docs/AGENT-FUEL.md).
+
 ## Security
 See [SECURITY.md](SECURITY.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) and
 [docs/SECURITY-PROCESS.md](docs/SECURITY-PROCESS.md). No code can be proven
