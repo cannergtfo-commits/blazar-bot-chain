@@ -195,7 +195,6 @@ fn single_frame(initial: u32) -> Vec<u8> {
 /// GAP R-B1-M1: a frame's initial linear memory is allocated without gas. Declaring
 /// 256 initial pages (16 MiB) must cost at least what growing 255 pages costs.
 #[test]
-#[ignore = "GAP R-B1-M1: initial memory pages are not charged"]
 fn initial_memory_is_paid_like_memory_grow() {
     let (_, g1) = run(&mut MemoryHost::new(), &single_frame(1), 30_000_000);
     let (_, g256) = run(&mut MemoryHost::new(), &single_frame(256), 30_000_000);

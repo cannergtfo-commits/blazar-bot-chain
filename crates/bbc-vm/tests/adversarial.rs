@@ -230,7 +230,7 @@ fn memory_growth_is_capped_by_the_limit() {
     assert_eq!(r, Ok(Vec::new()));
     // A module with no declared max is still capped by the store limiter (256 pages).
     let code = wasm(
-        r#"(module (memory (export "memory") 1)
+        r#"(module (memory (export "memory") 1 256)
              (func (export "run")
                (if (i32.ne (memory.grow (i32.const 256)) (i32.const -1)) (then unreachable))
                (if (i32.eq (memory.grow (i32.const 255)) (i32.const -1)) (then unreachable))))"#,
@@ -253,7 +253,7 @@ fn rejected(src: &str) -> VmError {
 #[test]
 fn oversized_module_rejected() {
     let big = format!(
-        r#"(module (memory (export "memory") 1) (data (i32.const 0) "{}") (func (export "run")))"#,
+        r#"(module (memory (export "memory") 1 1) (data (i32.const 0) "{}") (func (export "run")))"#,
         "a".repeat(bbc_types::tx::MAX_CODE_BYTES)
     );
     assert_eq!(rejected(&big), VmError::InvalidModule("module too large"));
@@ -262,7 +262,7 @@ fn oversized_module_rejected() {
         Err(VmError::InvalidModule("empty"))
     );
     assert_eq!(
-        rejected(r#"(module (memory (export "memory") 257) (func (export "run")))"#),
+        rejected(r#"(module (memory (export "memory") 257 257) (func (export "run")))"#),
         VmError::InvalidModule("memory too large")
     );
     assert_eq!(
@@ -582,8 +582,9 @@ fn opted_in_reentrancy_is_bounded_by_call_depth() {
 #[test]
 fn subcall_gas_allowance_contains_out_of_gas() {
     // Callee loops forever with a 100k allowance; caller survives and records OUT_OF_GAS.
-    let looper =
-        wasm(r#"(module (memory (export "memory") 1) (func (export "attack") (loop $l (br $l))))"#);
+    let looper = wasm(
+        r#"(module (memory (export "memory") 1 1) (func (export "attack") (loop $l (br $l))))"#,
+    );
     let src = format!(
         r#"(module {IMPORTS}
   (memory (export "memory") 1 4)
@@ -708,7 +709,7 @@ fn every_abi_import_links() {
         ));
     }
     let code = wasm(&format!(
-        r#"(module {imports} (memory (export "memory") 1) (func (export "run")))"#
+        r#"(module {imports} (memory (export "memory") 1 1) (func (export "run")))"#
     ));
     validate(&code, &VmLimits::default()).unwrap();
     assert_eq!(
@@ -722,7 +723,7 @@ fn native_modules_go_through_checkpoint_and_allowlist() {
     let src = format!(
         r#"(module (import "bbc" "native" (func $n (param i32 i32 i32 i32) (result i32)))
   (import "bbc" "storage_write" (func $sw (param i32 i32 i32 i32)))
-  (memory (export "memory") 1)
+  (memory (export "memory") 1 1)
   (data (i32.const 0) "{user}\07\00\00\00\00\00\00\00")
   (data (i32.const 50) "st")
   (func (export "run")
@@ -747,4 +748,225 @@ fn native_modules_go_through_checkpoint_and_allowlist() {
     );
     assert_eq!(host.nfts.get(&(ME, 7)), Some(&USER));
     assert_eq!(host.nfts.len(), 1);
+}
+
+// ---------------------------------------------------- memory budget (R-B1-M1) etc.
+
+const THIRD: Address = Address([0xCC; 32]);
+
+fn plain(init: u32, max: u32, body: &str) -> Vec<u8> {
+    wasm(&format!(
+        r#"(module {IMPORTS}
+  (memory (export "memory") {init} {max})
+  (data (i32.const 40) "run")
+  (data (i32.const 50) "st")
+  (func (export "run") {body}))"#
+    ))
+}
+
+/// A frame of `init` pages that optionally grows memory and/or calls `callee.run`, and
+/// records both results (grow at "st" bytes 0..4, call status at bytes 4..8).
+fn frame(init: u32, grow: Option<u32>, callee: Option<&Address>) -> Vec<u8> {
+    let g = grow.map_or(String::new(), |n| {
+        format!("(i32.store (i32.const 60) (memory.grow (i32.const {n})))")
+    });
+    let c = callee.map_or(String::new(), |a| {
+        format!(r#"(data (i32.const 100) "{a}")"#, a = hexesc(&a.0))
+    });
+    let call_it = callee.map_or(String::new(), |_| {
+        r#"(i32.store (i32.const 64)
+             (call $call (i32.const 100) (i32.const 200) (i32.const 40) (i32.const 3)
+                         (i32.const 0) (i32.const 0) (i64.const 0)))"#
+            .to_string()
+    });
+    wasm(&format!(
+        r#"(module {IMPORTS}
+  (memory (export "memory") {init} 256)
+  (data (i32.const 40) "run")
+  (data (i32.const 50) "st")
+  {c}
+  (func (export "run")
+    {g}
+    {call_it}
+    (call $sw (i32.const 50) (i32.const 2) (i32.const 60) (i32.const 8))))"#
+    ))
+}
+
+fn word(host: &MemoryHost, c: &Address, idx: usize) -> u32 {
+    let v = host.get(c, b"st").unwrap();
+    u32::from_le_bytes([v[idx * 4], v[idx * 4 + 1], v[idx * 4 + 2], v[idx * 4 + 3]])
+}
+
+#[test]
+fn initial_pages_cost_exactly_what_memory_grow_costs() {
+    let gas_of = |code: &[u8]| {
+        call(&mut MemoryHost::new(), code, "run", b"", 30_000_000)
+            .1
+            .used()
+    };
+    let (c_one, c_big) = (plain(1, 256, ""), plain(256, 256, ""));
+    let (one, big) = (gas_of(&c_one), gas_of(&c_big));
+    // The only differences: 255 more pages, and the per-code-byte price of the longer LEB.
+    let code_delta = bbc_vm::gas::PER_CODE_BYTE * (c_big.len() - c_one.len()) as u64;
+    assert_eq!(
+        big - one,
+        255 * bbc_vm::gas::MEMORY_PAGE + bbc_vm::gas::MEMORY_GROW_CALL + code_delta
+    );
+    // memory.grow of the same 255 pages: wasmi fuel for the pages, plus a few instructions.
+    let grown = gas_of(&plain(1, 256, "(drop (memory.grow (i32.const 255)))"));
+    let pages = grown - one;
+    assert!(
+        big >= grown,
+        "declaring memory must never be cheaper than growing it"
+    );
+    assert!(
+        (255 * bbc_vm::gas::MEMORY_PAGE..255 * bbc_vm::gas::MEMORY_PAGE + 100).contains(&pages),
+        "grow cost {pages} drifted from MEMORY_PAGE pricing"
+    );
+}
+
+#[test]
+fn initial_pages_are_charged_before_allocation() {
+    // Not enough gas for 256 pages: fails OutOfGas without ever instantiating.
+    let code = plain(256, 256, "");
+    let need = bbc_vm::gas::cost(
+        bbc_vm::gas::INSTANTIATE_BASE,
+        bbc_vm::gas::PER_CODE_BYTE,
+        code.len(),
+    );
+    let (r, g) = call(&mut MemoryHost::new(), &code, "run", b"", need + 1_000);
+    assert_eq!(r, Err(VmError::OutOfGas));
+    assert_eq!(g.used(), need + 1_000);
+}
+
+#[test]
+fn transaction_memory_budget_spans_live_frames() {
+    let l = VmLimits::default();
+    assert_eq!(l.max_tx_memory_pages, 2 * l.max_memory_pages);
+    // A (256 pages) -> B (256 pages) -> C (1 page): the third frame does not fit.
+    let (a, b, c) = (
+        frame(256, None, Some(&OTHER)),
+        frame(256, None, Some(&THIRD)),
+        frame(1, None, None),
+    );
+    let mut host = MemoryHost::new();
+    host.deploy(ME, a.clone());
+    host.deploy(OTHER, b);
+    host.deploy(THIRD, c);
+    let (r, _) = call(&mut host, &a, "run", b"", 100_000_000);
+    assert_eq!(r, Ok(Vec::new()));
+    assert_eq!(word(&host, &ME, 1), status::OK, "two max frames fit");
+    assert_eq!(
+        word(&host, &OTHER, 1),
+        status::INVALID,
+        "third live frame must be refused"
+    );
+
+    // Same shape but A is small: all three fit.
+    let a = frame(128, None, Some(&OTHER));
+    let b = frame(256, None, Some(&THIRD));
+    let mut host = MemoryHost::new();
+    host.deploy(ME, a.clone());
+    host.deploy(OTHER, b);
+    host.deploy(THIRD, frame(100, None, None));
+    assert_eq!(
+        call(&mut host, &a, "run", b"", 100_000_000).0,
+        Ok(Vec::new())
+    );
+    assert_eq!(word(&host, &OTHER, 1), status::OK);
+}
+
+#[test]
+fn transaction_memory_budget_limits_growth_and_is_released() {
+    // A(256) -> B(100) -> C(100, grows +100): 256+100+200 > 512, so grow returns -1.
+    let mut host = MemoryHost::new();
+    let a = frame(256, None, Some(&OTHER));
+    host.deploy(ME, a.clone());
+    host.deploy(OTHER, frame(100, None, Some(&THIRD)));
+    host.deploy(THIRD, frame(100, Some(100), None));
+    assert_eq!(
+        call(&mut host, &a, "run", b"", 100_000_000).0,
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        word(&host, &THIRD, 0),
+        u32::MAX,
+        "grow denied by the tx budget"
+    );
+    // A small caller can run a 256-page callee twice in a row: memory is released between
+    // calls (a leak would make the second call fail: 1 + 256 + 256 > 512).
+    let twice = wasm(&format!(
+        r#"(module {IMPORTS}
+  (memory (export "memory") 1 1)
+  (data (i32.const 40) "run") (data (i32.const 50) "st")
+  (data (i32.const 100) "{o}")
+  (func (export "run")
+    (drop (call $call (i32.const 100) (i32.const 200) (i32.const 40) (i32.const 3) (i32.const 0) (i32.const 0) (i64.const 0)))
+    (i32.store (i32.const 60)
+      (call $call (i32.const 100) (i32.const 200) (i32.const 40) (i32.const 3) (i32.const 0) (i32.const 0) (i64.const 0)))
+    (call $sw (i32.const 50) (i32.const 2) (i32.const 60) (i32.const 4))))"#,
+        o = hexesc(&OTHER.0)
+    ));
+    let mut host = MemoryHost::new();
+    host.deploy(OTHER, plain(256, 256, ""));
+    assert_eq!(
+        call(&mut host, &twice, "run", b"", 100_000_000).0,
+        Ok(Vec::new())
+    );
+    assert_eq!(status_at(&host, &ME), status::OK);
+}
+
+#[test]
+fn module_must_declare_a_memory_maximum() {
+    assert!(matches!(
+        rejected(r#"(module (memory (export "memory") 1) (func (export "run")))"#),
+        VmError::InvalidModule("memory without declared maximum")
+    ));
+    assert!(matches!(
+        rejected(r#"(module (memory (export "memory") 1 257) (func (export "run")))"#),
+        VmError::InvalidModule("memory too large")
+    ));
+}
+
+#[test]
+fn reverted_subcall_does_not_consume_the_event_budget() {
+    // Parent emits 200 events, calls a child that emits 40 and reverts, then emits 40
+    // more. Limit is 256: 240 total is fine only if the child's reverted events are not
+    // counted (they were rolled back with the host state).
+    let boom = wasm(&format!(
+        r#"(module {IMPORTS}
+  (memory (export "memory") 1 1)
+  (func (export "boom") (local $i i32)
+    (loop $l
+      (call $emit (i32.const 32) (i32.const 0) (i32.const 0))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const 40))))
+    (call $revert (i32.const 0) (i32.const 0))))"#
+    ));
+    let emit_n = |n: u32| {
+        format!(
+            r#"(local.set $i (i32.const 0))
+            (loop $l
+              (call $emit (i32.const 32) (i32.const 0) (i32.const 0))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_u (local.get $i) (i32.const {n}))))"#
+        )
+    };
+    let parent = wasm(&format!(
+        r#"(module {IMPORTS}
+  (memory (export "memory") 1 1)
+  (data (i32.const 64) "boom") (data (i32.const 100) "{o}")
+  (func (export "run") (local $i i32)
+    {a}
+    (drop (call $call (i32.const 100) (i32.const 200) (i32.const 64) (i32.const 4) (i32.const 0) (i32.const 0) (i64.const 0)))
+    {b}))"#,
+        o = hexesc(&OTHER.0),
+        a = emit_n(200),
+        b = emit_n(40)
+    ));
+    let mut host = MemoryHost::new();
+    host.deploy(OTHER, boom);
+    let (r, _) = call(&mut host, &parent, "run", b"", 200_000_000);
+    assert_eq!(r, Ok(Vec::new()));
+    assert_eq!(host.events.len(), 240);
 }

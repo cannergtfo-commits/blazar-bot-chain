@@ -15,6 +15,13 @@ the code wins and this file is a bug.
   eager compilation; `EnforcedLimits::strict`; wasm recursion depth 1024.
 * Store limits: memory ≤ 256 pages (16 MiB), 1 memory, 1 table (≤ 8192 elements),
   1 instance; growth failure returns -1 (no trap).
+* **Transaction memory budget:** all frames live at once in one top-level call share
+  `max_tx_memory_pages` = **512 pages (32 MiB)**: two maximal frames, or many ordinary ones.
+  A frame's bytes are counted from instantiation until it returns (parents stay counted
+  while children run) and are released on return. A `memory.grow` past the budget returns
+  -1; a sub-call whose initial memory does not fit fails with `INVALID`; a top-level frame
+  that does not fit fails the call with `LimitExceeded("transaction memory")`. The counter
+  is deterministic (pages, not RSS), so it is consensus-safe.
 * Gas is the single source of truth. wasmi fuel is set from the remaining gas before
   every run and charged back at every host yield and at the end. Out of fuel ⇒ `OutOfGas`
   with all gas consumed.
@@ -25,7 +32,8 @@ the code wins and this file is a bug.
   `MUTABLE_GLOBAL | SIGN_EXTENSION | MULTI_VALUE` (+ GC_TYPES baseline types only).
 * Imports: function imports from module `bbc` only, names and exact signatures from the
   allowlist below, no duplicates.
-* ≤ 1 memory, not shared, not 64-bit, declared max ≤ 256 pages, exported as `memory`.
+* ≤ 1 memory, not shared, not 64-bit, **declared max required** (a memory
+  without a maximum is rejected) and ≤ 256 pages, exported as `memory`.
 * ≤ 1 table with a declared max ≤ 8192. No start function.
 * Caps: 8192 functions, 2048 locals per function, 256 globals, 1024 data / element
   segments, 256 exports (names ≤ 64 bytes; kinds func/memory/global).
@@ -76,6 +84,19 @@ transaction.
 Worst-case probes (release, this box, 30 M gas): arithmetic loop 28 ms, memory loop 32 ms,
 host-call loop 10 ms, 64 KiB hashing 7.6 ms, `memory.grow` churn 122 ms
 (`cargo test -p bbc-vm --release --test bench_worst_case -- --ignored --nocapture`).
+
+### Memory gas
+
+A frame's *initial* pages are charged at instantiation exactly like `memory.grow` — `MEMORY_PAGE`
+= 1,024 gas per 64 KiB page (wasmi's grow price: 65,536 B / 64 B per fuel; a test pins the
+equality, so a wasmi bump that moves it fails CI) — plus `MEMORY_GROW_CALL` = 32 once when more than one
+page is declared (the instructions a contract would need to grow). The charge and the
+transaction-budget check happen **before** the module is compiled or any memory is allocated.
+A 256-page declaration therefore costs ≈ 262 k gas (~0.9 % of a 30 M block). Module parsing
+happens twice (validator, then wasmi); this is covered by the per-code-byte price rather than
+restructured, as parsing once would need `unsafe` unchecked module construction.
+
+An event counter is rolled back with a reverted sub-call, like all other host state.
 
 ## Host interface for the node (T4)
 

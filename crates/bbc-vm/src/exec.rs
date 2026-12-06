@@ -20,10 +20,15 @@ use bbc_crypto::hash::tagged_hash;
 use bbc_types::tx::MAX_ARGS_BYTES;
 use bbc_types::{Address, Amount, Hash32};
 use core::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use wasmi::errors::HostError;
+
+use wasmi::errors::{LimiterError, MemoryError, TableError};
 use wasmi::{
     AsContext, AsContextMut, Caller, CompilationMode, Config, EnforcedLimits, Engine, Linker,
-    Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TrapCode, TypedResumableCall, Val,
+    Memory, Module, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, TrapCode,
+    TypedResumableCall, Val,
 };
 
 /// Max wasm-level recursion depth inside one frame.
@@ -84,6 +89,78 @@ enum Pending {
     },
 }
 
+/// Per-frame resource limiter: the static per-frame limits plus accounting of linear
+/// memory against the **per-top-level-call** budget shared by every live frame. Memory is
+/// returned to the budget when the frame's store is dropped, so a finished sub-call frees
+/// room for the next one while parents stay counted.
+#[derive(Debug)]
+struct FrameLimiter {
+    inner: StoreLimits,
+    tx_total: Arc<AtomicUsize>,
+    tx_cap: usize,
+    mine: usize,
+}
+
+impl ResourceLimiter for FrameLimiter {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, LimiterError> {
+        if !self.inner.memory_growing(current, desired, maximum)? {
+            return Ok(false);
+        }
+        let delta = desired.saturating_sub(current);
+        // Single-threaded per call, so load/store is race-free; saturating on purpose.
+        let total = self.tx_total.load(Ordering::Relaxed);
+        let new_total = total.saturating_add(delta);
+        if new_total > self.tx_cap {
+            return Ok(false);
+        }
+        self.tx_total.store(new_total, Ordering::Relaxed);
+        self.mine = self.mine.saturating_add(delta);
+        Ok(true)
+    }
+
+    fn memory_grow_failed(&mut self, e: &MemoryError) -> Result<(), LimiterError> {
+        self.inner.memory_grow_failed(e)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, LimiterError> {
+        self.inner.table_growing(current, desired, maximum)
+    }
+
+    fn table_grow_failed(&mut self, e: &TableError) -> Result<(), LimiterError> {
+        self.inner.table_grow_failed(e)
+    }
+
+    fn instances(&self) -> usize {
+        self.inner.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.inner.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.inner.memories()
+    }
+}
+
+impl Drop for FrameLimiter {
+    fn drop(&mut self) {
+        let total = self.tx_total.load(Ordering::Relaxed);
+        self.tx_total
+            .store(total.saturating_sub(self.mine), Ordering::Relaxed);
+    }
+}
+
 /// Per-frame store data.
 #[derive(Debug)]
 struct Frame {
@@ -93,7 +170,7 @@ struct Frame {
     last_return: Vec<u8>,
     pending: Option<Pending>,
     memory: Option<Memory>,
-    limiter: StoreLimits,
+    limiter: FrameLimiter,
     value_cap: usize,
 }
 
@@ -513,6 +590,8 @@ struct Run<'h> {
     host: &'h mut dyn HostApi,
     stack: Vec<Address>,
     events: u32,
+    /// Linear-memory bytes held by live frames (see [`FrameLimiter`]).
+    tx_memory: Arc<AtomicUsize>,
 }
 
 impl WasmiVm {
@@ -557,6 +636,7 @@ impl WasmiVm {
         run.stack.push(ctx.contract);
         self.run_frame(
             req.code,
+            info.initial_pages,
             req.entry,
             req.args.to_vec(),
             ctx.clone(),
@@ -565,22 +645,48 @@ impl WasmiVm {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_frame(
         &self,
         code: &[u8],
+        initial_pages: u32,
         entry: &str,
         input: Vec<u8>,
         ctx: CallContext,
         run: &mut Run<'_>,
         gas: &mut GasMeter,
     ) -> Result<Vec<u8>, VmError> {
+        // Initial pages are paid for exactly like `memory.grow`, and checked against the
+        // per-call memory budget, BEFORE anything is compiled or allocated (R-B1-M1).
+        let mut mem_gas = gas::MEMORY_PAGE.saturating_mul(u64::from(initial_pages));
+        if initial_pages > 1 {
+            mem_gas = mem_gas.saturating_add(gas::MEMORY_GROW_CALL);
+        }
+        gas.charge(mem_gas)?;
+        let page = 65_536usize;
+        let tx_cap = usize::try_from(self.limits.max_tx_memory_pages)
+            .ok()
+            .and_then(|p| p.checked_mul(page))
+            .ok_or(VmError::Host)?;
+        let initial_bytes = usize::try_from(initial_pages)
+            .ok()
+            .and_then(|p| p.checked_mul(page))
+            .ok_or(VmError::Host)?;
+        if run
+            .tx_memory
+            .load(Ordering::Relaxed)
+            .saturating_add(initial_bytes)
+            > tx_cap
+        {
+            return Err(VmError::LimitExceeded("transaction memory"));
+        }
         let module =
             Module::new(&self.engine, code).map_err(|_| VmError::InvalidModule("compile"))?;
         let mem_bytes = usize::try_from(self.limits.max_memory_pages)
             .ok()
-            .and_then(|p| p.checked_mul(65_536))
+            .and_then(|p| p.checked_mul(page))
             .ok_or(VmError::Host)?;
-        let limiter = StoreLimitsBuilder::new()
+        let inner = StoreLimitsBuilder::new()
             .memory_size(mem_bytes)
             .table_elements(usize::try_from(validate::MAX_TABLE_ELEMENTS).unwrap_or(0))
             .instances(1)
@@ -588,6 +694,12 @@ impl WasmiVm {
             .memories(1)
             .trap_on_grow_failure(false)
             .build();
+        let limiter = FrameLimiter {
+            inner,
+            tx_total: Arc::clone(&run.tx_memory),
+            tx_cap,
+            mine: 0,
+        };
         let value_cap = usize::try_from(self.limits.max_storage_value_bytes).unwrap_or(0);
         let mut store = Store::new(
             &self.engine,
@@ -811,6 +923,7 @@ impl WasmiVm {
             _ => gas.remaining(),
         };
         let mut sub = GasMeter::new(allowance);
+        let events_before = run.events;
         let cp = run.host.checkpoint();
         let r = self.sub_call_inner(parent, to, value, entry, args, depth, run, &mut sub);
         // The allowance never exceeds what remains, so this charge cannot fail.
@@ -822,6 +935,9 @@ impl WasmiVm {
             }
             Err(e) => {
                 run.host.rollback(cp);
+                // The failed frame's events were rolled back with the host state, so they
+                // must not count against the per-call event cap either.
+                run.events = events_before;
                 let st = match e {
                     VmError::Revert(d) => return Ok((status::REVERTED, d)),
                     VmError::OutOfGas => status::OUT_OF_GAS,
@@ -879,7 +995,7 @@ impl WasmiVm {
             depth,
         };
         run.stack.push(to);
-        let r = self.run_frame(&code, entry, args, ctx, run, gas);
+        let r = self.run_frame(&code, info.initial_pages, entry, args, ctx, run, gas);
         run.stack.pop();
         r
     }
@@ -926,6 +1042,7 @@ impl Vm for WasmiVm {
             host,
             stack: Vec::new(),
             events: 0,
+            tx_memory: Arc::new(AtomicUsize::new(0)),
         };
         let r = self.top_level(req, ctx, &mut run, gas);
         let host = run.host;

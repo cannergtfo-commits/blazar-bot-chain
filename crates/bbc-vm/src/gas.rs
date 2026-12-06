@@ -15,6 +15,14 @@
 pub const INSTANTIATE_BASE: u64 = 20_000;
 /// Per byte of code instantiated (validation + translation).
 pub const PER_CODE_BYTE: u64 = 4;
+/// Per 64 KiB page of linear memory, charged for a frame's **initial** pages at
+/// instantiation (before any allocation) at exactly the price `memory.grow` pays in wasmi
+/// 2.0.5 fuel (`65_536 bytes / 64 bytes-per-fuel`). A test pins the equality.
+pub const MEMORY_PAGE: u64 = 1_024;
+/// Fixed surcharge when a module declares more than one initial page: stands in for the
+/// instructions a contract would execute to `memory.grow` the same pages (measured at ~22
+/// gas), so declaring memory up front is never cheaper than growing it.
+pub const MEMORY_GROW_CALL: u64 = 32;
 /// Base cost of any host function call.
 pub const HOST_CALL: u64 = 100;
 /// Per byte copied between linear memory and the host (either direction).

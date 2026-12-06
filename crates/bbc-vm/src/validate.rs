@@ -42,6 +42,8 @@ pub struct ModuleInfo {
     pub reentrancy: Reentrancy,
     /// Names of exported functions with signature `() -> ()` (callable entry points).
     pub entries: Vec<String>,
+    /// Initial linear-memory pages (0 without a memory); charged at instantiation.
+    pub initial_pages: u32,
 }
 
 /// The exact wasm feature set the chain accepts. Shared with the wasmi engine config.
@@ -75,8 +77,8 @@ fn sig_matches(f: &FuncType, imp: &abi::Import) -> bool {
 /// * passes the wasmparser validator with exactly [`features`];
 /// * imports: functions only, module `bbc`, names and signatures exactly as in
 ///   [`abi::IMPORTS`], no duplicates;
-/// * at most one memory, defined (not imported), 32-bit, not shared, initial and declared
-///   maximum `<= limits.max_memory_pages`; if present it must be exported as `memory`;
+/// * at most one memory, defined (not imported), 32-bit, not shared, with a **declared
+///   maximum**; initial and maximum `<= limits.max_memory_pages`; if present it must be exported as `memory`;
 /// * at most one table, with a declared maximum `<= MAX_TABLE_ELEMENTS`;
 /// * no start function;
 /// * caps on functions, locals, globals, data/element segments and exports;
@@ -97,6 +99,7 @@ pub fn validate(code: &[u8], limits: &VmLimits) -> Result<ModuleInfo, VmError> {
     let mut func_types: Vec<u32> = Vec::new(); // type index per function (imports first)
     let mut seen_imports: Vec<&str> = Vec::new();
     let mut memories = 0u32;
+    let mut initial_pages = 0u32;
     let mut memory_exported = false;
     let mut tables = 0u32;
     let mut reentrancy: Option<Reentrancy> = None;
@@ -170,9 +173,15 @@ pub fn validate(code: &[u8], limits: &VmLimits) -> Result<ModuleInfo, VmError> {
                     if m.memory64 || m.shared || m.page_size_log2.is_some() {
                         return Err(bad("memory kind"));
                     }
-                    if m.initial > cap || m.maximum.is_some_and(|x| x > cap) {
+                    // A declared maximum is mandatory (ABI rule): modules state their
+                    // worst case up front instead of relying on the runtime cap.
+                    let Some(max) = m.maximum else {
+                        return Err(bad("memory without declared maximum"));
+                    };
+                    if m.initial > cap || max > cap {
                         return Err(bad("memory too large"));
                     }
+                    initial_pages = u32::try_from(m.initial).map_err(|_| bad("memory"))?;
                 }
                 if memories > 1 {
                     return Err(bad("more than one memory"));
@@ -259,5 +268,6 @@ pub fn validate(code: &[u8], limits: &VmLimits) -> Result<ModuleInfo, VmError> {
         code_hash: tagged_hash(CODE_HASH_TAG, &[code]),
         reentrancy: reentrancy.unwrap_or_default(),
         entries,
+        initial_pages,
     })
 }

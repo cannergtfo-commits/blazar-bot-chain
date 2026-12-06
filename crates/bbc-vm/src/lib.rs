@@ -33,8 +33,13 @@ use bbc_types::{Address, Amount, Hash32};
 /// Hard VM limits (consensus-critical).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmLimits {
-    /// Max linear memory pages (64 KiB each).
+    /// Max linear memory pages (64 KiB each) per frame; also the cap a module may declare.
     pub max_memory_pages: u32,
+    /// Max linear memory pages (64 KiB each) alive at once across **all frames of one
+    /// top-level call** (the call stack's parents stay allocated while children run).
+    /// 512 pages = 32 MiB: two maximal frames, or dozens of ordinary 1 MiB frames. See
+    /// `docs/VM-ABI.md` for the sizing argument.
+    pub max_tx_memory_pages: u32,
     /// Max call depth (contract -> contract).
     pub max_call_depth: u32,
     /// Max value-stack height in the interpreter (cells).
@@ -48,7 +53,8 @@ pub struct VmLimits {
 impl Default for VmLimits {
     fn default() -> Self {
         VmLimits {
-            max_memory_pages: 256, // 16 MiB
+            max_memory_pages: 256,    // 16 MiB per frame
+            max_tx_memory_pages: 512, // 32 MiB per top-level call
             max_call_depth: 64,
             max_stack_height: 64 * 1024,
             max_storage_value_bytes: 16 * 1024,
