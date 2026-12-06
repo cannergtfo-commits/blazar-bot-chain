@@ -57,6 +57,37 @@ fn arr<const N: usize>(v: &[u8]) -> [u8; N] {
     v.try_into().unwrap()
 }
 
+/// The vector files cannot be swapped silently: pinned SHA3-256 (also listed in
+/// `vectors/SOURCE.md`). Regenerate only through a reviewed commit.
+#[test]
+fn vector_files_match_pinned_hashes() {
+    use sha3::{Digest, Sha3_256};
+    let pins: [(&str, &str, &str); 3] = [
+        (
+            "keygen",
+            include_str!("vectors/mldsa65_keygen.txt"),
+            "32619d850795bbde4becc2ffb5e4df4b5fc7e6f66f98e42bf80984526fa5ed62",
+        ),
+        (
+            "siggen",
+            include_str!("vectors/mldsa65_siggen.txt"),
+            "64633a3ee06b9ff9a01eb7ecf481595d9ecc90052f891f15f6208a731f4bdf89",
+        ),
+        (
+            "sigver",
+            include_str!("vectors/mldsa65_sigver.txt"),
+            "0045397dda7132e6b3827e4cd7f9804b06bc500906f7b5b3ba10bbc169cd1d19",
+        ),
+    ];
+    for (name, text, want) in pins {
+        let got: String = Sha3_256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(got, want, "{name} vector file changed");
+    }
+}
+
 #[test]
 fn acvp_keygen() {
     let mut n = 0;
@@ -237,7 +268,15 @@ fn hedged_bbc_crypto_signatures_verify_under_libcrux() {
         let msg = rng.bytes(ml);
         let sig = kp.sign(&msg, b"BBC/v1/tx").unwrap();
         let vk = lc::MLDSA65VerificationKey::new(arr(&kp.public_key()));
-        assert!(lc::verify(&vk, &msg, b"BBC/v1/tx", &lc::MLDSA65Signature::new(arr(&sig))).is_ok());
+        assert!(
+            lc::verify(
+                &vk,
+                &msg,
+                b"BBC/v1/tx",
+                &lc::MLDSA65Signature::new(arr(&sig))
+            )
+            .is_ok()
+        );
     }
 }
 

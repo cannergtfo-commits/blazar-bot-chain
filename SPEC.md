@@ -125,7 +125,10 @@ The honest limits:
   license; `libcrux-ml-dsa` is partly formally verified (arithmetic, NTT, serialisation)
   but pre-1.0 and had verify bugs fixed in 0.0.8/0.0.9 (RUSTSEC-2026-0076/0077,
   0125/0126). RustCrypto `ml-dsa` has never been independently audited. We therefore
-  rely on layered testing and an external audit before mainnet. Assurance (T1, done):
+  rely on layered testing now and an external audit before mainnet; the full
+  pre-mainnet checklist (audit or audited context-capable crate, dual-verify or long
+  release-CI differential, constant-time evidence for signing, pinned vector hashes) is in
+  docs/ML-DSA-PREMAINNET.md. Assurance (T1, done):
   1. NIST ACVP ML-DSA-65 vectors in CI: keyGen (25), sigGen (60: external/pure with
      context and internal, deterministic and hedged), sigVer (30, 24 negative), all pass.
   2. Differential tests against `libcrux-ml-dsa =0.0.12` (portable backend, after the
@@ -247,8 +250,12 @@ patch, so BBC also changes the program shape and DAG size:
 | Epoch cap | | | **2047** | ~58 years; beyond it headers fail closed |
 
 *Consumer cards:* an RTX 2070 Super (8 GB) keeps the DAG plus driver headroom (DAG < 7.5
-GiB) for ≥ 1,100 epochs, about 15 years (unit-tested). 4 GB cards are excluded from
-launch (3 GiB DAG + overhead); 6 GB cards last ~6 years. Hashrate is bandwidth-bound, so
+GiB) for ≥ 1,100 epochs, about 15 years (unit-tested). **The 3 GiB DAG excludes every
+card of 3 GB or less from day one**, and **4 GB cards drop off after about 230 epochs
+(~3.3 years at 5.2-day epochs)**; 6 GB cards last ~6 years. Excluding small-memory cards
+is deliberate (it also raises the bar for small-memory FPGA/ASIC designs), and the paper
+must say so. Note also: a 4 GB card at launch has no headroom for driver and OS use, so in
+practice it is out earlier than the epoch count suggests. Hashrate is bandwidth-bound, so
 the counts change hashes, not who is fastest.
 
 *Honest limit:* modified parameters raise the **switching cost** for renters (they need a
@@ -256,9 +263,25 @@ retuned kernel and a 3 GiB-DAG miner build, and NiceHash's KawPow pool cannot be
 at BBC) but they **do not stop a determined attacker**, who can retune open-source
 kernels in days. They buy time during the slow start, nothing more; the real defences are
 §4.11. Final values must be set after GPU benchmarking (T2/T8 kernel on 2070S, 3060,
-RX 6600) and reviewed; they are not locked in (`PROGPOW_BBC_PROPOSED`).
+RX 6600) and reviewed; **the parameters stay *proposed* until NVIDIA and AMD benchmarks
+across 2-3 GPU generations are in** (`PROGPOW_BBC_PROPOSED`). Verification cost at the
+proposed values (8 vCPU box, release build): 14.9 ms per header, 1.5 s to build one
+48 MiB light cache, 0.64 us for the claimed-mix pre-check.
 
-**Anti-ASIC stance, with tradeoffs:** ProgPoW narrows the ASIC advantage to roughly the
+**Miner/verifier agreement (T6 gate):** upstream ProgPoW CUDA/OpenCL kernels apply Keccak
+padding words that the published 0.9.4 vectors do not, and KawPoW-derived kernels use
+other constants; a miner built from either produces blocks every node rejects. A
+kernel-vs-verifier differential test on the pinned BBC vectors (and random headers) is a
+required acceptance gate for every miner release (docs/TRACKS.md T6).
+
+**Verifier DoS controls (R-FE-M1):** the claimed mix is checked against the target before
+any cache work; epoch-cache builds are single-flight and serialised; the cache is a real
+LRU of 4 slots with the tip window (`tip-1..tip+1`) pinned (≈200 MiB at launch). Node-side
+limits (epoch window, max reorg depth, side-branch low-work limits, per-peer build budgets)
+are T8 acceptance criteria.
+
+**Anti-ASIC stance, with tradeoffs:** BBC is **ASIC-resistant, not ASIC-proof**, and
+re-tunable by hard fork (KawPow-class FPGA and ASIC efforts exist). ProgPoW narrows the ASIC advantage to roughly the
 gain from a custom memory controller. It does not prevent ASICs. Remaining risks:
 * GPU farms and rented hashpower (NiceHash-style) dominate. That is still more
   distributed than ASIC fabs.
@@ -437,8 +460,13 @@ main input if D1 is ever revisited (a hard fork).
   during which the stake earns nothing and cannot move; new stake earns only after a
   **warm-up** (`WARMUP_BLOCKS` = 2,880, ~1 day), which defeats just-in-time staking
   around large-fee blocks. Both values are proposals for testnet tuning.
-* **No stakers:** when effective stake is zero, the vault share **rolls over** (carried
-  into the next distribution), never burned or paid to anyone else.
+* **No stakers:** when effective stake is zero, the vault share **rolls over** into a
+  carry, never burned or paid to anyone else. The carry is **streamed, not lumped**
+  (R-FE-L1): once someone is effectively staked, each block releases `1/2,880` of the
+  remaining carry (`CARRY_DRIP_BLOCKS`, exponential drip: ~63% out after one day, >99%
+  after five), so fees that piled up at launch or after a mass unbonding cannot go to
+  whoever became effective first. Fresh inflow is still distributed immediately. T4 must
+  call `on_block` every block, including blocks with zero inflow.
 * **Claim** at any time; claiming does not reset warm-up.
 * Interface: `bbc_consensus::vault::StakingVault` (`stake`, `unstake`, `withdraw`,
   `claim`, `on_block`) and the accumulator math (`VaultAcc`, `pending`) are fixed in Wave
