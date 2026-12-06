@@ -42,11 +42,12 @@ per-track details in [docs/TRACKS.md](docs/TRACKS.md).
 | `bbc-pow` | PoW trait, regtest dev PoW, ProgPoW 0.9.4 (stub, fails closed) |
 | `bbc-state` | State traits, accounts, in-memory backend |
 | `bbc-runtime` | Tx execution (transfers and key rotation work now), fees and burn |
-| `bbc-vm` | Contract VM interface, gas meter, limits, reentrancy policy (stub VM) |
+| `bbc-vm` | wasmi contract VM: validator, fuel/gas, host ABI, reentrancy guard ([docs/VM-ABI.md](docs/VM-ABI.md)) |
+| `bbc-contract-sdk` | no_std contract SDK (Host trait, codec, checked math, mock host); guest examples in `contracts/` |
 | `bbc-mempool` | Bounded pool with eviction |
 | `bbc-p2p` | Wire messages, limits, misbehavior scoring |
-| `bbc-rpc` | Agent API method table and error codes |
-| `bbc-mcp` | MCP tool mapping (writes off by default) |
+| `bbc-rpc` | Agent API: JSON-RPC, REST, SSE, generated OpenRPC/OpenAPI/llms.txt, rate limits, mock backend |
+| `bbc-mcp` | MCP server (stdio + loopback HTTP; writes off by default; `bbc-mcp-dev` over the mock chain) |
 | `bbc-node` | Node binary (skeleton) |
 | `bbc-miner` | Miner CLI (bench on dev PoW; GPU backends in T6) |
 | `bbc-sdk` | Tx builders, signing, client trait |

@@ -11,6 +11,11 @@ step "clippy";  cargo clippy --workspace --all-targets --all-features -- -D warn
 step "build";   cargo build --workspace --all-features
 step "test";    cargo test --workspace --all-features
 step "no unsafe outside allow-list"; scripts/check-unsafe.sh
+step "contracts workspace (guest wasm)"
+( cd contracts && cargo fmt --all -- --check \
+    && cargo clippy --workspace --all-targets --locked -- -D warnings \
+    && cargo test --workspace --locked )
+step "contract fixtures reproducible"; scripts/build-contracts.sh --check
 
 if [[ "${1:-}" != "--quick" ]]; then
   if command -v cargo-deny >/dev/null; then step "cargo deny"; cargo deny check; else echo "cargo-deny missing: cargo install --locked cargo-deny"; exit 1; fi

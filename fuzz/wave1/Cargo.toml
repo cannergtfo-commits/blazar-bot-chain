@@ -1,0 +1,42 @@
+# Wave-1 fuzz targets (T5 VM, T7 API). A separate cargo-fuzz project so the security
+# team's fuzz/Cargo.toml stays untouched. Nightly only:
+#   cargo +nightly fuzz run wasm_module --fuzz-dir fuzz/wave1 -- -max_total_time=60
+#   cargo +nightly fuzz run rpc_request --fuzz-dir fuzz/wave1 -- -max_total_time=60
+[package]
+name = "bbc-fuzz-wave1"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = "1"
+wasm-smith = { version = "=0.228.0", features = ["wasmparser"] }
+serde_json = "1"
+wasm-encoder = "=0.228.0"
+wasmparser = "=0.228.0"
+wat = "1"
+bbc-contract-sdk = { path = "../../crates/bbc-contract-sdk" }
+bbc-types = { path = "../../crates/bbc-types" }
+bbc-crypto = { path = "../../crates/bbc-crypto" }
+bbc-vm = { path = "../../crates/bbc-vm" }
+bbc-rpc = { path = "../../crates/bbc-rpc" }
+bbc-mcp = { path = "../../crates/bbc-mcp" }
+
+[[bin]]
+name = "wasm_module"
+path = "fuzz_targets/wasm_module.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rpc_request"
+path = "fuzz_targets/rpc_request.rs"
+test = false
+doc = false

@@ -1,0 +1,18 @@
+[package]
+name = "bbc-contract-sdk"
+description = "Blazar Bot Chain contract SDK: no_std, zero-unsafe ABI definitions, checked math, codec and a mock host for native tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# In-memory journaled host so contract logic can be unit-tested natively (needs alloc).
+mock = []
+
+[dependencies]
+
+[lints]
+workspace = true

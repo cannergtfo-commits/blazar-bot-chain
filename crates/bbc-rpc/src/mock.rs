@@ -1,0 +1,502 @@
+//! In-memory [`StateBackend`] for tests, fuzzing and the dev MCP server.
+//!
+//! It is not a node: there is no p2p and no PoW. But simulation and inclusion use the real
+//! runtime (`bbc_runtime::apply_tx`) and view calls use the real VM (`bbc_vm::WasmiVm`),
+//! each on a sandbox copy, so "simulate and execute agree" is a meaningful test here.
+
+use crate::backend::*;
+use bbc_consensus::fees::next_base_fee;
+use bbc_crypto::hash::tagged_hash;
+use bbc_runtime::{BlockEnv, TxError, apply_tx};
+use bbc_state::{MemoryState, StateView, StateWrite};
+use bbc_types::encode::Canonical;
+use bbc_types::params::ChainParams;
+use bbc_types::{Action, Address, Amount, Hash32, Network, SignedTx};
+use bbc_vm::memory_host::MemoryHost;
+use bbc_vm::{CallContext, CallRequest, GasMeter, Vm, VmError, VmLimits, WasmiVm};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
+
+/// Max pending txs in the mock mempool.
+pub const MEMPOOL_CAP: usize = 10_000;
+
+#[derive(Debug)]
+struct Included {
+    height: u64,
+    receipt: ReceiptInfo,
+}
+
+#[derive(Debug)]
+struct Inner {
+    state: MemoryState,
+    head: Head,
+    blocks: Vec<BlockInfo>,
+    mempool: Vec<(Hash32, SignedTx)>,
+    included: BTreeMap<Hash32, Included>,
+    raw: BTreeMap<Hash32, Vec<u8>>,
+    contracts: MemoryHost,
+    holdings: BTreeMap<Address, Vec<Holding>>,
+}
+
+/// The mock backend.
+#[derive(Debug)]
+pub struct MockBackend {
+    params: ChainParams,
+    genesis: Hash32,
+    vm: WasmiVm,
+    inner: Mutex<Inner>,
+}
+
+fn network_name(n: Network) -> &'static str {
+    match n {
+        Network::Mainnet => "mainnet",
+        Network::Testnet => "testnet",
+        Network::Regtest => "regtest",
+    }
+}
+
+/// Map a runtime error to a typed, stable rejection.
+pub fn rejection(e: &TxError) -> Rejection {
+    let (reason, detail) = match e {
+        TxError::TooLarge => ("TooLarge", None),
+        TxError::WrongChain => ("WrongChain", None),
+        TxError::Expired => ("Expired", None),
+        TxError::BadNonce { expected, got } => (
+            "BadNonce",
+            Some(json!({ "expected": expected, "got": got })),
+        ),
+        TxError::MissingKey => ("MissingKey", None),
+        TxError::KeyMismatch => ("KeyMismatch", None),
+        TxError::Auth(_) => ("BadSignature", None),
+        TxError::FeeTooLow => ("FeeTooLow", None),
+        TxError::GasLimitTooLow => ("GasLimitTooLow", None),
+        TxError::InsufficientFunds => ("InsufficientFunds", None),
+        TxError::Overflow => ("Overflow", None),
+        TxError::Unsupported => ("Unsupported", None),
+    };
+    Rejection {
+        reason: reason.to_string(),
+        detail,
+    }
+}
+
+impl MockBackend {
+    /// Empty chain at height 0.
+    pub fn new(params: ChainParams) -> Result<Self, VmError> {
+        let genesis = tagged_hash("BBC/v1/mock-genesis", &[&params.chain_id.to_le_bytes()]);
+        let head = Head {
+            height: 0,
+            id: genesis,
+            base_fee: params.min_base_fee,
+            gas_used: 0,
+            timestamp: 0,
+        };
+        let g = BlockInfo {
+            id: genesis.to_hex(),
+            height: 0,
+            prev_id: Hash32::ZERO.to_hex(),
+            timestamp: 0,
+            base_fee: params.min_base_fee.to_string(),
+            gas_used: 0,
+            tx_ids: Vec::new(),
+        };
+        let vm = WasmiVm::new(VmLimits::default())?;
+        Ok(MockBackend {
+            params,
+            genesis,
+            vm,
+            inner: Mutex::new(Inner {
+                state: MemoryState::default(),
+                head,
+                blocks: vec![g],
+                mempool: Vec::new(),
+                included: BTreeMap::new(),
+                raw: BTreeMap::new(),
+                contracts: MemoryHost::new(),
+                holdings: BTreeMap::new(),
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Genesis id (bound into signatures).
+    pub fn genesis_id(&self) -> Hash32 {
+        self.genesis
+    }
+
+    /// Credit `amount` to `addr` (test setup).
+    pub fn fund(&self, addr: Address, amount: u128) {
+        let mut g = self.lock();
+        let mut a = g.state.account(&addr);
+        a.balance = Amount(amount);
+        g.state.set_account(addr, a);
+    }
+
+    /// Deploy contract code at `addr` (test setup; validated first).
+    pub fn deploy(&self, addr: Address, code: Vec<u8>) -> Result<(), VmError> {
+        bbc_vm::validate(&code, &VmLimits::default())?;
+        self.lock().contracts.deploy(addr, code);
+        Ok(())
+    }
+
+    /// Add a holding (test setup).
+    pub fn add_holding(&self, addr: Address, h: Holding) {
+        self.lock().holdings.entry(addr).or_default().push(h);
+    }
+
+    /// Number of pending txs.
+    pub fn mempool_len(&self) -> usize {
+        self.lock().mempool.len()
+    }
+
+    fn env(&self, head: &Head) -> BlockEnv {
+        BlockEnv {
+            chain_id: self.params.chain_id,
+            genesis_id: self.genesis,
+            height: head.height.saturating_add(1),
+            base_fee: next_base_fee(&self.params, head.base_fee, head.gas_used),
+            miner: Address([0; 32]),
+        }
+    }
+
+    fn addr(&self, a: &Address) -> String {
+        a.encode(self.params.network)
+    }
+
+    /// Include every pending tx that still applies in a new block; returns the block.
+    pub fn mine(&self) -> BlockInfo {
+        let mut g = self.lock();
+        let env = self.env(&g.head);
+        let pending = std::mem::take(&mut g.mempool);
+        let mut tx_ids = Vec::new();
+        let mut gas_used = 0u64;
+        for (txid, tx) in pending {
+            if let Ok(r) = apply_tx(&mut g.state, &env, &tx) {
+                gas_used = gas_used.saturating_add(r.gas_used);
+                tx_ids.push(txid.to_hex());
+                let receipt = ReceiptInfo {
+                    txid: txid.to_hex(),
+                    status: "success".to_string(),
+                    gas_used: r.gas_used,
+                    burned: r.burned.to_string(),
+                    tip: r.tip.to_string(),
+                    events: Vec::new(),
+                };
+                g.included.insert(
+                    txid,
+                    Included {
+                        height: env.height,
+                        receipt,
+                    },
+                );
+            }
+        }
+        let id = tagged_hash(
+            "BBC/v1/mock-block",
+            &[&env.height.to_le_bytes(), g.head.id.as_bytes()],
+        );
+        let block = BlockInfo {
+            id: id.to_hex(),
+            height: env.height,
+            prev_id: g.head.id.to_hex(),
+            timestamp: g
+                .head
+                .timestamp
+                .saturating_add(self.params.target_block_time_secs),
+            base_fee: env.base_fee.to_string(),
+            gas_used,
+            tx_ids,
+        };
+        g.head = Head {
+            height: env.height,
+            id,
+            base_fee: env.base_fee,
+            gas_used,
+            timestamp: block.timestamp,
+        };
+        g.blocks.push(block.clone());
+        block
+    }
+
+    fn simulate_locked(&self, g: &Inner, tx: &SignedTx) -> Simulation {
+        let env = self.env(&g.head);
+        let mut sandbox = g.state.clone();
+        let txid = tx.body.txid();
+        let mut touched = vec![tx.body.sender, env.miner];
+        if let Action::Transfer { to, .. } = &tx.body.action {
+            touched.push(*to);
+        }
+        touched.sort();
+        touched.dedup();
+        let before: Vec<_> = touched.iter().map(|a| sandbox.account(a)).collect();
+        match apply_tx(&mut sandbox, &env, tx) {
+            Ok(r) => {
+                let state_diff = touched
+                    .iter()
+                    .zip(before)
+                    .filter_map(|(a, b)| {
+                        let after = sandbox.account(a);
+                        (after != b).then(|| AccountDiff {
+                            address: self.addr(a),
+                            balance_before: b.balance.0.to_string(),
+                            balance_after: after.balance.0.to_string(),
+                            nonce_before: b.nonce,
+                            nonce_after: after.nonce,
+                        })
+                    })
+                    .collect();
+                Simulation {
+                    ok: true,
+                    txid: txid.to_hex(),
+                    gas_used: r.gas_used,
+                    burned: r.burned.to_string(),
+                    tip: r.tip.to_string(),
+                    height: env.height,
+                    error: None,
+                    state_diff,
+                }
+            }
+            Err(e) => Simulation {
+                ok: false,
+                txid: txid.to_hex(),
+                gas_used: 0,
+                burned: "0".to_string(),
+                tip: "0".to_string(),
+                height: env.height,
+                error: Some(rejection(&e)),
+                state_diff: Vec::new(),
+            },
+        }
+    }
+}
+
+impl StateBackend for MockBackend {
+    fn params(&self) -> ChainParams {
+        self.params.clone()
+    }
+
+    fn chain_info(&self) -> ChainInfo {
+        let g = self.lock();
+        ChainInfo {
+            chain_id: self.params.chain_id,
+            network: network_name(self.params.network).to_string(),
+            genesis_id: self.genesis.to_hex(),
+            best_height: g.head.height,
+            best_id: g.head.id.to_hex(),
+            ticker: bbc_types::TICKER.to_string(),
+            decimals: bbc_types::DECIMALS,
+            block_gas_limit: self.params.block_gas_limit,
+            target_block_time_secs: self.params.target_block_time_secs,
+        }
+    }
+
+    fn head(&self) -> Head {
+        self.lock().head
+    }
+
+    fn block(&self, r: BlockRef) -> Result<BlockInfo, BackendError> {
+        let g = self.lock();
+        let found = match r {
+            BlockRef::Height(h) => usize::try_from(h).ok().and_then(|i| g.blocks.get(i)),
+            BlockRef::Id(id) => {
+                let hex = id.to_hex();
+                g.blocks.iter().find(|b| b.id == hex)
+            }
+        };
+        found.cloned().ok_or(BackendError::NotFound)
+    }
+
+    fn transaction(&self, txid: &Hash32) -> Result<TxInfo, BackendError> {
+        let g = self.lock();
+        let raw = g.raw.get(txid).ok_or(BackendError::NotFound)?;
+        let height = g.included.get(txid).map(|i| i.height);
+        let confirmations = height
+            .map(|h| g.head.height.saturating_sub(h).saturating_add(1))
+            .unwrap_or(0);
+        Ok(TxInfo {
+            txid: txid.to_hex(),
+            height,
+            confirmations,
+            raw: hex::encode(raw),
+        })
+    }
+
+    fn receipt(&self, txid: &Hash32) -> Result<ReceiptInfo, BackendError> {
+        self.lock()
+            .included
+            .get(txid)
+            .map(|i| i.receipt.clone())
+            .ok_or(BackendError::NotFound)
+    }
+
+    fn account(&self, addr: &Address) -> AccountInfo {
+        let g = self.lock();
+        let a = g.state.account(addr);
+        let pending = g
+            .mempool
+            .iter()
+            .filter(|(_, t)| t.body.sender == *addr)
+            .count();
+        AccountInfo {
+            address: self.addr(addr),
+            balance: a.balance.0.to_string(),
+            nonce: a.nonce,
+            next_nonce: a
+                .nonce
+                .saturating_add(u64::try_from(pending).unwrap_or(u64::MAX)),
+            key_scheme: a.auth_key.as_ref().map(|(s, _)| *s),
+            storage_deposit: a.storage_deposit.0.to_string(),
+        }
+    }
+
+    fn holdings(
+        &self,
+        addr: &Address,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<HoldingsPage, BackendError> {
+        let g = self.lock();
+        let all = g.holdings.get(addr).map(Vec::as_slice).unwrap_or(&[]);
+        let start = match cursor {
+            None => 0,
+            Some(c) => c.parse::<usize>().map_err(|_| BackendError::NotFound)?,
+        };
+        let end = start.saturating_add(limit).min(all.len());
+        let items = all
+            .get(start..end)
+            .map(<[Holding]>::to_vec)
+            .unwrap_or_default();
+        let next_cursor = (end < all.len()).then(|| end.to_string());
+        Ok(HoldingsPage { items, next_cursor })
+    }
+
+    fn simulate(&self, tx: &SignedTx) -> Simulation {
+        let g = self.lock();
+        self.simulate_locked(&g, tx)
+    }
+
+    fn call(
+        &self,
+        contract: &Address,
+        entry: &str,
+        args: &[u8],
+        gas_limit: u64,
+    ) -> Result<CallResult, BackendError> {
+        let mut sandbox = {
+            let g = self.lock();
+            if !g.contracts.contracts.contains_key(contract) {
+                return Err(BackendError::NotFound);
+            }
+            g.contracts.clone()
+        };
+        let head = self.head();
+        let code = sandbox.contracts.get(contract).cloned().unwrap_or_default();
+        let ctx = CallContext {
+            caller: Address([0; 32]),
+            contract: *contract,
+            value: Amount(0),
+            height: head.height,
+            timestamp: head.timestamp,
+            depth: 0,
+        };
+        let mut gas = GasMeter::new(gas_limit);
+        let r = self.vm.call(
+            &CallRequest {
+                code: &code,
+                entry,
+                args,
+            },
+            &ctx,
+            &mut sandbox,
+            &mut gas,
+            &VmLimits::default(),
+        );
+        Ok(match r {
+            Ok(o) => CallResult {
+                ok: true,
+                output: hex::encode(o.output),
+                gas_used: o.gas_used,
+                error: None,
+            },
+            Err(VmError::Revert(d)) => CallResult {
+                ok: false,
+                output: hex::encode(d),
+                gas_used: gas.used(),
+                error: Some("Reverted".to_string()),
+            },
+            Err(e) => CallResult {
+                ok: false,
+                output: String::new(),
+                gas_used: gas.used(),
+                error: Some(vm_error_name(&e).to_string()),
+            },
+        })
+    }
+
+    fn submit(&self, tx: &SignedTx) -> Result<Hash32, BackendError> {
+        let mut g = self.lock();
+        let txid = tx.body.txid();
+        // Idempotent: a known txid (pending or included) is returned as-is, whatever the
+        // witness bytes; it can never be included twice.
+        if g.included.contains_key(&txid) || g.mempool.iter().any(|(id, _)| *id == txid) {
+            return Ok(txid);
+        }
+        if g.mempool.len() >= MEMPOOL_CAP {
+            return Err(BackendError::Unavailable);
+        }
+        // Admission = simulation against head state plus already-pending txs of the sender.
+        let mut sandbox = g.state.clone();
+        let env = self.env(&g.head);
+        for (_, p) in &g.mempool {
+            let _ = apply_tx(&mut sandbox, &env, p);
+        }
+        apply_tx(&mut sandbox, &env, tx).map_err(|e| BackendError::Rejected(rejection(&e)))?;
+        g.raw.insert(txid, tx.to_canonical_bytes());
+        g.mempool.push((txid, tx.clone()));
+        Ok(txid)
+    }
+
+    fn work(&self, payout: &Address) -> Result<Work, BackendError> {
+        let head = self.head();
+        let template = tagged_hash("BBC/v1/mock-template", &[head.id.as_bytes(), &payout.0]);
+        Ok(Work {
+            template: template.to_hex(),
+            pow_preimage: tagged_hash("BBC/v1/mock-preimage", &[template.as_bytes()]).to_hex(),
+            height: head.height.saturating_add(1),
+            target: hex::encode(self.params.pow_limit.to_be_bytes::<32>()),
+        })
+    }
+
+    fn submit_work(&self, _t: &Hash32, _n: u64, _m: &Hash32) -> Result<WorkResult, BackendError> {
+        // No PoW in the mock: every submission is reported invalid (T2/T8 implement this).
+        Ok(WorkResult {
+            status: "invalid".to_string(),
+        })
+    }
+
+    fn peers(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Stable names for VM errors in API responses.
+pub fn vm_error_name(e: &VmError) -> &'static str {
+    match e {
+        VmError::OutOfGas => "OutOfGas",
+        VmError::InvalidModule(_) => "InvalidModule",
+        VmError::BadEntry => "BadEntry",
+        VmError::Trap => "Trap",
+        VmError::Revert(_) => "Reverted",
+        VmError::ReentrancyDenied => "ReentrancyDenied",
+        VmError::CallDepth => "CallDepth",
+        VmError::LimitExceeded(_) => "LimitExceeded",
+        VmError::InsufficientFunds => "InsufficientFunds",
+        VmError::NoContract => "NoContract",
+        VmError::NativeFailed => "NativeFailed",
+        VmError::Host | VmError::NotImplemented => "Internal",
+    }
+}

@@ -1,0 +1,435 @@
+//! Transport-independent dispatcher: `(method, params) -> result`. JSON-RPC, REST and MCP
+//! all end up here, so validation and limits are identical on every transport.
+
+use crate::backend::{BackendError, BlockRef, StateBackend};
+use crate::{Kind, Method, Param, ParamType, errors, fees, method};
+use bbc_types::tx::{MAX_ARGS_BYTES, MAX_ENTRY_BYTES, MAX_TX_BYTES};
+use bbc_types::{Address, Hash32, Network, SignedTx};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+/// A JSON-RPC error object. Messages are static: no internal details ever leak.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RpcError {
+    /// Stable code (see [`crate::errors`]).
+    pub code: i32,
+    /// Static message.
+    pub message: &'static str,
+    /// Machine-readable data.
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    /// New error without data.
+    pub fn new(code: i32, message: &'static str) -> Self {
+        RpcError {
+            code,
+            message,
+            data: None,
+        }
+    }
+    /// Invalid params, naming the parameter.
+    pub fn param(name: &str, why: &'static str) -> Self {
+        RpcError {
+            code: errors::INVALID_PARAMS,
+            message: "invalid params",
+            data: Some(json!({ "param": name, "reason": why })),
+        }
+    }
+    /// JSON form.
+    pub fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("code".into(), json!(self.code));
+        m.insert("message".into(), json!(self.message));
+        if let Some(d) = &self.data {
+            m.insert("data".into(), d.clone());
+        }
+        Value::Object(m)
+    }
+}
+
+/// Dispatcher configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApiConfig {
+    /// Accept `Kind::Write` methods (relaying signed txs / work).
+    pub allow_writes: bool,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        ApiConfig { allow_writes: true }
+    }
+}
+
+/// Who is calling (decided by the transport).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caller {
+    /// Admin methods allowed (loopback listener + loopback peer + valid token).
+    pub admin: bool,
+}
+
+/// The dispatcher.
+#[derive(Clone)]
+pub struct Api {
+    backend: Arc<dyn StateBackend>,
+    cfg: ApiConfig,
+    network: Network,
+    block_gas_limit: u64,
+}
+
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api").field("cfg", &self.cfg).finish()
+    }
+}
+
+fn to_json<T: Serialize>(v: &T) -> Result<Value, RpcError> {
+    serde_json::to_value(v).map_err(|_| RpcError::new(errors::INTERNAL, "internal error"))
+}
+
+fn backend_err(e: BackendError) -> RpcError {
+    match e {
+        BackendError::NotFound => RpcError::new(errors::NOT_FOUND, "not found"),
+        BackendError::Unavailable => RpcError::new(errors::UNAVAILABLE, "unavailable"),
+        BackendError::Rejected(r) => RpcError {
+            code: errors::TX_REJECTED,
+            message: "transaction rejected",
+            data: serde_json::to_value(r).ok(),
+        },
+    }
+}
+
+/// Resolved parameters of one call.
+struct Params<'a> {
+    method: &'static Method,
+    values: Vec<Option<&'a Value>>,
+}
+
+impl<'a> Params<'a> {
+    fn parse(method: &'static Method, params: &'a Value) -> Result<Self, RpcError> {
+        let mut values: Vec<Option<&Value>> = vec![None; method.params.len()];
+        match params {
+            Value::Null => {}
+            Value::Array(a) => {
+                if a.len() > method.params.len() {
+                    return Err(RpcError::new(errors::INVALID_PARAMS, "too many params"));
+                }
+                for (slot, v) in values.iter_mut().zip(a) {
+                    *slot = (!v.is_null()).then_some(v);
+                }
+            }
+            Value::Object(o) => {
+                for (k, v) in o {
+                    let i = method
+                        .params
+                        .iter()
+                        .position(|p| p.name == k)
+                        .ok_or(RpcError::new(errors::INVALID_PARAMS, "unknown param"))?;
+                    if let Some(slot) = values.get_mut(i) {
+                        *slot = (!v.is_null()).then_some(v);
+                    }
+                }
+            }
+            _ => {
+                return Err(RpcError::new(
+                    errors::INVALID_PARAMS,
+                    "params must be an array or object",
+                ));
+            }
+        }
+        for (p, v) in method.params.iter().zip(&values) {
+            if p.required && v.is_none() {
+                return Err(RpcError::param(p.name, "required"));
+            }
+        }
+        Ok(Params { method, values })
+    }
+
+    fn get(&self, name: &str) -> Option<(&'static Param, &'a Value)> {
+        let i = self.method.params.iter().position(|p| p.name == name)?;
+        let p = self.method.params.get(i)?;
+        self.values.get(i).copied().flatten().map(|v| (p, v))
+    }
+}
+
+fn parse_hex(name: &str, v: &Value, max_bytes: usize) -> Result<Vec<u8>, RpcError> {
+    let s = v
+        .as_str()
+        .ok_or(RpcError::param(name, "expected a hex string"))?;
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    if s.len() > max_bytes.saturating_mul(2) {
+        return Err(RpcError::param(name, "too long"));
+    }
+    hex::decode(s).map_err(|_| RpcError::param(name, "invalid hex"))
+}
+
+fn parse_hash(name: &str, v: &Value) -> Result<Hash32, RpcError> {
+    let b = parse_hex(name, v, 32)?;
+    let a: [u8; 32] = b
+        .try_into()
+        .map_err(|_| RpcError::param(name, "expected 32 bytes"))?;
+    Ok(Hash32(a))
+}
+
+fn parse_u64(name: &str, v: &Value) -> Result<u64, RpcError> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or(RpcError::param(name, "expected a non-negative integer")),
+        // Query strings arrive as text.
+        Value::String(s)
+            if s.len() <= 20 && !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            s.parse()
+                .map_err(|_| RpcError::param(name, "integer out of range"))
+        }
+        _ => Err(RpcError::param(name, "expected a non-negative integer")),
+    }
+}
+
+impl Api {
+    /// New dispatcher over `backend`.
+    pub fn new(backend: Arc<dyn StateBackend>, cfg: ApiConfig) -> Self {
+        let params = backend.params();
+        Api {
+            backend,
+            cfg,
+            network: params.network,
+            block_gas_limit: params.block_gas_limit,
+        }
+    }
+
+    /// Configuration.
+    pub fn config(&self) -> ApiConfig {
+        self.cfg
+    }
+
+    /// Backend (used by the SSE stream).
+    pub fn backend(&self) -> &Arc<dyn StateBackend> {
+        &self.backend
+    }
+
+    fn address(&self, name: &str, v: &Value) -> Result<Address, RpcError> {
+        let s = v
+            .as_str()
+            .ok_or(RpcError::param(name, "expected an address string"))?;
+        if s.len() > 128 {
+            return Err(RpcError::param(name, "too long"));
+        }
+        Address::decode(s, self.network)
+            .map_err(|_| RpcError::param(name, "invalid address for this network"))
+    }
+
+    fn tx(&self, p: &Params<'_>) -> Result<SignedTx, RpcError> {
+        let (_, v) = p.get("tx").ok_or(RpcError::param("tx", "required"))?;
+        let bytes = parse_hex("tx", v, MAX_TX_BYTES)?;
+        SignedTx::decode_untrusted(&bytes)
+            .map_err(|_| RpcError::param("tx", "not a canonical signed transaction"))
+    }
+
+    fn req_address(&self, p: &Params<'_>, name: &str) -> Result<Address, RpcError> {
+        let (_, v) = p.get(name).ok_or(RpcError::param(name, "required"))?;
+        self.address(name, v)
+    }
+
+    /// Dispatch one call.
+    pub fn call(&self, name: &str, params: &Value, caller: Caller) -> Result<Value, RpcError> {
+        let m = method(name).ok_or(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"))?;
+        match m.kind {
+            Kind::Admin if !caller.admin => {
+                // Indistinguishable from an unknown method to non-admin callers.
+                return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
+            }
+            Kind::Write if !self.cfg.allow_writes => {
+                return Err(RpcError::new(
+                    errors::WRITES_DISABLED,
+                    "write methods are disabled",
+                ));
+            }
+            _ => {}
+        }
+        let p = Params::parse(m, params)?;
+        let b = &self.backend;
+        match m.name {
+            "bbc_chainInfo" => to_json(&b.chain_info()),
+            "bbc_getBlock" => {
+                let (_, v) = p
+                    .get("id_or_height")
+                    .ok_or(RpcError::param("id_or_height", "required"))?;
+                let r = match v {
+                    Value::Number(_) => BlockRef::Height(parse_u64("id_or_height", v)?),
+                    Value::String(s) if s.len() == 64 || s.len() == 66 => {
+                        BlockRef::Id(parse_hash("id_or_height", v)?)
+                    }
+                    Value::String(_) => BlockRef::Height(parse_u64("id_or_height", v)?),
+                    _ => {
+                        return Err(RpcError::param(
+                            "id_or_height",
+                            "expected a block id or height",
+                        ));
+                    }
+                };
+                to_json(&b.block(r).map_err(backend_err)?)
+            }
+            "bbc_getTransaction" | "bbc_getReceipt" => {
+                let (_, v) = p.get("txid").ok_or(RpcError::param("txid", "required"))?;
+                let id = parse_hash("txid", v)?;
+                if m.name == "bbc_getTransaction" {
+                    to_json(&b.transaction(&id).map_err(backend_err)?)
+                } else {
+                    to_json(&b.receipt(&id).map_err(backend_err)?)
+                }
+            }
+            "bbc_getAccount" => to_json(&b.account(&self.req_address(&p, "address")?)),
+            "bbc_getBalance" => {
+                let a = b.account(&self.req_address(&p, "address")?);
+                let units: u128 = a.balance.parse().unwrap_or(0);
+                Ok(json!({
+                    "address": a.address,
+                    "base_units": a.balance,
+                    "bbc": format_bbc(units),
+                    "ticker": bbc_types::TICKER,
+                }))
+            }
+            "bbc_getTokenBalances" => {
+                let addr = self.req_address(&p, "address")?;
+                let cursor = match p.get("cursor") {
+                    Some((_, v)) => {
+                        let s = v
+                            .as_str()
+                            .ok_or(RpcError::param("cursor", "expected a string"))?;
+                        if s.len() > 64 {
+                            return Err(RpcError::param("cursor", "too long"));
+                        }
+                        Some(s)
+                    }
+                    None => None,
+                };
+                let limit = match p.get("limit") {
+                    Some((_, v)) => parse_u64("limit", v)?,
+                    None => 50,
+                };
+                if !(1..=100).contains(&limit) {
+                    return Err(RpcError::param("limit", "must be 1..=100"));
+                }
+                let limit = usize::try_from(limit).unwrap_or(100);
+                to_json(&b.holdings(&addr, cursor, limit).map_err(backend_err)?)
+            }
+            "bbc_estimateFee" => {
+                let gas = match p.get("gas_limit") {
+                    Some((_, v)) => Some(parse_u64("gas_limit", v)?),
+                    None => None,
+                };
+                to_json(&fees::estimate(&b.params(), &b.head(), gas))
+            }
+            "bbc_simulate" => {
+                let tx = self.tx(&p)?;
+                to_json(&b.simulate(&tx))
+            }
+            "bbc_call" => {
+                let addr = self.req_address(&p, "address")?;
+                let (_, e) = p.get("entry").ok_or(RpcError::param("entry", "required"))?;
+                let entry = e
+                    .as_str()
+                    .ok_or(RpcError::param("entry", "expected a string"))?;
+                if entry.is_empty()
+                    || entry.len() > MAX_ENTRY_BYTES
+                    || !entry
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    return Err(RpcError::param(
+                        "entry",
+                        "must be 1-64 chars of [A-Za-z0-9_]",
+                    ));
+                }
+                let args = match p.get("args") {
+                    Some((_, v)) => parse_hex("args", v, MAX_ARGS_BYTES)?,
+                    None => Vec::new(),
+                };
+                let gas = match p.get("gas_limit") {
+                    Some((_, v)) => parse_u64("gas_limit", v)?.min(self.block_gas_limit),
+                    None => self.block_gas_limit,
+                };
+                to_json(&b.call(&addr, entry, &args, gas).map_err(backend_err)?)
+            }
+            "bbc_sendRawTransaction" => {
+                let tx = self.tx(&p)?;
+                let id = b.submit(&tx).map_err(backend_err)?;
+                Ok(json!({ "txid": id.to_hex() }))
+            }
+            "bbc_getWork" => to_json(
+                &b.work(&self.req_address(&p, "address")?)
+                    .map_err(backend_err)?,
+            ),
+            "bbc_submitWork" => {
+                let (_, t) = p
+                    .get("template")
+                    .ok_or(RpcError::param("template", "required"))?;
+                let (_, n) = p.get("nonce").ok_or(RpcError::param("nonce", "required"))?;
+                let (_, mx) = p.get("mix").ok_or(RpcError::param("mix", "required"))?;
+                let r = b
+                    .submit_work(
+                        &parse_hash("template", t)?,
+                        parse_u64("nonce", n)?,
+                        &parse_hash("mix", mx)?,
+                    )
+                    .map_err(backend_err)?;
+                to_json(&r)
+            }
+            "bbc_subscribe" => Err(RpcError {
+                code: errors::INVALID_REQUEST,
+                message: "use the SSE endpoint",
+                data: Some(json!({ "sse": "/v1/events" })),
+            }),
+            "admin_peers" => Ok(json!({ "peers": b.peers() })),
+            _ => Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found")),
+        }
+    }
+}
+
+/// Base units as a decimal BBC string (exact, no floats): `1500000000000000000` -> `1.5`.
+pub fn format_bbc(units: u128) -> String {
+    let one = bbc_types::BASE_UNITS_PER_BBC;
+    let whole = units.checked_div(one).unwrap_or(0);
+    let frac = units.checked_rem(one).unwrap_or(0);
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let s = format!("{frac:018}");
+    format!("{whole}.{}", s.trim_end_matches('0'))
+}
+
+/// JSON Schema for a parameter type (shared by OpenAPI, OpenRPC and MCP).
+pub fn schema(t: ParamType) -> Value {
+    match t {
+        ParamType::Address => {
+            json!({ "type": "string", "maxLength": 128, "description": "bech32m address" })
+        }
+        ParamType::Hash => json!({ "type": "string", "pattern": "^(0x)?[0-9a-fA-F]{64}$" }),
+        ParamType::Hex => json!({ "type": "string", "pattern": "^(0x)?([0-9a-fA-F]{2})*$" }),
+        ParamType::BlockRef => json!({ "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "string", "pattern": "^(0x)?[0-9a-fA-F]{64}$" }
+        ] }),
+        ParamType::U64 => json!({ "type": "integer", "minimum": 0 }),
+        ParamType::Str => json!({ "type": "string", "maxLength": 64 }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bbc_formatting_is_exact() {
+        assert_eq!(format_bbc(0), "0");
+        assert_eq!(format_bbc(1_500_000_000_000_000_000), "1.5");
+        assert_eq!(format_bbc(1), "0.000000000000000001");
+        assert_eq!(
+            format_bbc(u128::MAX),
+            "340282366920938463463.374607431768211455"
+        );
+    }
+}

@@ -11,6 +11,15 @@ publish.workspace = true
 bbc-crypto.workspace = true
 bbc-types.workspace = true
 thiserror.workspace = true
+bbc-contract-sdk.workspace = true
+wasmi.workspace = true
+wasmparser.workspace = true
+
+[dev-dependencies]
+wat.workspace = true
+bbc-runtime.workspace = true
+bbc-crypto = { workspace = true, features = ["signing"] }
+proptest.workspace = true
 
 [lints]
 workspace = true
