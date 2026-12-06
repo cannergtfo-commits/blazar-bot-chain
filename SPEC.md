@@ -110,7 +110,8 @@ The honest limits:
 * Signatures use the FIPS 204 **context string** (`BBC/v1/tx`, `BBC/v1/p2p-handshake`,
   `BBC/v1/channel-state`), so a signature made for one purpose cannot be reused for
   another.
-* Signed message = `H("BBC/v1/tx-sign", chain_id ‖ genesis_id ‖ scheme_id ‖ txid)`.
+* Signed message = `H("BBC/v2/tx-sign", chain_id ‖ genesis_id ‖ scheme_id ‖ txid)`
+  (`v2` since the body gained the signed `max_storage_deposit`, §7.1).
   Binding the genesis id as well as the chain id stops replay on forks that keep the
   chain id; binding the witness `scheme_id` (security review R27-L5) stops a signature
   being re-read under another scheme once a second scheme or session keys exist.
@@ -492,6 +493,20 @@ main input if D1 is ever revisited (a hard fork).
   change. The pool record (`MinerPool::to_bytes`, 56 bytes) lives in state storage at
   `(miner_pool_address, "pool")`, inside the state root. `fee_split_live` flips to `true`
   only after head-of-security review.
+* **Env bound to the parent (review M-3 of 9e31795).** The block producer chooses the
+  base fee only in the sense that consensus fixes it: `apply_block` refuses a `BlockEnv`
+  whose base fee is not `next_base_fee(parent.base_fee, parent.gas_used)`
+  (`BlockError::BaseFeeMismatch`), so a producer cannot lower the base fee to turn the
+  pool/vault halves into tips it collects. The parent's height, base fee, gas used and
+  timestamp are kept as a 40-byte record at `(miner_pool_address, "parent")` (written by
+  genesis with `min_base_fee`, then by every block), so the check does not trust the
+  caller. Height must be parent + 1 (`HeightMismatch`) and the env's vault delays must
+  equal `ChainParams` (`HeaderMismatch`). Nodes build the env with
+  `BlockEnv::from_header(params, genesis_id, parent, header, miner)`, which re-checks chain
+  id, height, parent link, gas limit and `header.base_fee` against the parent header, and
+  after execution `check_header_commitments(outcome, header)` compares gas used, receipts
+  root and state root. `next_env(state, ...)` derives the env from state for block
+  templates.
 
 #### 4.8.1 Holder staking vault (native module; state machine is T4)
 * Protocol-native module with **no admin key and no owner**; parameters change only by
@@ -521,13 +536,25 @@ main input if D1 is ever revisited (a hard fork).
   callable from contracts).** Address `H("BBC/v1/vault")` (keyless, own tag). Methods:
   `STAKE = 0` (args: amount, u128 LE, ≥ `MIN_STAKE`), `UNSTAKE = 1` (amount, from the
   effective stake only; a remainder below `MIN_STAKE` is refused), `WITHDRAW = 2` (all
-  matured unbonding), `CLAIM = 3`. Gas `VAULT_OP = 40,000`. A failing vault operation makes
-  the tx invalid (never included), so no fee is taken for it. Records in vault storage:
+  matured unbonding), `CLAIM = 3`. Gas `VAULT_OP = 40,000`. **Failures (review L-1):** a
+  *stateless* malformed op (unknown method, bad argument length, stake below `MIN_STAKE`,
+  unstake of 0, arguments on `WITHDRAW`/`CLAIM`) makes the tx invalid and it is never
+  included. A *state-dependent* failure (not enough effective stake, dust remainder,
+  insufficient balance, nothing to withdraw, not matured, nothing to claim) is an
+  included, fee-paying failed tx (`ExecFailure::Vault`, RPC status `vault_failed`), like a
+  contract failure: the vault op rolls back, the fee is paid and the nonce advances. This
+  stops free spam of ops that pass the mempool but fail at execution. The warm-up and
+  unbonding delays come from `ChainParams::vault_warmup_blocks` /
+  `vault_unbonding_blocks` (review L-2), carried in `BlockEnv` and checked against the
+  params by `apply_block`. Records in vault storage:
   `"state"` (accumulator + last height, 104 B), `"pos/" ‖ address` (112 B, deleted when
   empty), `"warm/" ‖ height_be` (addresses whose warm-up ends at that height; promotion
   happens in `on_block` before that block's credit). A top-up restarts the warm-up of all
-  still-warming stake (conservative; never earlier than the newest stake's). Unbonding
-  restarts on each unstake. `on_block` rejects any height other than last + 1.
+  still-warming stake (conservative; never earlier than the newest stake's). **A second
+  unstake restarts unbonding (review L-3):** all stake already unbonding moves to the new
+  unstake's maturity height `height + unbonding_blocks`, so staggered unstakes do not
+  mature separately (one unbonding bucket per position; withdraw first to avoid the
+  reset). `on_block` rejects any height other than last + 1.
 * Because the next base fee is deterministic, `bbc_estimateFee` returns the **exact**
   minimum for the next block. Bots never guess.
 * Single-dimensional gas in v1, with bytes priced through per-byte gas. Separate
@@ -791,11 +818,27 @@ Target: **"agent plugged in" in under 10 minutes**, safely.
   with T4 benchmarks.
 * **T4 (proposal, `bbc_runtime::deposit`):** `PER_BYTE = 10^13` base units (0.00001 BBC;
   1 BBC per 100 KB). A slot is charged `64 + key + value` bytes, a contract
-  `128 + code` bytes. The tx sender pays for growth when a write or deploy increases a
-  contract's charged bytes; shrinking or deleting refunds the difference to the sender of
-  the freeing tx. Deposits are held on the contract's `storage_deposit` (counted in
-  supply), never burned. A tx that cannot pay its deposit is included as failed: all its effects roll back and
-  it still pays its gas fee.
+  `128 + code` bytes. Deposits are held on the contract's `storage_deposit` (counted in
+  supply), never burned. A tx that cannot pay its deposit is included as failed: all its
+  effects roll back and it still pays its gas fee.
+* **Payer ledger (review M-2 of 9e31795).** Each deposit records who paid it: one 48-byte
+  record (`payer ‖ amount`) per slot and one per contract for the code deposit, kept in the
+  keyless account `H("BBC/v1/deposit-ledger", contract)` (code at key `0x00`, slot `k` at
+  `0x01 ‖ k`; inside the state root, not visible to contracts). Rules: a new slot is charged
+  to the tx sender; a write that shrinks or keeps the size refunds the difference to the
+  **recorded payer** (not the freer) and keeps that payer; a write that grows a slot already
+  paid by the same payer charges the difference; a write that grows a slot paid by someone
+  else refunds that payer in full and charges the grower in full (the grower becomes the
+  payer); deleting refunds the recorded payer. The code deposit is locked for good (no
+  contract deletion in v1). So freeing someone else's storage never pays the freer.
+* **Signed cap (review M-1).** `TxBody.max_storage_deposit` (u128, signed, encoded after
+  the action; signing domain `BBC/v2/tx-sign`) is the most deposit the tx may lock, summed
+  over every charge in the tx (refunds do not offset it). Going above it fails the tx with
+  `ExecFailure::StorageDepositLimit` (fee-paying, everything rolled back), even if a
+  contract catches the failing sub-call. A sender's worst-case spend is therefore
+  `value + gas_limit × max_fee_per_gas + max_storage_deposit`. Receipts, simulations and
+  RPC fee output show `storage_deposit_charged` and `storage_deposit_refunded`;
+  `bbc_estimateFee` reports `storage_deposit_per_byte`.
   Bounded total: `SUPPLY_CAP / PER_BYTE` ≈ 2.1 TB.
 * Native NFTs and tokens have compact fixed-size records, so game items are cheap.
 

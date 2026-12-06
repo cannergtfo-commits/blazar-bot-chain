@@ -107,9 +107,13 @@ calling the host; the host must make checkpoints nest. `bbc_vm::memory_host::Mem
 the journaled reference implementation used by tests.
 
 The node host (`bbc_runtime::host::StateHost`, T4) runs on a journaled state:
-`storage_write`/`storage_remove` charge or refund **storage deposits** (SPEC §7.1) to the
-transaction sender on top of gas; a deposit the sender cannot pay aborts the whole call
-(`VmError::InsufficientFunds`; the tx is included as failed and pays its fee). `transfer` and sub-call `value` to or from a reserved protocol address
+`storage_write`/`storage_remove` charge **storage deposits** (SPEC §7.1) to the
+transaction sender on top of gas, and refund them to each slot's **recorded payer** (not
+the sender). A deposit the sender cannot pay aborts the whole call
+(`VmError::InsufficientFunds`; the tx is included as failed and pays its fee). Charges
+above the tx's signed `max_storage_deposit` fail with `VmError::LimitExceeded`; the
+whole tx then fails with `StorageDepositLimit` (fee-paying) even if a calling contract
+handled the failed sub-call. `transfer` and sub-call `value` to or from a reserved protocol address
 (miner pool, vault) return `INVALID` (`VmError::ReservedAddress`). Contracts cannot reach the
 vault module (`native` with module 5 ⇒ `NATIVE_FAILED`).
 

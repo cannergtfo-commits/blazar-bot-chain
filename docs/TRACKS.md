@@ -106,8 +106,8 @@ received within one block interval, decide with T3 relay data).
 * JMT authenticated state over SHA3-256 (redb or RocksDB backend). **Open:** `MemoryState`
   still uses the placeholder sorted-leaf Merkle root (now committing every field).
 * ✅ `apply_block` with receipts and the receipts root.
-* ✅ Storage deposits (`bbc_runtime::deposit`; payer pays growth, the freeing tx's payer is
-  refunded; rate a proposal). **Open (R-B1-L1):** cold/warm read/write benchmarks on the
+* ✅ Storage deposits (`bbc_runtime::deposit`; payer pays growth, refunds go to the
+  recorded payer, capped by the signed `max_storage_deposit`; rate a proposal). **Open (R-B1-L1):** cold/warm read/write benchmarks on the
   real backend with a ≥10 GB state, needs the JMT backend first.
 * Session keys with scopes, caps, expiry and revocation. **Open.**
 * Native modules: tokens (1), NFTs/items (2), channels (3), agents registry (4).
@@ -156,6 +156,23 @@ pending head-of-security review; `fee_split_live` stays `false` until that revie
 - ✅ T4-4: pool record at `(miner_pool_address, "pool")`, validated `MinerPool::restore`,
   checked against the pool account at the parent and the child of every block.
 - ✅ T4-5: `settle_coinbase` is `pub(crate)`.
+
+**Must-fix (head of security, review of 9e31795: PASS with must-fixes). Implemented on
+`wave2-t4-runtime`, pending head-of-security re-review; `fee_split_live` stays `false`:**
+- ✅ M-1: signed `TxBody.max_storage_deposit` caps what a tx may lock (signing domain
+  `BBC/v2/tx-sign`); above it the tx fails fee-paying (`StorageDepositLimit`). Receipts,
+  simulations and RPC fees show `storage_deposit_charged` / `storage_deposit_refunded`.
+- ✅ M-2: payer ledger per slot and per contract (`H("BBC/v1/deposit-ledger", contract)`);
+  refunds go to the recorded payer, never the freer (SPEC §7.1).
+- ✅ M-3: `apply_block` checks the env base fee against the parent record in state
+  (`BaseFeeMismatch`), plus height and vault delays; `BlockEnv::from_header` and
+  `check_header_commitments` bind execution to a validated header and parent.
+- ✅ L-1: state-dependent vault failures are included fee-paying failed txs
+  (`ExecFailure::Vault`); stateless malformed ops stay invalid.
+- ✅ L-2: vault delays come from `ChainParams` via `BlockEnv`.
+- ✅ L-3: documented: a second unstake restarts unbonding (SPEC §4.8.1).
+- ✅ L-4: contracts and reorgs in the `apply_block` fuzz target and the block-stream
+  proptest.
 
 Original text:
 - **T4-1:** count tips exactly once, either credited per tx and excluded from the coinbase cap, or paid only through the coinbase. Add a supply-conservation test across `apply_tx` plus settlement.

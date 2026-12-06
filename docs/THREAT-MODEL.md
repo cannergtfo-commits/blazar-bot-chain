@@ -91,5 +91,14 @@ its PR.
   with blocks mostly above target from one miner; per-miner share of full blocks. Vault
   overflow is impossible for realistic supply (21 M BBC × 10^30 scale fits U256
   comfortably) but `MIN_STAKE` must be enforced by T4.
+* **Block producer picks the env (review M-3 of 9e31795).** A producer lowering the base
+  fee would move the pool/vault halves into tips it collects. `apply_block` derives the
+  expected base fee from the parent record in state and rejects any other value; nodes
+  build the env from the validated header (`BlockEnv::from_header`) and check the
+  header's gas used, receipts root and state root after execution.
+* **Storage deposits (review M-1/M-2 of 9e31795).** A contract cannot lock more of a
+  caller's balance than the signed `max_storage_deposit`, and freeing someone else's
+  storage refunds the original payer, so deposit farming pays nothing. State-dependent
+  vault failures pay fees (L-1), so they cannot be spammed for free.
 * **Regulatory.** Fee revenue to stakers raises securities risk (SPEC §11, lawyer
   question).
