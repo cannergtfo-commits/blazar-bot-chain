@@ -239,7 +239,7 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
-        "**Not live yet:** every such response carries `fee_split_live: false`. The T4 block executor pays this split out per transaction (rounding `floor(fee_i / 2)` per tx) and receipts copy its figures, but until it passes security review the flag stays `false`: treat the figures as a preview, not settled balances."
+        "`fee_split_live` is per-network: `true` on regtest and on the in-memory mock when it is built with regtest params (the usual case); `false` on testnet and mainnet. The T4 executor pays the split out per transaction (rounding `floor(fee_i / 2)` per tx) and receipts copy its figures. On a network where the flag is `false`, treat the figures as a preview, not settled balances. A public multi-party testnet must not flip the flag until the R-FM-M1 monitoring in SPEC §4.8.2 is implemented."
     );
     let _ = writeln!(
         s,

@@ -84,6 +84,16 @@ received within one block interval, decide with T3 relay data).
 * addrman (buckets by /16, /32, ASN), anchors, feelers.
 * Header-first sync and compact blocks.
 * Stateful mempool admission, RBF, expiry.
+* **Storage-deposit UX (deferred from T4, review of 18007ae).** `bbc_simulate` (and
+  `bbc_estimateFee` where a gas limit or call is given) must report the
+  `max_storage_deposit` cap the tx would need for the writes it actually performs, so
+  wallets can sign that full post-write slot deposit (SPEC §7.1, R2-L1) and warn when
+  `cap + max fee > balance`. A mempool admission check that the sender can fund the
+  signed cap is **not** required: the cap is an upper bound the sender agreed to, not a
+  reservation, and reserving it would reject honest txs that sign a generous cap. A tx
+  whose sender cannot fund the deposit still fails at execution, fee-paying, with
+  nothing written. Leave any stricter mempool deposit check to a later, carefully
+  designed T3 change if one is wanted at all.
 
 **Acceptance:**
 * Handshake fails when the exporter signature belongs to a different session (MITM
@@ -139,8 +149,10 @@ received within one block interval, decide with T3 relay data).
     an output. Contract value transfers (T5/T5b), native-module payouts, genesis
     allocations and any future account-creation path must reject it too. No RPC writes it.
   * Receipts: `base_fee_to_miner_pool` (deprecated serialized alias `base_fee_to_miner`,
-    R-FM-L1) means "credited to the miner pool". Flip `fee_split_live` to `true` only
-    once (1)–(4) run in block processing and the receipts come from the executor.
+    R-FM-L1) means "credited to the miner pool". `fee_split_live` is per-network: `true`
+    on regtest and the usual (regtest) mock once (1)–(4) run in block processing and the
+    receipts come from the executor; `false` on testnet and mainnet. A public multi-party
+    testnet must not flip it until the R-FM-M1 monitoring below is implemented.
   * Acceptance additions: over a random block stream (10^5), the state's pool account
     equals `MinerPool::balance()`; `pool + Σ vault inflow + Σ fees paid to miners = Σ
     fees in`; total native supply = Σ minted ≤ cap; a reorg to a competing branch
@@ -148,7 +160,8 @@ received within one block interval, decide with T3 relay data).
     unit test at state level); a block whose coinbase claims its own base fee is rejected.
 
 **Must-fix (head of security, review of 5af7a67). Implemented on `wave2-t4-runtime`,
-pending head-of-security review; `fee_split_live` stays `false` until that review:**
+pending head-of-security review; `fee_split_live` was `false` until that review (now
+per-network: live on regtest/mock only):**
 - ✅ T4-1: tips are paid only through the coinbase (`apply_tx` never credits the miner).
 - ✅ T4-2: per-tx split credited to the pool and vault accounts; `Receipt::burned` removed.
 - ✅ T4-3: vault has its own tag `BBC/v1/vault`; both reserved addresses rejected
@@ -158,7 +171,9 @@ pending head-of-security review; `fee_split_live` stays `false` until that revie
 - ✅ T4-5: `settle_coinbase` is `pub(crate)`.
 
 **Must-fix (head of security, review of 9e31795: PASS with must-fixes). Implemented on
-`wave2-t4-runtime`, pending head-of-security re-review; `fee_split_live` stays `false`:**
+`wave2-t4-runtime`; head-of-security re-check of 18007ae: PASS, no new must-fix.
+`fee_split_live` is now per-network (`true` on mock/regtest, `false` on testnet/mainnet).
+A public multi-party testnet needs the R-FM-M1 monitoring implemented first:**
 - ✅ M-1: signed `TxBody.max_storage_deposit` caps what a tx may lock (signing domain
   `BBC/v2/tx-sign`); above it the tx fails fee-paying (`StorageDepositLimit`). Receipts,
   simulations and RPC fees show `storage_deposit_charged` / `storage_deposit_refunded`.

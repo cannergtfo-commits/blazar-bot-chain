@@ -258,7 +258,7 @@ impl MockBackend {
                     txid: txid.to_hex(),
                     status: receipt_status(&r.status).to_string(),
                     gas_used: r.gas_used,
-                    fees: TxFees::from_receipt(&r),
+                    fees: TxFees::from_receipt(&r, self.params.network),
                     events: Vec::new(),
                 };
                 g.included.insert(
@@ -333,7 +333,7 @@ impl MockBackend {
                     ok: true,
                     txid: txid.to_hex(),
                     gas_used: r.gas_used,
-                    fees: TxFees::from_receipt(&r),
+                    fees: TxFees::from_receipt(&r, self.params.network),
                     height: env.height,
                     error: None,
                     state_diff,
@@ -343,7 +343,7 @@ impl MockBackend {
                 ok: false,
                 txid: txid.to_hex(),
                 gas_used: 0,
-                fees: TxFees::zero(),
+                fees: TxFees::zero(self.params.network),
                 height: env.height,
                 error: Some(rejection(&e)),
                 state_diff: Vec::new(),

@@ -113,7 +113,11 @@ the sender). A deposit the sender cannot pay aborts the whole call
 (`VmError::InsufficientFunds`; the tx is included as failed and pays its fee). Charges
 above the tx's signed `max_storage_deposit` fail with `VmError::LimitExceeded`; the
 whole tx then fails with `StorageDepositLimit` (fee-paying) even if a calling contract
-handled the failed sub-call. `transfer` and sub-call `value` to or from a reserved protocol address
+handled the failed sub-call. After someone else grows a slot you paid for, they become
+the payer and your own later growth is charged the whole post-write slot deposit, not a
+delta (SPEC §7.1, R2-L1): wallets should sign `max_storage_deposit` as that full amount.
+Contracts should shard storage per user rather than grow one shared slot (R2-INFO).
+`transfer` and sub-call `value` to or from a reserved protocol address
 (miner pool, vault) return `INVALID` (`VmError::ReservedAddress`). Contracts cannot reach the
 vault module (`native` with module 5 ⇒ `NATIVE_FAILED`).
 

@@ -491,8 +491,13 @@ main input if D1 is ever revisited (a hard fork).
   sends unclaimed tips to the vault, re-checks record == account (child state) and calls
   the vault `on_block` exactly once. Any failure rejects the whole block with no state
   change. The pool record (`MinerPool::to_bytes`, 56 bytes) lives in state storage at
-  `(miner_pool_address, "pool")`, inside the state root. `fee_split_live` flips to `true`
-  only after head-of-security review.
+  `(miner_pool_address, "pool")`, inside the state root. `fee_split_live` is per-network:
+  `true` on regtest and on the in-memory mock when it is built with regtest params (the
+  usual case); `false` on testnet and mainnet. A public multi-party testnet must not flip
+  the flag until the R-FM-M1 monitoring in §4.8.2 is implemented (top-staker share > 25%,
+  miner/staker correlation, base fee vs utilisation, per-miner full-block share). Mainnet
+  stays blocked by JMT persistence, the real-DB benchmark, native modules 1–4 and session
+  keys.
 * **Env bound to the parent (review M-3 of 9e31795).** The block producer chooses the
   base fee only in the sense that consensus fixes it: `apply_block` refuses a `BlockEnv`
   whose base fee is not `next_base_fee(parent.base_fee, parent.gas_used)`
@@ -839,6 +844,17 @@ Target: **"agent plugged in" in under 10 minutes**, safely.
   `value + gas_limit × max_fee_per_gas + max_storage_deposit`. Receipts, simulations and
   RPC fee output show `storage_deposit_charged` and `storage_deposit_refunded`;
   `bbc_estimateFee` reports `storage_deposit_per_byte`.
+* **Growing someone else's slot (review R2-L1, LOW).** After B grows a slot A paid for, B
+  becomes the payer and the next growth of that slot is charged the *whole* post-write
+  slot deposit, not just the delta. A's own later one-byte growth therefore needs a
+  `max_storage_deposit` covering the full slot, or the tx fails (fee-paying) on a tight
+  "delta" cap. Griefing costs B a refundable lock of the whole slot. Wallets and
+  `bbc_simulate` should set the cap to the full post-write slot deposit, not a guessed
+  delta.
+* **Shard storage per user (review R2-INFO).** A contract that keeps growing one shared
+  slot makes every grower lock the whole slot, which is expensive by design. Contracts
+  should give each user their own slot (or a compact per-user record) so growth and
+  refunds stay proportional to that user's data.
   Bounded total: `SUPPLY_CAP / PER_BYTE` ≈ 2.1 TB.
 * Native NFTs and tokens have compact fixed-size records, so game items are cheap.
 

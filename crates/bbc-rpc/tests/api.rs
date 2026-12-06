@@ -838,7 +838,7 @@ async fn busy_maps_to_http_503() {
 }
 
 #[test]
-fn fee_split_is_marked_not_live_everywhere_until_t4() {
+fn fee_split_is_live_on_the_regtest_mock() {
     let (b, alice, bob) = setup();
     let a = api(&b, true);
     let tx = transfer(&b, &alice, &bob, 0, 5, true);
@@ -846,12 +846,12 @@ fn fee_split_is_marked_not_live_everywhere_until_t4() {
         &a,
         json!({"jsonrpc":"2.0","id":1,"method":"bbc_simulate","params":[hex_tx(&tx)]}),
     );
-    assert_eq!(sim["result"]["fee_split_live"], false, "{sim}");
+    assert_eq!(sim["result"]["fee_split_live"], true, "{sim}");
     let est = rpc(
         &a,
         json!({"jsonrpc":"2.0","id":2,"method":"bbc_estimateFee","params":{"gas_limit": 21000}}),
     );
-    assert_eq!(est["result"]["fee_split_live"], false, "{est}");
+    assert_eq!(est["result"]["fee_split_live"], true, "{est}");
     let txid = rpc(
         &a,
         json!({"jsonrpc":"2.0","id":3,"method":"bbc_sendRawTransaction","params":[hex_tx(&tx)]}),
@@ -862,7 +862,7 @@ fn fee_split_is_marked_not_live_everywhere_until_t4() {
         &a,
         json!({"jsonrpc":"2.0","id":4,"method":"bbc_getReceipt","params":[txid]}),
     );
-    assert_eq!(rc["result"]["fee_split_live"], false, "{rc}");
+    assert_eq!(rc["result"]["fee_split_live"], true, "{rc}");
 }
 
 #[test]
