@@ -8,8 +8,8 @@
 //! * Reward-per-share accumulator (Synthetix / MasterChef style): O(1) per action.
 //!   `acc` is scaled by [`ACC_PRECISION`] = 10^30 and every division rounds **down**, so
 //!   the sum of all claims can never exceed the inflow. Rounding dust and any inflow
-//!   arriving while nothing is effectively staked stay in `carry` and roll into the next
-//!   distribution (never burned, never lost).
+//!   arriving while nothing is effectively staked stay in `carry` and are streamed out at
+//!   `1/CARRY_DRIP_BLOCKS` per block once someone is staked (never burned, never lumped).
 //! * Stake becomes *effective* (earns) only after [`WARMUP_BLOCKS`]; unstaking starts an
 //!   [`UNBONDING_BLOCKS`] delay during which the stake earns nothing and cannot move.
 //!   This stops just-in-time staking before fee-heavy blocks.
@@ -36,6 +36,12 @@ pub const ACC_PRECISION: u32 = 30;
 pub const WARMUP_BLOCKS: u64 = 2_880;
 /// Blocks between an unstake request and withdrawable funds (7 days). Proposal.
 pub const UNBONDING_BLOCKS: u64 = 20_160;
+/// Rollover is streamed, not lumped (security review R-FE-L1): each block pays out only
+/// `1 / CARRY_DRIP_BLOCKS` of the undistributed carry (exponential drip, same window as the
+/// warm-up: 2,880 blocks, 1 day). Without this, fees that piled up while nothing was
+/// staked (at launch, or after everyone unbonded) would go in one lump to whoever became
+/// effective first. Fresh inflow is still distributed immediately.
+pub const CARRY_DRIP_BLOCKS: u64 = 2_880;
 /// Minimum stake per position (0.01 BBC) so positions cannot be dust-griefed.
 pub const MIN_STAKE: u128 = 10_000_000_000_000_000;
 
@@ -58,19 +64,24 @@ pub struct VaultAcc {
 }
 
 impl VaultAcc {
-    /// Credit `inflow` (once per block, the coinbase settlement's `vault_inflow`) and
-    /// distribute `carry + inflow` over the effective stake. `None` only on overflow.
+    /// Credit `inflow` (**once per block, including blocks with zero inflow**: the carry
+    /// drip is per call) and distribute `inflow + carry / CARRY_DRIP_BLOCKS` over the
+    /// effective stake. With nothing effectively staked everything rolls into the carry.
+    /// `None` only on overflow.
     pub fn credit(&mut self, inflow: u128) -> Option<()> {
         self.total_in = self.total_in.checked_add(inflow)?;
-        let pool = self
-            .carry_scaled
-            .checked_add(U256::from(inflow).checked_mul(acc_precision())?)?;
+        let fresh = U256::from(inflow).checked_mul(acc_precision())?;
+        let pool = self.carry_scaled.checked_add(fresh)?;
         if self.total_effective == 0 {
             self.carry_scaled = pool;
             return Some(());
         }
+        let drip = self
+            .carry_scaled
+            .checked_div(U256::from(CARRY_DRIP_BLOCKS))?;
+        let distributable = fresh.checked_add(drip)?;
         let total = U256::from(self.total_effective);
-        let delta = pool.checked_div(total)?;
+        let delta = distributable.checked_div(total)?;
         self.acc_per_share = self.acc_per_share.checked_add(delta)?;
         self.carry_scaled = pool.checked_sub(delta.checked_mul(total)?)?;
         Some(())
@@ -140,11 +151,43 @@ mod tests {
         v.credit(1_000).unwrap();
         assert_eq!(v.carry(), 1_000);
         v.total_effective = 3;
+        // Fresh inflow is distributed at once: 3000 over 3 units = 1000 each.
+        v.credit(3_000).unwrap();
+        assert_eq!(pending(1, v.acc_per_share, U256::ZERO), Some(1_000));
+        // ... while the old carry (1000) streams: block 1 releases 1000/2880 < 1 unit.
+        assert!(v.carry() >= 999);
+    }
+
+    #[test]
+    fn rollover_streams_instead_of_lumping() {
+        // A week of fees piles up with nothing staked, then one whale becomes effective.
+        let mut v = VaultAcc::default();
+        for _ in 0..20_160 {
+            v.credit(1_000_000_000).unwrap();
+        }
+        let piled = v.carry();
+        assert_eq!(piled, 20_160 * 1_000_000_000);
+        let stake = MIN_STAKE;
+        v.total_effective = stake;
         v.credit(0).unwrap();
-        // 1000 over 3 units: each unit is owed 333.33.., paid 333.
-        assert_eq!(v.carry(), 0);
-        assert_eq!(pending(1, v.acc_per_share, U256::ZERO), Some(333));
-        assert_eq!(pending(3, v.acc_per_share, U256::ZERO), Some(999));
+        let first = pending(stake, v.acc_per_share, U256::ZERO).unwrap();
+        // The first block pays at most 1/2880 of the pile (rounded up), not the pile.
+        assert!(
+            first <= piled / u128::from(CARRY_DRIP_BLOCKS) + 1,
+            "{first}"
+        );
+        assert!(first * 1_000 < piled);
+        // After one drip window about 63% is out; after five, over 99%.
+        for _ in 1..CARRY_DRIP_BLOCKS {
+            v.credit(0).unwrap();
+        }
+        let one_window = pending(stake, v.acc_per_share, U256::ZERO).unwrap();
+        assert!(one_window > piled / 100 * 60 && one_window < piled / 100 * 66);
+        for _ in 0..(4 * CARRY_DRIP_BLOCKS) {
+            v.credit(0).unwrap();
+        }
+        let five = pending(stake, v.acc_per_share, U256::ZERO).unwrap();
+        assert!(five > piled / 100 * 99 && five <= piled);
     }
 
     #[derive(Debug, Clone)]
@@ -165,6 +208,30 @@ mod tests {
     }
 
     proptest! {
+        // R-FE-L1: whatever piled up while nothing was staked, the first staker's payout in
+        // the first block is at most 1/CARRY_DRIP_BLOCKS of it, and after n blocks at most
+        // the exponential-drip bound; never more than the pile.
+        #[test]
+        fn carry_is_never_paid_as_a_lump(
+            pile in 1u128..(1u128 << 100),
+            blocks in 1u64..200,
+            stake in MIN_STAKE..(1u128 << 100),
+        ) {
+            let mut v = VaultAcc::default();
+            v.credit(pile).unwrap();
+            v.total_effective = stake;
+            let drip = u128::from(CARRY_DRIP_BLOCKS);
+            v.credit(0).unwrap();
+            let first = pending(stake, v.acc_per_share, U256::ZERO).unwrap();
+            prop_assert!(first <= pile / drip + 1);
+            for _ in 1..blocks {
+                v.credit(0).unwrap();
+            }
+            let after = pending(stake, v.acc_per_share, U256::ZERO).unwrap();
+            // Linear upper bound: each block releases at most carry/drip <= pile/drip.
+            prop_assert!(after <= (pile / drip + 1).saturating_mul(u128::from(blocks)).min(pile));
+        }
+
         // Reference model of the T4 state machine (effective stake only): whatever the
         // order of credits, stake changes and claims, paid + still-claimable never exceeds
         // what the vault received minus what it still carries.
