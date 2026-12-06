@@ -245,7 +245,7 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
-        "- Loopback listeners reject requests whose `Host` is not `localhost`, `127.0.0.1`, `[::1]`, or an operator-configured name (DNS-rebinding guard)."
+        "- Every listener (loopback or public) rejects requests whose `Host` is not `localhost`, `127.0.0.1`, `[::1]`, or an operator-configured name (DNS-rebinding guard); a public node will not start without a configured name."
     );
     let _ = writeln!(
         s,

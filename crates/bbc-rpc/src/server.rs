@@ -11,8 +11,9 @@
 //! * admin only when the listener is loopback AND the peer is loopback AND the
 //!   `x-bbc-admin-token` header matches (constant-time); otherwise admin methods look like
 //!   unknown methods;
-//! * on a loopback listener, the `Host` header must be `localhost`, `127.0.0.1`, `[::1]`,
-//!   or an operator-configured name (DNS-rebinding guard for local reads).
+//! * the `Host` header must be `localhost`, `127.0.0.1`, `[::1]`, or an operator-configured
+//!   name (DNS-rebinding guard), on loopback AND public listeners; a public bind is refused
+//!   unless at least one host name is configured (`allowed_hosts`).
 
 use crate::api::{Api, ApiConfig, Caller, RpcError};
 use crate::backend::StateBackend;
@@ -62,8 +63,9 @@ pub struct ServerConfig {
     pub sse_max_lifetime: Duration,
     /// SSE head poll interval.
     pub sse_poll: Duration,
-    /// Extra hostnames accepted on a loopback listener in addition to localhost /
-    /// 127.0.0.1 / [::1] (DNS-rebinding allowlist). Compared as hostnames, without a port.
+    /// Extra hostnames accepted in addition to localhost / 127.0.0.1 / [::1] (DNS-rebinding
+    /// allowlist). Compared as hostnames, without a port. **Required (non-empty) for a
+    /// public bind**: the node refuses to start without it.
     pub allowed_hosts: Vec<String>,
 }
 
@@ -91,6 +93,8 @@ impl Default for ServerConfig {
 pub enum ServerError {
     /// Non-loopback bind without `allow_public_bind`.
     PublicBindRefused,
+    /// Non-loopback bind without a configured `Host` allowlist.
+    PublicBindNeedsAllowedHosts,
     /// Admin token shorter than 32 bytes.
     WeakAdminToken,
     /// I/O.
@@ -103,6 +107,9 @@ impl std::fmt::Display for ServerError {
             ServerError::PublicBindRefused => {
                 f.write_str("refusing non-loopback bind (set allow_public_bind)")
             }
+            ServerError::PublicBindNeedsAllowedHosts => f.write_str(
+                "a public bind needs at least one allowed Host name (set allowed_hosts)",
+            ),
             ServerError::WeakAdminToken => f.write_str("admin token must be at least 32 bytes"),
             ServerError::Io(e) => write!(f, "io: {e}"),
         }
@@ -164,7 +171,7 @@ pub fn host_allowed(host: Option<&HeaderValue>, extra: &[String]) -> bool {
 }
 
 async fn dns_rebind_guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
-    if s.loopback_listener && !host_allowed(req.headers().get(header::HOST), &s.allowed_hosts) {
+    if !host_allowed(req.headers().get(header::HOST), &s.allowed_hosts) {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(req).await
@@ -174,6 +181,9 @@ async fn dns_rebind_guard(State(s): State<AppState>, req: Request, next: Next) -
 pub fn check_config(cfg: &ServerConfig) -> Result<(), ServerError> {
     if !cfg.bind.ip().is_loopback() && !cfg.allow_public_bind {
         return Err(ServerError::PublicBindRefused);
+    }
+    if !cfg.bind.ip().is_loopback() && !cfg.allowed_hosts.iter().any(|h| !h.trim().is_empty()) {
+        return Err(ServerError::PublicBindNeedsAllowedHosts);
     }
     if cfg.admin_token.as_ref().is_some_and(|t| t.len() < 32) {
         return Err(ServerError::WeakAdminToken);

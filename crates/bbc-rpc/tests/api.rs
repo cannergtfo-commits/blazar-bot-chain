@@ -430,6 +430,17 @@ fn bind_policy() {
         Err(ServerError::PublicBindRefused)
     ));
     cfg.allow_public_bind = true;
+    // A public bind must come with a Host allowlist (R-81-L3): refuse to start without one.
+    assert!(matches!(
+        check_config(&cfg),
+        Err(ServerError::PublicBindNeedsAllowedHosts)
+    ));
+    cfg.allowed_hosts = vec!["  ".into()];
+    assert!(matches!(
+        check_config(&cfg),
+        Err(ServerError::PublicBindNeedsAllowedHosts)
+    ));
+    cfg.allowed_hosts = vec!["node.example".into()];
     assert!(check_config(&cfg).is_ok());
     let weak = ServerConfig {
         admin_token: Some("short".into()),
@@ -636,12 +647,33 @@ async fn loopback_rejects_rebound_host() {
         StatusCode::FORBIDDEN
     );
 
-    // Public listener: Host is not restricted to loopback names.
+    // Public listener: the same allowlist applies (R-81-L3), nothing is waved through.
+    let cfg = ServerConfig {
+        allowed_hosts: vec!["node.example".into()],
+        ..ServerConfig::default()
+    };
     let public = http_app(&b, &cfg, "0.0.0.0:8645", "203.0.113.7:1");
     assert_eq!(
         send(&public, get(Some("node.example:8645"))).await.0,
         StatusCode::OK
     );
+    for bad in [
+        "rebind.evil.example",
+        "203.0.113.7",
+        "node.example.evil.example",
+    ] {
+        assert_eq!(
+            send(&public, get(Some(bad))).await.0,
+            StatusCode::FORBIDDEN,
+            "{bad}"
+        );
+    }
+    let res = public
+        .clone()
+        .oneshot(Request::get("/v1/chain").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "missing Host");
 }
 
 // ------------------------------------------------------------ simulation concurrency cap
