@@ -1,0 +1,19 @@
+[package]
+name = "bbc-sdk"
+description = "Blazar Bot Chain Rust SDK: transaction builders, signing, client trait (basis for TS/Python SDKs)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["signing"]
+signing = ["bbc-crypto/signing"]
+
+[dependencies]
+bbc-crypto.workspace = true
+bbc-types.workspace = true
+
+[lints]
+workspace = true

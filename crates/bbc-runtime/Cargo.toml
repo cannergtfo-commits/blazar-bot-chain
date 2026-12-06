@@ -1,0 +1,22 @@
+[package]
+name = "bbc-runtime"
+description = "Blazar Bot Chain runtime: transaction execution, fees, native modules (tokens, NFTs, channels)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bbc-crypto.workspace = true
+bbc-types.workspace = true
+bbc-state.workspace = true
+bbc-consensus.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bbc-crypto = { workspace = true, features = ["signing"] }
+proptest.workspace = true
+
+[lints]
+workspace = true

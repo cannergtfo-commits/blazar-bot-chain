@@ -1,0 +1,16 @@
+[package]
+name = "bbc-pow"
+description = "Blazar Bot Chain proof-of-work: ProgPoW 0.9.4 verification (track T2) and regtest dev PoW"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bbc-crypto.workspace = true
+bbc-types.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

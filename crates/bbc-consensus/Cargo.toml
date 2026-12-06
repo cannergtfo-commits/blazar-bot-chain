@@ -1,0 +1,21 @@
+[package]
+name = "bbc-consensus"
+description = "Blazar Bot Chain consensus rules: ASERT difficulty, emission, fee market, header validation, fork choice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bbc-crypto.workspace = true
+bbc-types.workspace = true
+bbc-pow.workspace = true
+ruint.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

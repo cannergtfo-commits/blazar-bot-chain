@@ -1,0 +1,32 @@
+[package]
+name = "bbc-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bbc-types = { path = "../crates/bbc-types" }
+bbc-crypto = { path = "../crates/bbc-crypto" }
+
+[[bin]]
+name = "decode_tx"
+path = "fuzz_targets/decode_tx.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_header"
+path = "fuzz_targets/decode_header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_address"
+path = "fuzz_targets/parse_address.rs"
+test = false
+doc = false

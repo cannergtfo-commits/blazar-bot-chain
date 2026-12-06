@@ -1,0 +1,24 @@
+[package]
+name = "bbc-node"
+description = "Blazar Bot Chain full node binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bbc-node"
+path = "src/main.rs"
+
+[dependencies]
+bbc-types.workspace = true
+bbc-consensus.workspace = true
+bbc-pow.workspace = true
+bbc-runtime.workspace = true
+bbc-mempool.workspace = true
+bbc-p2p.workspace = true
+bbc-rpc.workspace = true
+
+[lints]
+workspace = true

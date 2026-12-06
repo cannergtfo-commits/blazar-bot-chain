@@ -1,0 +1,140 @@
+//! Chain parameters. Values here are the Phase-1 proposal from SPEC.md and will be
+//! tuned on testnet. Changing any of them after launch is a hard fork.
+
+use crate::{BASE_UNITS_PER_BBC, Network, U256};
+
+/// Which proof-of-work function validates headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowKind {
+    /// ProgPoW 0.9.4 (GPU-oriented, memory-hard). Mainnet/testnet.
+    ProgPow094,
+    /// Plain SHA3-256 work, for unit tests and local regtest only. Consensus code must
+    /// refuse this kind on any network other than [`Network::Regtest`].
+    DevSha3,
+}
+
+/// Consensus parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainParams {
+    /// Network.
+    pub network: Network,
+    /// Chain id (in every tx and header).
+    pub chain_id: u32,
+    /// PoW function.
+    pub pow: PowKind,
+    /// Target seconds between blocks.
+    pub target_block_time_secs: u64,
+    /// ASERT difficulty half-life in seconds.
+    pub asert_half_life_secs: u64,
+    /// Easiest allowed target.
+    pub pow_limit: U256,
+    /// Max seconds a header timestamp may be ahead of local time.
+    pub max_future_drift_secs: u64,
+    /// Median-time-past window.
+    pub mtp_window: usize,
+    /// Blocks before a coinbase output can be spent.
+    pub coinbase_maturity: u64,
+    /// Block reward for era 0 (base units).
+    pub initial_reward: u128,
+    /// Blocks per halving era.
+    pub halving_interval: u64,
+    /// Slow-start: reward ramps linearly from ~0 to full over this many blocks, so the
+    /// first few miners (before most gamers have the app) cannot capture a big share.
+    pub slow_start_blocks: u64,
+    /// Perpetual minimum reward per block once halvings fall below it (0 = hard cap).
+    pub tail_emission: u128,
+    /// Block gas limit.
+    pub block_gas_limit: u64,
+    /// Max encoded block size in bytes.
+    pub max_block_bytes: usize,
+    /// Minimum base fee per gas.
+    pub min_base_fee: u128,
+    /// EIP-1559 base-fee max change denominator (8 => +-12.5% per block).
+    pub base_fee_change_denominator: u128,
+    /// Gas target = limit / elasticity.
+    pub gas_elasticity: u64,
+}
+
+/// Mainnet chain id (`0xBBC00001`).
+pub const MAINNET_CHAIN_ID: u32 = 0xBBC0_0001;
+/// Testnet chain id.
+pub const TESTNET_CHAIN_ID: u32 = 0xBBC0_0002;
+/// Regtest chain id.
+pub const REGTEST_CHAIN_ID: u32 = 0xBBC0_0003;
+
+/// 2.5 BBC: era-0 reward. With 4,200,000-block eras the halving series sums to
+/// just under 21,000,000 BBC.
+pub const INITIAL_REWARD: u128 = 2_500_000_000_000_000_000;
+
+const _: () = assert!(INITIAL_REWARD == BASE_UNITS_PER_BBC.saturating_mul(5).saturating_div(2));
+
+impl ChainParams {
+    fn base(network: Network, chain_id: u32, pow: PowKind, pow_limit: U256) -> Self {
+        ChainParams {
+            network,
+            chain_id,
+            pow,
+            target_block_time_secs: 30,
+            asert_half_life_secs: 2 * 60 * 60,
+            pow_limit,
+            max_future_drift_secs: 120,
+            mtp_window: 11,
+            coinbase_maturity: 120,
+            initial_reward: INITIAL_REWARD,
+            halving_interval: 4_200_000,
+            slow_start_blocks: 86_400, // ~30 days at 30 s
+            tail_emission: 0,
+            block_gas_limit: 30_000_000,
+            max_block_bytes: 2 * 1024 * 1024,
+            min_base_fee: 1_000_000_000,
+            base_fee_change_denominator: 8,
+            gas_elasticity: 2,
+        }
+    }
+
+    /// Mainnet (NOT LAUNCHED; values are proposals).
+    pub fn mainnet() -> Self {
+        Self::base(
+            Network::Mainnet,
+            MAINNET_CHAIN_ID,
+            PowKind::ProgPow094,
+            U256::MAX.wrapping_shr(32),
+        )
+    }
+
+    /// Public testnet.
+    pub fn testnet() -> Self {
+        Self::base(
+            Network::Testnet,
+            TESTNET_CHAIN_ID,
+            PowKind::ProgPow094,
+            U256::MAX.wrapping_shr(24),
+        )
+    }
+
+    /// Local regtest: trivial difficulty, dev PoW.
+    pub fn regtest() -> Self {
+        let mut p = Self::base(
+            Network::Regtest,
+            REGTEST_CHAIN_ID,
+            PowKind::DevSha3,
+            U256::MAX.wrapping_shr(1),
+        );
+        p.coinbase_maturity = 10;
+        p.slow_start_blocks = 0;
+        p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_regtest_uses_dev_pow() {
+        assert_eq!(ChainParams::mainnet().pow, PowKind::ProgPow094);
+        assert_eq!(ChainParams::testnet().pow, PowKind::ProgPow094);
+        assert_eq!(ChainParams::regtest().pow, PowKind::DevSha3);
+        assert_eq!(INITIAL_REWARD, 2_500_000_000_000_000_000);
+    }
+}

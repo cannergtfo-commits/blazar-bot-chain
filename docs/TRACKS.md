@@ -1,0 +1,251 @@
+# Build tracks: interfaces, acceptance tests, gates
+
+Every track:
+* Works on branch `track/<id>-<name>`.
+* Touches only its own crates, plus additive changes to shared types agreed in a PR to
+  `bbc-types`.
+* Passes `scripts/ci.sh` and the review gate in SPEC.md §10.3.
+
+Interfaces that already exist in the scaffold are marked ✅. Anything consensus-critical
+(encoding, hashing tags, params, gas constants) changes only through a reviewed PR that
+updates SPEC.md in the same commit.
+
+## T1 Crypto (`bbc-crypto`)
+**Interfaces:**
+* ✅ `hash::tagged_hash`, `hash::merkle_root`, `Hash32`.
+* ✅ `sig::{SigScheme, verify_signature, contexts}`.
+* ✅ `address::{Address, Network}`.
+* ✅ `sig::signing::MlDsa65Keypair` (feature `signing`).
+
+**Work:**
+* Hedged signing (`sign_randomized` with OS RNG).
+* NIST ACVP ML-DSA-65 keyGen/sigGen/sigVer vectors.
+* Differential test vs `libcrux-ml-dsa` or `aws-lc-rs` (10^5 random cases plus edge
+  cases).
+* SLH-DSA-SHA2-128s behind an inactive scheme id.
+* Encrypted keystore (Argon2id + XChaCha20-Poly1305), zeroize on drop.
+* Fuzz targets for signature and PK decode.
+
+**Acceptance:**
+* All ACVP vectors pass.
+* Zero differential mismatches.
+* Verifying 10^4 random invalid signatures never panics.
+* The keystore round-trips, and a wrong password fails in constant-ish time.
+* `cargo deny` stays clean with the new deps.
+
+## T2 Consensus + PoW (`bbc-consensus`, `bbc-pow`)
+**Interfaces:**
+* ✅ `PowAlgorithm`, `verifier_for`, `search`.
+* ✅ `next_target`, `work_from_target`.
+* ✅ `block_reward`, `total_issued`.
+* ✅ `next_base_fee`.
+* ✅ `validate_header`.
+* ✅ `fork_choice::should_reorg`.
+
+**Work:**
+* ProgPoW 0.9.4: Keccak-f[800], KISS99, FNV1a, light cache and DAG, period program
+  generation, light verification.
+* Chain index with reorg handling, genesis builder, release checkpoints.
+* Multi-output coinbase (≤1,024 outputs, 0.0001 BBC dust floor) for T11.
+* Evaluate random tie-breaking.
+
+**Acceptance:**
+* The published ProgPoW 0.9.4 test vectors pass. Our seed tag is tested separately with
+  vectors we generate and pin.
+* BCH aserti3-2d vectors pass (ported to 30 s / 2 h).
+* Property test: target always in `[1, pow_limit]`.
+* Reorg tests: a deeper equal-work fork does not switch, and a more-work fork switches
+  even if it has fewer blocks.
+* Supply invariant: Σ coinbase ≤ `total_issued(h)` + fees.
+
+## T3 P2P + Mempool (`bbc-p2p`, `bbc-mempool`)
+**Interfaces:** ✅ `Message`, limits, `Violation`/`penalty`; ✅ `Mempool`, `PoolLimits`.
+
+**Work:**
+* quinn + rustls (aws-lc-rs) with X25519MLKEM768 only.
+* ML-DSA identity proof over the TLS exporter.
+* Canonical message codec with caps.
+* addrman (buckets by /16, /32, ASN), anchors, feelers.
+* Header-first sync and compact blocks.
+* Stateful mempool admission, RBF, expiry.
+
+**Acceptance:**
+* Handshake fails when the exporter signature belongs to a different session (MITM
+  test).
+* Non-hybrid TLS groups are rejected.
+* Each codec is fuzzed for at least 1 h with no crash.
+* An eclipse simulation with 90% attacker addresses still keeps ≥1 honest outbound peer
+  in ≥99% of runs.
+* Mempool memory stays bounded under a 10^6-tx flood.
+
+## T4 State + Runtime (`bbc-state`, `bbc-runtime`)
+**Interfaces:**
+* ✅ `StateView`/`StateWrite`, `Account`, `MemoryState`.
+* ✅ `apply_tx`, `BlockEnv`, `Receipt`, `TxError`, `gas`, `modules`.
+
+**Work:**
+* JMT authenticated state over SHA3-256 (redb or RocksDB backend).
+* `apply_block` with receipts and the receipts root.
+* Storage deposits.
+* Session keys with scopes, caps, expiry and revocation.
+* Native modules: tokens (1), NFTs/items (2), channels (3), agents registry (4).
+* Coinbase handling.
+
+**Acceptance:**
+* Invariants under a random tx stream (proptest, 10^5 cases):
+  * supply conservation (`before = after + burned − minted`);
+  * no negative balances;
+  * nonce strictly increasing;
+  * the state root is independent of insertion order.
+* A session key can never exceed its cap or act after expiry or revocation.
+* Native token supply cap is never exceeded.
+
+## T5 VM + Contract SDK (`bbc-vm`, new `bbc-contract-sdk`)
+**Interfaces:** ✅ `Vm`, `HostApi`, `GasMeter`, `VmLimits`, `Reentrancy`, `CallRequest`,
+`CallContext`.
+
+**Work:**
+* wasmi integration with fuel.
+* `wasmparser` validator that rejects float, SIMD, threads and multi-memory and enforces
+  an import allowlist.
+* Host functions with gas-first charging.
+* Reentrancy guard and per-frame revert journal.
+* Gas benchmarks.
+* `no_std` contract SDK with checked math.
+
+**Acceptance:**
+* Modules containing any float opcode are rejected.
+* A reentrant call into a Deny contract fails.
+* Out-of-gas leaves no state writes.
+* Worst-case block (all-gas loops plus host calls) runs in under 1 s on a 5700G.
+* Identical results across 3 OS/CPU combinations (determinism test).
+* The validator and the instantiate path are fuzzed.
+
+## T6 Miners engine (`bbc-miner`)
+**Interfaces:** ✅ CLI shape and `--json` telemetry; ✅ `bbc_pow::search`.
+
+**Work:**
+* Multithreaded CPU backend.
+* CUDA backend (cudarc, period kernels).
+* OpenCL backend (opencl3).
+* getwork client and stratum-TLS client.
+* Localhost control API with token.
+* Benchmarks.
+
+**Acceptance:**
+* GPU and CPU find identical (mix, value) results for 10^4 nonces against the T2
+  reference.
+* Telemetry JSON schema is validated in tests.
+* No private key paths exist anywhere in the miner.
+* RTX 2070 Super benchmark published.
+
+## T7 Agent API (`bbc-rpc`, `bbc-mcp`)
+**Interfaces:** ✅ `METHODS` table, `errors`, ✅ `bbc_mcp::tools`.
+
+**Work:**
+* axum server for JSON-RPC, REST and SSE.
+* OpenRPC/OpenAPI generated from `METHODS`.
+* Token-bucket rate limits with cost weights.
+* `bbc_simulate` on the real runtime with a sandbox state.
+* MCP server (stdio and streamable HTTP).
+
+**Acceptance:**
+* Generated docs list exactly the `METHODS` set.
+* `sendRawTransaction` with the same bytes twice returns the same txid and a single
+  inclusion.
+* Simulate and execute agree on 10^4 random txs.
+* Admin methods are unreachable on non-loopback interfaces.
+
+## T8 Node (`bbc-node`)
+**Work:**
+* Wiring, config (TOML) and data directory.
+* Regtest/devnet scripts and Prometheus metrics.
+* Structured logs that never contain secrets.
+
+**Acceptance:**
+* A 4-node devnet in CI mines 100 blocks, survives the kill/restart of one node and a
+  network partition, and converges.
+
+## T9 SDKs + Wallet (`bbc-sdk`, TS/Python)
+**Work:**
+* Hedged signing and a keystore wallet CLI.
+* WASM bindings, then TS and Python packages.
+* Docs site.
+
+**Acceptance:**
+* Cross-language golden vectors: the same tx encodes and ids identically in Rust, TS and
+  Python.
+
+## T10 Security (continuous)
+**Work:**
+* Fuzz harnesses for every decoder and state-transition entry point.
+* Nightly fuzz runs and corpus management.
+* Invariant suites.
+* Adversarial devnet scenarios: 51% fork, selfish miner, timestamp games, eclipse, spam.
+* Audit pack.
+
+**Acceptance:**
+* Each scenario has a scripted test and a documented expected outcome.
+* The audit pack is complete per docs/SECURITY-PROCESS.md.
+
+## T11 Miner app + decentralized pool (new `bbc-pool`, `apps/miner-app`)
+**Work:**
+* P2Pool-style share chain:
+  * share header committing to the main template, ~3 s target, PPLNS window;
+  * "mini" chain;
+  * its own p2p topic and DoS limits.
+* Local stratum-TLS endpoint.
+* GUI app for Windows and Linux (Tauri or egui, decided in the spike):
+  * NVIDIA and AMD detection;
+  * pause-while-gaming, power presets, temperature ceiling;
+  * earnings estimate with disclaimer;
+  * electricity-cost calculator;
+  * rewards CSV export.
+* Signed, reproducible releases and an AV allowlisting process.
+
+**Acceptance:**
+* On devnet, 20 simulated small miners and 1 large miner each receive coinbase payouts
+  proportional to shares within statistical tolerance.
+* No custody path exists: payouts go only through the coinbase.
+* Min payout is ≤ 0.0001 BBC.
+* Share-chain fuzzing and a review gate (it is a consensus surface).
+* A fresh Windows VM goes from install to mining in ≤ 3 clicks after entering an address.
+
+## T12 Game Dev Kit (new `bbc-gamekit`, engine SDKs, `templates/`)
+**Work:**
+* Contract library:
+  * entity/component storage;
+  * turn state machine;
+  * commit-reveal;
+  * lobby/match escrow;
+  * leaderboards;
+  * crafting.
+* BBC-Item asset profiles: unique, stackable and soulbound items, with lock/equip.
+* Channel client library and watchtower.
+* Unity, Godot and Web SDKs.
+* Five templates.
+* Devnet-in-one-command and an economy simulator.
+
+**Acceptance:**
+* Every template has end-to-end tests on devnet.
+* Escrow always refunds on timeout (property test).
+* A locked item can't be transferred.
+* The channel dispute path settles to the highest valid co-signed state.
+* The economy simulator flags unbounded emission.
+
+## T13 Agent onboarding (`bbc-mcp`, new `bbc-agent-sdk`, agents registry)
+**Work:**
+* MCP packaging and client install snippets.
+* Agent SDK (TS/Python) with a policy engine: caps, allowlists, simulate-before-sign,
+  dry-run default, kill switch.
+* Session-key grant/revoke UX.
+* Agents registry module (with T4).
+* `agent.md` and `llms.txt`.
+* Testnet faucet (rate-limited, PoW-gated).
+* Four agent templates.
+
+**Acceptance:**
+* A fresh agent onboards (key, session grant, faucet, simulated tx, real testnet tx) in
+  under 10 minutes using only the docs.
+* The policy engine blocks over-cap and off-allowlist sends in tests.
+* Chain-sourced strings are delivered to MCP clients marked untrusted.

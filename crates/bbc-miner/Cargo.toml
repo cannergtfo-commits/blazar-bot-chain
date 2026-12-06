@@ -1,0 +1,26 @@
+[package]
+name = "bbc-miner"
+description = "Blazar Bot Chain miner: CPU/agent CLI and GPU (OpenCL/CUDA) backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bbc-miner"
+path = "src/main.rs"
+
+[features]
+default = []
+# GPU backends are added by track T6 (opencl3 / cudarc). Feature names reserved now.
+opencl = []
+cuda = []
+
+[dependencies]
+bbc-crypto.workspace = true
+bbc-types.workspace = true
+bbc-pow.workspace = true
+
+[lints]
+workspace = true

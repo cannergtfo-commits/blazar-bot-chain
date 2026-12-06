@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# fuzz/ is a separate cargo-fuzz project (nightly only); see fuzz/README.md
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# internal crates
+bbc-crypto = { path = "crates/bbc-crypto" }
+bbc-types = { path = "crates/bbc-types" }
+bbc-consensus = { path = "crates/bbc-consensus" }
+bbc-pow = { path = "crates/bbc-pow" }
+bbc-state = { path = "crates/bbc-state" }
+bbc-runtime = { path = "crates/bbc-runtime" }
+bbc-mempool = { path = "crates/bbc-mempool" }
+bbc-p2p = { path = "crates/bbc-p2p" }
+bbc-rpc = { path = "crates/bbc-rpc" }
+
+# external crates: keep this list short; every addition needs a line in docs/DEPENDENCIES.md
+sha3 = { version = "0.12", default-features = false }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+bech32 = { version = "0.12", default-features = false, features = ["alloc"] }
+ruint = { version = "1.21", default-features = false }
+thiserror = { version = "2", default-features = false }
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.release]
+overflow-checks = true
+debug-assertions = false
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+overflow-checks = true

@@ -1,0 +1,25 @@
+[package]
+name = "bbc-crypto"
+description = "Blazar Bot Chain cryptography: SHA3-256 hashing, PQ signatures (ML-DSA-65), bech32m addresses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Key generation and signing. Nodes only need verification; wallets/SDK/tests enable this.
+signing = []
+
+[dependencies]
+sha3.workspace = true
+ml-dsa.workspace = true
+bech32.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

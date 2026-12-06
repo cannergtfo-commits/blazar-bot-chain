@@ -1,0 +1,16 @@
+# Mirrors scripts/ci.sh. Not active until the repo is pushed.
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - run: cargo install --locked cargo-deny cargo-audit
+      - run: scripts/ci.sh

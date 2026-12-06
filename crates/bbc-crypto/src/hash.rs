@@ -1,0 +1,158 @@
+//! Hashing. Consensus uses SHA3-256 only.
+//!
+//! 256-bit output gives ~128-bit preimage security against Grover and >=128-bit
+//! practical collision security. Every hash carries a domain tag so a value hashed for
+//! one purpose (e.g. a transaction) can never be confused with another (e.g. a header).
+
+use sha3::{Digest, Sha3_256};
+
+/// A 32-byte hash value.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Hash32(pub [u8; 32]);
+
+impl Hash32 {
+    /// The all-zero hash (used for "no parent" at genesis).
+    pub const ZERO: Hash32 = Hash32([0u8; 32]);
+
+    /// Borrow the raw bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Lowercase hex encoding.
+    pub fn to_hex(&self) -> String {
+        use core::fmt::Write;
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+}
+
+impl core::fmt::Debug for Hash32 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Hash32({})", self.to_hex())
+    }
+}
+
+/// Well-known domain tags. Add new tags here, never reuse one for a new purpose.
+pub mod tags {
+    /// Block header id.
+    pub const HEADER: &str = "BBC/v1/header";
+    /// Header pre-image fed to the PoW function (excludes nonce and mix).
+    pub const POW_HEADER: &str = "BBC/v1/pow-header";
+    /// Transaction id (unsigned body only, so signatures cannot change it).
+    pub const TX_ID: &str = "BBC/v1/txid";
+    /// Transaction witness commitment (body + signatures).
+    pub const TX_WITNESS: &str = "BBC/v1/wtxid";
+    /// Signing message for a transaction.
+    pub const TX_SIGN: &str = "BBC/v1/tx-sign";
+    /// Account address derivation.
+    pub const ADDRESS: &str = "BBC/v1/address";
+    /// Merkle tree leaf.
+    pub const MERKLE_LEAF: &str = "BBC/v1/merkle-leaf";
+    /// Merkle tree inner node.
+    pub const MERKLE_NODE: &str = "BBC/v1/merkle-node";
+    /// Contract address derivation.
+    pub const CONTRACT_ADDRESS: &str = "BBC/v1/contract-address";
+}
+
+/// `SHA3-256(len(tag) || tag || part_0 || part_1 || ...)`.
+///
+/// The tag is length-prefixed (one byte), so tags can never collide with data.
+/// Callers must make the concatenation of `parts` unambiguous themselves
+/// (fixed-width fields or length prefixes); [`bbc-types`] canonical encoding does this.
+pub fn tagged_hash(tag: &str, parts: &[&[u8]]) -> Hash32 {
+    let tag_bytes = tag.as_bytes();
+    // Tags are compile-time constants well under 255 bytes; clamp defensively anyway.
+    let tag_len = u8::try_from(tag_bytes.len()).unwrap_or(u8::MAX);
+    let tag_used = tag_bytes.get(..usize::from(tag_len)).unwrap_or(tag_bytes);
+    let mut h = Sha3_256::new();
+    h.update([tag_len]);
+    h.update(tag_used);
+    for p in parts {
+        h.update(p);
+    }
+    let out = h.finalize();
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(out.as_slice());
+    Hash32(bytes)
+}
+
+/// Binary Merkle root over already-hashed leaves.
+///
+/// Leaves and inner nodes use different domain tags. An odd node at the end of a level is
+/// promoted unchanged rather than paired with itself, which avoids Bitcoin's
+/// CVE-2012-2459 duplicate-leaf ambiguity. The leaf count is committed into the root, so
+/// trees of different sizes never share a root.
+pub fn merkle_root(leaves: &[Hash32]) -> Hash32 {
+    let count = u64::try_from(leaves.len())
+        .unwrap_or(u64::MAX)
+        .to_le_bytes();
+    if leaves.is_empty() {
+        return tagged_hash(tags::MERKLE_NODE, &[&count]);
+    }
+    let mut level: Vec<Hash32> = leaves
+        .iter()
+        .map(|l| tagged_hash(tags::MERKLE_LEAF, &[l.as_bytes()]))
+        .collect();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            match pair {
+                [a, b] => next.push(tagged_hash(
+                    tags::MERKLE_NODE,
+                    &[a.as_bytes(), b.as_bytes()],
+                )),
+                [a] => next.push(*a),
+                _ => {}
+            }
+        }
+        level = next;
+    }
+    let top = level.first().copied().unwrap_or(Hash32::ZERO);
+    tagged_hash(tags::MERKLE_NODE, &[&count, top.as_bytes()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha3_256_known_answer() {
+        // NIST FIPS 202 SHA3-256("abc"), checked through the raw primitive.
+        let out = Sha3_256::digest(b"abc");
+        let hex: String = out.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+    }
+
+    #[test]
+    fn tags_separate_domains() {
+        let a = tagged_hash(tags::TX_ID, &[b"x"]);
+        let b = tagged_hash(tags::HEADER, &[b"x"]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn merkle_no_duplicate_leaf_ambiguity() {
+        let l: Vec<Hash32> = (0u8..3).map(|i| Hash32([i; 32])).collect();
+        let mut dup = l.clone();
+        dup.push(l[2]);
+        assert_ne!(merkle_root(&l), merkle_root(&dup));
+        assert_ne!(merkle_root(&[]), merkle_root(&[Hash32::ZERO]));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn merkle_order_sensitive(a in proptest::array::uniform32(0u8..), b in proptest::array::uniform32(0u8..)) {
+            proptest::prop_assume!(a != b);
+            let x = merkle_root(&[Hash32(a), Hash32(b)]);
+            let y = merkle_root(&[Hash32(b), Hash32(a)]);
+            proptest::prop_assert_ne!(x, y);
+        }
+    }
+}

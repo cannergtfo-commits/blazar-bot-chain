@@ -1,0 +1,13 @@
+[package]
+name = "bbc-rpc"
+description = "Blazar Bot Chain agent API: JSON-RPC 2.0 / REST method catalog, simulation and fee estimation types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

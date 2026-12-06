@@ -1,0 +1,16 @@
+[package]
+name = "bbc-mempool"
+description = "Blazar Bot Chain mempool: bounded, DoS-resistant transaction pool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bbc-crypto.workspace = true
+bbc-types.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

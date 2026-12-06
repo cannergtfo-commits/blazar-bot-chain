@@ -1,0 +1,16 @@
+/target
+**/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
+*.profraw
+.env
+.env.*
+*.key
+*.keystore
+*.seed
+wallet*/
+keys/
+/data
+/regtest-data
+.DS_Store
