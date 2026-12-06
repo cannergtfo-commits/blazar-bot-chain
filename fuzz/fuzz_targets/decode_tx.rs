@@ -1,6 +1,6 @@
 #![no_main]
-use bbc_types::encode::Canonical;
 use bbc_types::SignedTx;
+use bbc_types::encode::Canonical;
 use libfuzzer_sys::fuzz_target;
 
 // Property: decoding never panics, and anything that decodes re-encodes to the same bytes
