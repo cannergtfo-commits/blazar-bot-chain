@@ -210,7 +210,6 @@ fn every_write_method_is_off_by_default_on_every_path() {
 /// GAP R-81-L2: the MCP HTTP transport checks `Origin` but not `Host`. Same-origin GETs and
 /// non-browser clients carry no `Origin`; a Host allowlist would close that residual path.
 #[tokio::test]
-#[ignore = "GAP R-81-L2: MCP HTTP has no Host allowlist"]
 async fn mcp_http_rejects_rebound_host_without_origin() {
     let app = bbc_mcp::http::router(bbc_mcp::McpServer::new(backend(), false));
     let r = Request::post("/mcp")

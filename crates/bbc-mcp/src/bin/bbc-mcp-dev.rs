@@ -1,6 +1,6 @@
 //! Dev MCP server over the in-memory mock chain (regtest). Not a node.
 //!
-//! `bbc-mcp-dev [--allow-writes] [--http 127.0.0.1:PORT]` (default: stdio).
+//! `bbc-mcp-dev [--allow-writes] [--http 127.0.0.1:PORT [--allow-host NAME]...]` (default: stdio).
 
 use bbc_mcp::McpServer;
 use bbc_rpc::mock::MockBackend;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 fn main() -> ExitCode {
     let mut allow_writes = false;
     let mut http: Option<SocketAddr> = None;
+    let mut hosts: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -23,8 +24,17 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--allow-host" => match args.next() {
+                Some(h) => hosts.push(h),
+                None => {
+                    eprintln!("--allow-host needs a hostname");
+                    return ExitCode::from(2);
+                }
+            },
             _ => {
-                eprintln!("usage: bbc-mcp-dev [--allow-writes] [--http 127.0.0.1:PORT]");
+                eprintln!(
+                    "usage: bbc-mcp-dev [--allow-writes] [--http 127.0.0.1:PORT [--allow-host NAME]...]"
+                );
                 return ExitCode::from(2);
             }
         }
@@ -45,7 +55,7 @@ fn main() -> ExitCode {
         Some(addr) => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .and_then(|rt| rt.block_on(bbc_mcp::http::serve(server, addr))),
+            .and_then(|rt| rt.block_on(bbc_mcp::http::serve_with_hosts(server, addr, hosts))),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

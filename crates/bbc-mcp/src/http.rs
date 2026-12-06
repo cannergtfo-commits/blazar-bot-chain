@@ -1,14 +1,19 @@
 //! Loopback-only HTTP transport: `POST /mcp` with a JSON response (Streamable HTTP without
-//! server-initiated streams). Rejects non-loopback binds and foreign `Origin` headers.
+//! server-initiated streams). Rejects non-loopback binds, foreign `Origin` headers, and
+//! (DNS-rebinding guard, same rule as the RPC server) any `Host` that is not `localhost`,
+//! `127.0.0.1`, `[::1]` or an operator-configured name. A non-browser or same-origin
+//! request carries no `Origin`, so `Host` is the check that closes rebinding.
 
 use crate::McpServer;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// Max request body.
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -42,13 +47,29 @@ pub fn origin_allowed(origin: Option<&HeaderValue>) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]") && port.is_none_or(digits)
 }
 
-/// Router for `POST /mcp`.
+/// Router for `POST /mcp` accepting loopback `Host` names only.
 pub fn router(server: McpServer) -> Router {
+    router_with_hosts(server, Vec::new())
+}
+
+/// Router for `POST /mcp` accepting loopback `Host` names plus `allowed_hosts` (hostnames
+/// without port, case-insensitive; e.g. a local reverse-proxy name).
+pub fn router_with_hosts(server: McpServer, allowed_hosts: Vec<String>) -> Router {
+    let hosts: Arc<[String]> = Arc::from(allowed_hosts);
     Router::new()
         .route("/mcp", post(handler))
         .with_state(server)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(tower::limit::ConcurrencyLimitLayer::new(64))
+        // Outermost: reject rebound Host headers before doing any work.
+        .layer(middleware::from_fn_with_state(hosts, host_guard))
+}
+
+async fn host_guard(State(hosts): State<Arc<[String]>>, req: Request, next: Next) -> Response {
+    if !bbc_rpc::server::host_allowed(req.headers().get(header::HOST), &hosts) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
 }
 
 async fn handler(State(s): State<McpServer>, headers: HeaderMap, body: Bytes) -> Response {
@@ -80,6 +101,15 @@ async fn handler(State(s): State<McpServer>, headers: HeaderMap, body: Bytes) ->
 
 /// Bind a loopback address and serve. Non-loopback addresses are refused.
 pub async fn serve(server: McpServer, addr: SocketAddr) -> std::io::Result<()> {
+    serve_with_hosts(server, addr, Vec::new()).await
+}
+
+/// [`serve`] with extra accepted `Host` names.
+pub async fn serve_with_hosts(
+    server: McpServer,
+    addr: SocketAddr,
+    allowed_hosts: Vec<String>,
+) -> std::io::Result<()> {
     if !addr.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -87,5 +117,5 @@ pub async fn serve(server: McpServer, addr: SocketAddr) -> std::io::Result<()> {
         ));
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(server)).await
+    axum::serve(listener, router_with_hosts(server, allowed_hosts)).await
 }

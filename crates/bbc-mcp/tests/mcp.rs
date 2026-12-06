@@ -162,7 +162,9 @@ fn origin_policy() {
 async fn http_transport() {
     let app = http::router(server(false));
     let req = |origin: Option<&str>, ct: &str, body: &str| {
-        let mut r = Request::post("/mcp").header("content-type", ct);
+        let mut r = Request::post("/mcp")
+            .header("host", "localhost:8646")
+            .header("content-type", ct);
         if let Some(o) = origin {
             r = r.header("origin", o);
         }
@@ -197,6 +199,37 @@ async fn http_transport() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::ACCEPTED);
+    // DNS rebinding: a foreign Host is refused even with no Origin; configured names pass.
+    let rebound = |host: Option<&str>| {
+        let mut r = Request::post("/mcp").header("content-type", "application/json");
+        if let Some(h) = host {
+            r = r.header("host", h);
+        }
+        r.body(Body::from(ping.to_string())).unwrap()
+    };
+    for bad in [
+        Some("rebind.evil.example"),
+        Some("localhost.evil.example"),
+        Some("0.0.0.0:8646"),
+        Some("user@localhost"),
+        None,
+    ] {
+        let res = app.clone().oneshot(rebound(bad)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{bad:?}");
+    }
+    for ok in ["localhost", "127.0.0.1:8646", "[::1]:8646"] {
+        let res = app.clone().oneshot(rebound(Some(ok))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{ok}");
+    }
+    let named = http::router_with_hosts(server(false), vec!["mcp.local".into()]);
+    let res = named
+        .clone()
+        .oneshot(rebound(Some("MCP.local:9")))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = named.oneshot(rebound(Some("other.local"))).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
     let big = "x".repeat(http::MAX_BODY + 1);
     let res = app
         .clone()
