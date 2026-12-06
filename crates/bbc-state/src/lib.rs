@@ -80,6 +80,19 @@ impl MemoryState {
         self.accounts.iter()
     }
 
+    /// Every storage slot `(owner, key, value)`, in order (invariant tests, tooling).
+    /// Includes slots of accounts with no account record (e.g. native module state).
+    pub fn slots(&self) -> impl Iterator<Item = (&Address, &[u8], &[u8])> {
+        self.storage
+            .iter()
+            .map(|((c, k), v)| (c, k.as_slice(), v.as_slice()))
+    }
+
+    /// Every stored code blob `(hash, code)` (invariant tests, tooling).
+    pub fn codes(&self) -> impl Iterator<Item = (&Hash32, &[u8])> {
+        self.code.iter().map(|(h, c)| (h, c.as_slice()))
+    }
+
     /// All storage slots of `contract`, in key order (invariant tests, tooling).
     pub fn storage_of<'a>(
         &'a self,

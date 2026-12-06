@@ -106,6 +106,7 @@ dependencies = [
  "bbc-crypto",
  "bbc-state",
  "bbc-types",
+ "bbc-vm",
  "thiserror",
 ]
 

@@ -1,5 +1,6 @@
 //! Shared fixtures for the adversarial suites. Test-only keys from public seeds.
 
+use bbc_crypto::keys::rotation_pop_message;
 use bbc_crypto::sig::signing::MlDsa65Keypair;
 use bbc_crypto::sig::{SigScheme, contexts};
 use bbc_runtime::BlockEnv;
@@ -37,6 +38,7 @@ pub fn env(height: u64) -> BlockEnv {
         chain_id: CHAIN,
         genesis_id: GENESIS,
         height,
+        timestamp: height.saturating_mul(30),
         base_fee: 100,
         miner: MINER,
     }
@@ -97,4 +99,28 @@ pub fn funded(users: &[&User]) -> MemoryState {
         );
     }
     s
+}
+
+/// Proof of possession for rotating `addr` to `new`'s key at `new_key_epoch`
+/// (`current key_epoch + 1`).
+pub fn rotation_pop(new: &User, addr: &Address, new_key_epoch: u32) -> Vec<u8> {
+    let m = rotation_pop_message(
+        CHAIN,
+        &GENESIS,
+        addr,
+        new_key_epoch,
+        &new.kp.typed_public_key(),
+    );
+    new.kp
+        .sign_deterministic(m.as_bytes(), contexts::KEY_ROTATION)
+        .unwrap_or_default()
+}
+
+/// `RotateKey` to `new`'s key with a valid PoP for `addr` at `new_key_epoch`.
+pub fn rotate_to(new: &User, addr: &Address, new_key_epoch: u32) -> Action {
+    Action::RotateKey {
+        scheme: 1,
+        public_key: new.pk.clone(),
+        pop: rotation_pop(new, addr, new_key_epoch),
+    }
 }

@@ -14,7 +14,8 @@ Requires nightly + cargo-fuzz: `cargo install cargo-fuzz`, then from repo root:
 | `emission` | `emission::{block_reward,total_issued}` | no premine; reward non-increasing after slow start; closed form = running sum; ≤ 21 M BBC |
 | `base_fee` | `fees::{next_base_fee,effective_tip}` | ≥ floor; ≤ 1/8 step; direction follows gas vs target; tip bounds |
 | `validate_header` | `validate::validate_header` | no panic; accepted ⇒ real child with ASERT target and valid PoW; nothing validates off regtest in Phase 1 |
-| `apply_tx` | `bbc_runtime::apply_tx` | error ⇒ state unchanged; success ⇒ correct signature by the authoritative key, supply − burn conserved, nonce +1, gas bounds |
+| `apply_tx` | `bbc_runtime::apply_tx` | error ⇒ state unchanged; success ⇒ correct signature by the authoritative key, supply − tip conserved (nothing burned; the tip is paid by the coinbase), base fee split exactly into the pool/vault accounts as the receipt says, miner untouched, reserved addresses unreachable, rotation only with a valid PoP, nonce +1, gas bounds |
+| `apply_block` | `bbc_runtime::apply_block` on `apply_genesis` | error ⇒ state root unchanged; success ⇒ consecutive height, supply += minted ≤ subsidy, coinbase ≤ subsidy + release + tips and never to a reserved address, pool account == pool record, one vault hook per block, fee flow conserved |
 | `mempool` | `Mempool::{insert,remove}` | no panic; count cap; duplicate handling; accounting drains to empty |
 
 `apply_tx` and `verify_sig` sign/verify ML-DSA per run, so they are slow (~200–300 exec/s);
