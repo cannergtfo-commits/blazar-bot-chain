@@ -126,8 +126,19 @@ fn simulate_matches_execution() {
     )["result"]
         .clone();
     assert_eq!(rcpt["gas_used"], sim["gas_used"]);
-    assert_eq!(rcpt["burned"], sim["burned"]);
-    assert_eq!(rcpt["tip"], sim["tip"]);
+    assert_eq!(rcpt["base_fee_to_miner"], sim["base_fee_to_miner"]);
+    assert_eq!(rcpt["base_fee_to_vault"], sim["base_fee_to_vault"]);
+    assert_eq!(rcpt["tip_to_miner"], sim["tip_to_miner"]);
+    let miner: u128 = rcpt["base_fee_to_miner"].as_str().unwrap().parse().unwrap();
+    let vault: u128 = rcpt["base_fee_to_vault"].as_str().unwrap().parse().unwrap();
+    let tip: u128 = rcpt["tip_to_miner"].as_str().unwrap().parse().unwrap();
+    // Invariant (matches `bbc_consensus::fees::split_base_fee`): miner + vault == base fee.
+    assert!(miner <= vault && vault - miner <= 1, "{miner} {vault}");
+    assert!(
+        miner + vault > 0 && tip > 0,
+        "fees should be nonzero for a successful transfer"
+    );
+    assert!(rcpt.get("burned").is_none() && sim.get("burned").is_none());
     for d in sim["state_diff"].as_array().unwrap() {
         let acct = rpc(
             &a,

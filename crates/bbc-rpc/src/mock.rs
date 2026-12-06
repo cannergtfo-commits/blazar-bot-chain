@@ -5,6 +5,7 @@
 //! each on a sandbox copy, so "simulate and execute agree" is a meaningful test here.
 
 use crate::backend::*;
+use crate::fees::TxFees;
 use bbc_consensus::fees::next_base_fee;
 use bbc_crypto::hash::tagged_hash;
 use bbc_runtime::{BlockEnv, TxError, apply_tx};
@@ -182,8 +183,7 @@ impl MockBackend {
                     txid: txid.to_hex(),
                     status: "success".to_string(),
                     gas_used: r.gas_used,
-                    burned: r.burned.to_string(),
-                    tip: r.tip.to_string(),
+                    fees: TxFees::new(r.burned, r.tip),
                     events: Vec::new(),
                 };
                 g.included.insert(
@@ -253,8 +253,7 @@ impl MockBackend {
                     ok: true,
                     txid: txid.to_hex(),
                     gas_used: r.gas_used,
-                    burned: r.burned.to_string(),
-                    tip: r.tip.to_string(),
+                    fees: TxFees::new(r.burned, r.tip),
                     height: env.height,
                     error: None,
                     state_diff,
@@ -264,8 +263,7 @@ impl MockBackend {
                 ok: false,
                 txid: txid.to_hex(),
                 gas_used: 0,
-                burned: "0".to_string(),
-                tip: "0".to_string(),
+                fees: TxFees::zero(),
                 height: env.height,
                 error: Some(rejection(&e)),
                 state_diff: Vec::new(),

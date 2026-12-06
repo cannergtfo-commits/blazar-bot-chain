@@ -134,7 +134,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_getReceipt",
         rest: "GET /v1/txs/{txid}/receipt",
         kind: Kind::Read,
-        summary: "Execution receipt: status, gas used, fee burned, tip, events.",
+        summary: "Execution receipt: status, gas used, base_fee_to_miner, base_fee_to_vault, tip_to_miner, events.",
         params: &[p("txid", T::Hash, true, "Transaction id.")],
         cost: 1,
     },
@@ -175,7 +175,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_estimateFee",
         rest: "GET /v1/fees",
         kind: Kind::Read,
-        summary: "Exact next-block base fee plus suggested tips; deterministic from the head header.",
+        summary: "Exact next-block base fee plus suggested tips and the no-burn 50/50 miner/vault split of gas_limit × base fee; deterministic from the head header.",
         params: &[p(
             "gas_limit",
             T::U64,
@@ -188,7 +188,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_simulate",
         rest: "POST /v1/simulate",
         kind: Kind::Read,
-        summary: "Dry-run a signed tx against head state: gas used, fees, state diff, typed error. Never broadcasts.",
+        summary: "Dry-run a signed tx against head state: gas used, base_fee_to_miner / base_fee_to_vault / tip_to_miner, state diff, typed error. Never broadcasts.",
         params: &[p(
             "tx",
             T::Hex,

@@ -109,10 +109,10 @@ pub struct ReceiptInfo {
     pub status: String,
     /// Gas used.
     pub gas_used: u64,
-    /// Base fee burned (decimal string, base units).
-    pub burned: String,
-    /// Tip to the miner (decimal string, base units).
-    pub tip: String,
+    /// Fee disposition (flattened): `base_fee_to_miner`, `base_fee_to_vault`, `tip_to_miner`.
+    /// `base_fee_to_miner + base_fee_to_vault` equals the base fee; nothing is burned.
+    #[serde(flatten)]
+    pub fees: crate::fees::TxFees,
     /// Events.
     pub events: Vec<EventInfo>,
 }
@@ -189,10 +189,9 @@ pub struct Simulation {
     pub txid: String,
     /// Gas used (0 if invalid).
     pub gas_used: u64,
-    /// Base fee burned.
-    pub burned: String,
-    /// Tip.
-    pub tip: String,
+    /// Fee disposition (flattened): `base_fee_to_miner`, `base_fee_to_vault`, `tip_to_miner`.
+    #[serde(flatten)]
+    pub fees: crate::fees::TxFees,
     /// Height simulated at.
     pub height: u64,
     /// Typed error when `ok == false`.
