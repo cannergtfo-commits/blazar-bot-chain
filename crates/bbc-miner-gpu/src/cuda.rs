@@ -99,7 +99,7 @@ impl CudaMiner {
             usize::try_from(kcfg.max_results.saturating_mul(2).saturating_add(1)).unwrap_or(9);
         Ok(Self {
             name: ctx.name().map_err(d)?,
-            arch: format!("--gpu-arch=compute_{ma}{mi}"),
+            arch: format!("--gpu-architecture=compute_{ma}{mi}"),
             header: stream.alloc_zeros::<u32>(8).map_err(d)?,
             results: stream.alloc_zeros::<u32>(results_len).map_err(d)?,
             ctx,
