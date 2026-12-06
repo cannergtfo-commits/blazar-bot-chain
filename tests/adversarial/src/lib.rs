@@ -41,7 +41,18 @@ pub fn env(height: u64) -> BlockEnv {
         timestamp: height.saturating_mul(30),
         base_fee: 100,
         miner: MINER,
+        vault_warmup_blocks: bbc_types::params::VAULT_WARMUP_BLOCKS,
+        vault_unbonding_blocks: bbc_types::params::VAULT_UNBONDING_BLOCKS,
     }
+}
+
+/// Regtest parameters with a 100-unit base-fee floor, so `apply_block` (which derives the
+/// base fee from the parent, review M-3) accepts the fixture base fee of [`env`] while
+/// blocks stay below the gas target.
+pub fn params() -> bbc_types::ChainParams {
+    let mut p = bbc_types::ChainParams::regtest();
+    p.min_base_fee = 100;
+    p
 }
 
 /// Unsigned body with sane defaults.
@@ -55,6 +66,9 @@ pub fn body(sender: Address, nonce: u64, action: Action) -> TxBody {
         max_fee_per_gas: 150,
         max_priority_fee_per_gas: 10,
         action,
+        // Generous default cap (1,000 BBC) so fixtures exercise deposits; tests of the
+        // cap itself (review M-1) set it explicitly.
+        max_storage_deposit: 10u128.pow(21),
     }
 }
 

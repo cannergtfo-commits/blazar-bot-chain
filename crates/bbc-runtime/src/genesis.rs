@@ -7,7 +7,7 @@
 //! * Writes the genesis miner-pool record (`MinerPool::GENESIS`, empty, height 0) and the
 //!   genesis vault record (height 0). Blocks refuse to run without them.
 
-use crate::block::save_pool;
+use crate::block::{ParentRecord, save_parent, save_pool};
 use crate::vault;
 use bbc_consensus::miner_pool::{MinerPool, is_reserved_address};
 use bbc_state::{Account, StateWrite};
@@ -69,6 +69,16 @@ pub fn apply_genesis<S: StateWrite>(
         );
     }
     save_pool(state, &MinerPool::GENESIS);
+    // The genesis block's base fee is `min_base_fee` (block 1 derives from it).
+    save_parent(
+        state,
+        &ParentRecord {
+            height: 0,
+            base_fee: params.min_base_fee,
+            gas_used: 0,
+            timestamp: 0,
+        },
+    );
     vault::init_genesis(state);
     Ok(())
 }

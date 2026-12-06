@@ -235,6 +235,10 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
+        "Storage deposits: a tx that adds stored bytes (contract code, storage slots) locks `bytes × storage_deposit_per_byte` (from `bbc_estimateFee`) from its sender, on top of the fee. Sign `max_storage_deposit` (base units) as the most the tx may lock; above it the tx fails with receipt status `storage_deposit_limit` and pays only its fee. Shrinking or deleting a slot refunds the slot's original payer, not the sender. Receipts and simulations show `storage_deposit_charged` and `storage_deposit_refunded`. A vault op that fails on state (nothing to claim, not matured, ...) is included with status `vault_failed` and pays its fee; a malformed one is rejected (`VaultRejected`)."
+    );
+    let _ = writeln!(
+        s,
         "**Not live yet:** every such response carries `fee_split_live: false`. The T4 block executor pays this split out per transaction (rounding `floor(fee_i / 2)` per tx) and receipts copy its figures, but until it passes security review the flag stays `false`: treat the figures as a preview, not settled balances."
     );
     let _ = writeln!(

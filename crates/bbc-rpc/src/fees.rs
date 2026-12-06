@@ -47,6 +47,12 @@ pub struct TxFees {
     pub base_fee_to_vault: String,
     /// Tip paid to the miner (100% of the effective tip).
     pub tip_to_miner: String,
+    /// Storage deposit this tx locked (gross, base units; M-1). Never more than the
+    /// signed `max_storage_deposit`. `"0"` for failed txs and fee estimates.
+    pub storage_deposit_charged: String,
+    /// Storage deposit this tx released (base units). Paid to each slot's original payer
+    /// (M-2), which need not be this tx's sender. `"0"` for failed txs.
+    pub storage_deposit_refunded: String,
     /// See [`FEE_SPLIT_LIVE`]: `false` until the T4 executor passes security review.
     pub fee_split_live: bool,
 }
@@ -61,6 +67,8 @@ impl TxFees {
             base_fee_to_miner: miner,
             base_fee_to_vault: s.vault.to_string(),
             tip_to_miner: tip.to_string(),
+            storage_deposit_charged: "0".into(),
+            storage_deposit_refunded: "0".into(),
             fee_split_live: FEE_SPLIT_LIVE,
         }
     }
@@ -74,6 +82,8 @@ impl TxFees {
             base_fee_to_miner: miner,
             base_fee_to_vault: r.base_fee_to_vault.to_string(),
             tip_to_miner: r.tip.to_string(),
+            storage_deposit_charged: r.storage_deposit_charged.to_string(),
+            storage_deposit_refunded: r.storage_deposit_refunded.to_string(),
             fee_split_live: FEE_SPLIT_LIVE,
         }
     }
@@ -117,6 +127,10 @@ pub struct FeeEstimate {
     /// Suggested normal tip total (`gas_limit × tip_normal`), paid 100% to the miner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tip_to_miner: Option<String>,
+    /// Storage deposit per byte stored (base units). A tx locks
+    /// `bytes × storage_deposit_per_byte` for every byte it adds (slot overhead included)
+    /// and must sign `max_storage_deposit` at least that high or it fails (fee-paying).
+    pub storage_deposit_per_byte: String,
     /// See [`FEE_SPLIT_LIVE`]: while `false` the split fields are a preview.
     pub fee_split_live: bool,
 }
@@ -150,6 +164,7 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         base_fee_to_miner: split.as_ref().map(|s| s.0.clone()),
         base_fee_to_vault: split.as_ref().map(|s| s.1.clone()),
         tip_to_miner: split.as_ref().map(|s| s.2.clone()),
+        storage_deposit_per_byte: bbc_runtime::deposit::PER_BYTE.to_string(),
         fee_split_live: FEE_SPLIT_LIVE,
     }
 }
@@ -213,6 +228,8 @@ mod tests {
         assert_eq!(v["base_fee_to_miner"], "3");
         assert_eq!(v["base_fee_to_vault"], "4");
         assert!(v.get("fee_split_live") == Some(&serde_json::json!(false)));
+        assert_eq!(v["storage_deposit_charged"], "0");
+        assert_eq!(v["storage_deposit_refunded"], "0");
         let est = estimate(
             &ChainParams::regtest(),
             &Head {
@@ -227,6 +244,10 @@ mod tests {
         let ev = serde_json::to_value(&est).unwrap();
         assert_eq!(ev["base_fee_to_miner_pool"], ev["base_fee_to_miner"]);
         assert!(ev["base_fee_to_miner_pool"].is_string());
+        assert_eq!(
+            ev["storage_deposit_per_byte"],
+            bbc_runtime::deposit::PER_BYTE.to_string()
+        );
     }
 
     #[test]

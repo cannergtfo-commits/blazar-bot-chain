@@ -30,6 +30,7 @@
 
 pub mod block;
 mod codec;
+pub mod deposit;
 pub mod genesis;
 pub mod host;
 pub mod vault;
@@ -46,7 +47,7 @@ use bbc_types::tx::{AuthError, MAX_TX_BYTES};
 use bbc_types::{Action, Address, Amount, Hash32, SignedTx};
 use bbc_vm::{CallContext, CallRequest, GasMeter, Vm, VmError, VmLimits, WasmiVm};
 
-pub use block::{BlockError, BlockOutcome, apply_block};
+pub use block::{BlockError, BlockOutcome, apply_block, check_header_commitments, next_env};
 pub use host::Event;
 
 /// Native module ids (consensus-critical).
@@ -84,35 +85,11 @@ pub mod gas {
     pub const DEPLOY_PER_BYTE: u64 = 40;
 }
 
-/// Storage deposits (SPEC §7.1, R-B1-L1). State growth is paid for by locking BBC, not
-/// rent: nothing is evicted, freeing bytes refunds the deposit, and total state is
-/// bounded by locked supply (at most `SUPPLY_CAP / PER_BYTE` ≈ 2.1 TB even if every BBC
-/// were locked). Values are a PROPOSAL pending real-backend benchmarks.
-pub mod deposit {
-    /// Base units locked per byte: 10^13 = 0.00001 BBC (1 BBC per 100 KB).
-    pub const PER_BYTE: u128 = 10_000_000_000_000;
-    /// Bytes charged per storage slot on top of key + value (index/trie overhead).
-    pub const SLOT_OVERHEAD: u64 = 64;
-    /// Bytes charged per deployed contract on top of its code (account record).
-    pub const ACCOUNT_OVERHEAD: u64 = 128;
-
-    /// Charged bytes of a slot with a `key_len`-byte key and `value_len`-byte value.
-    pub fn slot_bytes(key_len: usize, value_len: usize) -> Option<u128> {
-        u128::from(SLOT_OVERHEAD)
-            .checked_add(u128::try_from(key_len).ok()?)?
-            .checked_add(u128::try_from(value_len).ok()?)
-    }
-    /// Charged bytes of a contract with `code_len` bytes of code.
-    pub fn contract_bytes(code_len: usize) -> Option<u128> {
-        u128::from(ACCOUNT_OVERHEAD).checked_add(u128::try_from(code_len).ok()?)
-    }
-    /// Deposit for `bytes` charged bytes.
-    pub fn for_bytes(bytes: u128) -> Option<u128> {
-        bytes.checked_mul(PER_BYTE)
-    }
-}
-
 /// Block-level environment for execution.
+///
+/// For blocks, build it with [`BlockEnv::from_header`] from the validated header and its
+/// parent; [`block::apply_block`] additionally checks it against the parent record in
+/// state (review M-3), so a caller cannot choose the base fee or the vault delays.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockEnv {
     /// Chain id.
@@ -127,6 +104,10 @@ pub struct BlockEnv {
     pub base_fee: u128,
     /// Miner reward address.
     pub miner: Address,
+    /// Vault warm-up delay (`ChainParams::vault_warmup_blocks`, review L-2).
+    pub vault_warmup_blocks: u64,
+    /// Vault unbonding delay (`ChainParams::vault_unbonding_blocks`, review L-2).
+    pub vault_unbonding_blocks: u64,
 }
 
 /// Why an included transaction's action failed (its fee is still charged and its nonce
@@ -139,6 +120,10 @@ pub enum ExecFailure {
     OutOfGas,
     /// Trap, invalid module, bad entry, limits, insufficient funds or any other VM error.
     Failed(String),
+    /// Storage deposits would exceed the signed `max_storage_deposit` (review M-1).
+    StorageDepositLimit,
+    /// A state-dependent vault error (nothing to claim, not matured, ...; review L-1).
+    Vault(vault::VaultError),
 }
 
 /// Outcome of an included transaction's action.
@@ -169,6 +154,12 @@ pub struct Receipt {
     /// `gas_used · effective_tip`, debited from the sender and claimable only by this
     /// block's coinbase (unclaimed tips go to the vault).
     pub tip: u128,
+    /// Storage deposits locked from the sender by this tx (gross; ≤ its signed
+    /// `max_storage_deposit`; 0 if the action failed).
+    pub storage_deposit_charged: u128,
+    /// Storage deposits this tx's freed bytes refunded, to their recorded payers (0 if the
+    /// action failed).
+    pub storage_deposit_refunded: u128,
     /// Address of a successfully deployed contract.
     pub contract_address: Option<Address>,
     /// Events emitted by contracts (empty on failure).
@@ -322,6 +313,14 @@ fn apply_tx_inner<S: StateWrite>(
         }
         _ => {}
     }
+    if let Action::Native {
+        module: modules::VAULT,
+        method,
+        args,
+    } = &body.action
+    {
+        vault::check_static(*method, args)?;
+    }
     if body.chain_id != env.chain_id {
         return Err(TxError::WrongChain);
     }
@@ -414,6 +413,7 @@ fn apply_tx_inner<S: StateWrite>(
     let exec_limit = body.gas_limit.saturating_sub(intrinsic);
     let mut meter = GasMeter::new(exec_limit);
     let exec_mark = j.checkpoint();
+    let mut deposits = deposit::DepositMeter::new(body.max_storage_deposit);
     let mut contract_address_out = None;
     let mut events = Vec::new();
     let status = match &body.action {
@@ -434,16 +434,44 @@ fn apply_tx_inner<S: StateWrite>(
             meter
                 .charge(gas::VAULT_OP)
                 .map_err(|_| TxError::GasLimitTooLow)?;
-            vault::call(j, &body.sender, *method, args, env.height)?;
-            TxStatus::Success
+            match vault::call(
+                j,
+                &body.sender,
+                *method,
+                args,
+                env.height,
+                env.vault_warmup_blocks,
+                env.vault_unbonding_blocks,
+            ) {
+                Ok(()) => TxStatus::Success,
+                // L-1: state-dependent failures are included and pay the fee.
+                Err(e) if e.is_state_dependent() => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(ExecFailure::Vault(e))
+                }
+                Err(e) => return Err(TxError::Vault(e)),
+            }
         }
         Action::DeployContract {
             code,
             init_args,
             salt,
         } => {
-            let r = deploy(j, env, &body.sender, code, init_args, salt, &mut meter);
+            let r = deploy(
+                j,
+                env,
+                &body.sender,
+                code,
+                init_args,
+                salt,
+                &mut meter,
+                &mut deposits,
+            );
             match r {
+                _ if deposits.exceeded => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(ExecFailure::StorageDepositLimit)
+                }
                 Ok((addr, ev)) => {
                     contract_address_out = Some(addr);
                     events = ev;
@@ -474,8 +502,13 @@ fn apply_tx_inner<S: StateWrite>(
                 entry,
                 args,
                 &mut meter,
+                &mut deposits,
             );
             match r {
+                _ if deposits.exceeded => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(ExecFailure::StorageDepositLimit)
+                }
                 Ok(ev) => {
                     events = ev;
                     TxStatus::Success
@@ -505,6 +538,10 @@ fn apply_tx_inner<S: StateWrite>(
     let tip = u128::from(gas_used)
         .checked_mul(tip_per_gas)
         .ok_or(TxError::Overflow)?;
+    let (storage_deposit_charged, storage_deposit_refunded) = match status {
+        TxStatus::Success => (deposits.charged, deposits.refunded),
+        TxStatus::Failed(_) => (0, 0),
+    };
     let split = split_base_fee(base_fee);
     credit(j, miner_pool_address(), split.miner)?;
     credit(j, vault_address(), split.vault)?;
@@ -516,6 +553,8 @@ fn apply_tx_inner<S: StateWrite>(
         base_fee_to_miner_pool: split.miner,
         base_fee_to_vault: split.vault,
         tip,
+        storage_deposit_charged,
+        storage_deposit_refunded,
         contract_address: contract_address_out,
         events,
     })
@@ -535,6 +574,7 @@ fn new_vm() -> Result<WasmiVm, VmError> {
 
 /// Deploy: validate, derive the address, lock the code deposit from the deployer, store
 /// the code, then run an exported `init` entry (if any) with `init_args`.
+#[allow(clippy::too_many_arguments)]
 fn deploy<S: StateWrite>(
     j: &mut Journaled<'_, S>,
     env: &BlockEnv,
@@ -543,6 +583,7 @@ fn deploy<S: StateWrite>(
     init_args: &[u8],
     salt: &[u8; 32],
     meter: &mut GasMeter,
+    deposits: &mut deposit::DepositMeter,
 ) -> Result<(Address, Vec<Event>), VmError> {
     meter.charge(bbc_vm::gas::cost(
         gas::DEPLOY_BASE,
@@ -564,20 +605,8 @@ fn deploy<S: StateWrite>(
     if acct.code_hash.is_some() || acct.auth_key.is_some() || acct.nonce != 0 {
         return Err(VmError::InvalidModule("contract address in use"));
     }
-    let dep = deposit::contract_bytes(code.len())
-        .and_then(deposit::for_bytes)
-        .ok_or(VmError::Host)?;
-    let mut d = j.account(deployer);
-    d.balance = d
-        .balance
-        .checked_sub(Amount(dep))
-        .ok_or(VmError::InsufficientFunds)?;
-    j.set_account(*deployer, d);
+    deposit::lock_code(j, deposits, deployer, &addr, code.len())?;
     acct = j.account(&addr);
-    acct.storage_deposit = acct
-        .storage_deposit
-        .checked_add(Amount(dep))
-        .ok_or(VmError::Host)?;
     acct.code_hash = Some(info.code_hash);
     j.set_account(addr, acct);
     if j.code(&info.code_hash).is_none() {
@@ -595,6 +624,7 @@ fn deploy<S: StateWrite>(
             "init",
             init_args,
             meter,
+            deposits,
         )?;
     } else if !init_args.is_empty() {
         return Err(VmError::BadEntry);
@@ -614,6 +644,7 @@ fn call_contract<S: StateWrite>(
     entry: &str,
     args: &[u8],
     meter: &mut GasMeter,
+    deposits: &mut deposit::DepositMeter,
 ) -> Result<Vec<Event>, VmError> {
     let vm = new_vm()?;
     if value != Amount::ZERO {
@@ -621,7 +652,7 @@ fn call_contract<S: StateWrite>(
         // Reserved source/target are refused here too (T4-3: `CallContract.value`).
         host::move_balance(j, caller, contract, value.0)?;
     }
-    let mut host = host::StateHost::new(j, *caller);
+    let mut host = host::StateHost::new(j, *caller, *deposits);
     let ctx = CallContext {
         caller: *caller,
         contract: *contract,
@@ -631,7 +662,9 @@ fn call_contract<S: StateWrite>(
         depth: 0,
     };
     let req = CallRequest { code, entry, args };
-    vm.call(&req, &ctx, &mut host, meter, &VmLimits::default())?;
+    let r = vm.call(&req, &ctx, &mut host, meter, &VmLimits::default());
+    *deposits = host.deposits;
+    r?;
     Ok(host.events)
 }
 

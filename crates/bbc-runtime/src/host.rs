@@ -8,14 +8,12 @@
 //!   (contract addresses use their own domain tag and are re-checked at deploy).
 //! * **Native modules:** contracts reach only modules 1-4 (the vault is not callable from
 //!   contracts at all); those are not implemented yet and fail with `NativeFailed`.
-//! * **Storage deposits (R-B1-L1, SPEC §7.1):** see [`crate::deposit`]. Growing a slot
-//!   locks `deposit::PER_BYTE` per byte from the transaction's **payer** (its sender) into
-//!   the contract account's `storage_deposit`; shrinking or deleting refunds from the
-//!   contract's `storage_deposit` to the payer of the freeing transaction (like an
-//!   Ethereum `SSTORE` clear refund, but in BBC, so there is no gas-token arbitrage).
-//!   Invariant: `storage_deposit(c) == PER_BYTE * (Σ slot bytes of c + code bytes)`.
+//! * **Storage deposits (R-B1-L1, SPEC §7.1, review M-1/M-2):** see [`crate::deposit`].
+//!   Growth is charged to the transaction sender up to its signed
+//!   `max_storage_deposit`; freed bytes are refunded to the slot's recorded payer.
+//!   The deposit meter is rolled back with its frame (the cap-exceeded flag is not).
 
-use crate::deposit;
+use crate::deposit::{self, DepositMeter};
 use bbc_consensus::miner_pool::is_reserved_address;
 use bbc_crypto::sig::{SigScheme, verify_signature};
 use bbc_state::{JournalMark, Journaled, StateView, StateWrite};
@@ -37,19 +35,23 @@ pub struct Event {
 pub struct StateHost<'j, 'a, S: StateWrite> {
     state: &'j mut Journaled<'a, S>,
     payer: Address,
-    marks: Vec<(JournalMark, usize)>,
+    marks: Vec<(JournalMark, usize, u128, u128)>,
     /// Events emitted so far (rolled back with their frame).
     pub events: Vec<Event>,
+    /// Storage deposits charged/refunded so far in this transaction.
+    pub deposits: DepositMeter,
 }
 
 impl<'j, 'a, S: StateWrite> StateHost<'j, 'a, S> {
-    /// Host for a transaction whose sender (`payer`) pays storage deposits.
-    pub fn new(state: &'j mut Journaled<'a, S>, payer: Address) -> Self {
+    /// Host for a transaction whose sender (`payer`) pays storage deposits, continuing
+    /// the transaction's deposit meter.
+    pub fn new(state: &'j mut Journaled<'a, S>, payer: Address, deposits: DepositMeter) -> Self {
         StateHost {
             state,
             payer,
             marks: Vec::new(),
             events: Vec::new(),
+            deposits,
         }
     }
 }
@@ -99,45 +101,14 @@ impl<S: StateWrite> HostApi for StateHost<'_, '_, S> {
         if is_reserved_address(contract) {
             return Err(VmError::ReservedAddress);
         }
-        let old = self.state.storage(contract, key);
-        let old_bytes = match &old {
-            Some(v) => deposit::slot_bytes(key.len(), v.len()).ok_or(VmError::Host)?,
-            None => 0,
-        };
-        let new_bytes = match value {
-            Some(v) => deposit::slot_bytes(key.len(), v.len()).ok_or(VmError::Host)?,
-            None => 0,
-        };
-        if new_bytes > old_bytes {
-            let d = deposit::for_bytes(new_bytes.saturating_sub(old_bytes)).ok_or(VmError::Host)?;
-            let mut p = self.state.account(&self.payer);
-            p.balance = p
-                .balance
-                .checked_sub(Amount(d))
-                .ok_or(VmError::InsufficientFunds)?;
-            self.state.set_account(self.payer, p);
-            let mut c = self.state.account(contract);
-            c.storage_deposit = c
-                .storage_deposit
-                .checked_add(Amount(d))
-                .ok_or(VmError::Host)?;
-            self.state.set_account(*contract, c);
-        } else if old_bytes > new_bytes {
-            let d = deposit::for_bytes(old_bytes.saturating_sub(new_bytes)).ok_or(VmError::Host)?;
-            let mut c = self.state.account(contract);
-            // Underflow would mean the deposit invariant is broken: fail closed.
-            c.storage_deposit = c
-                .storage_deposit
-                .checked_sub(Amount(d))
-                .ok_or(VmError::Host)?;
-            self.state.set_account(*contract, c);
-            let mut p = self.state.account(&self.payer);
-            p.balance = p.balance.checked_add(Amount(d)).ok_or(VmError::Host)?;
-            self.state.set_account(self.payer, p);
-        }
-        self.state
-            .set_storage(*contract, key.to_vec(), value.map(<[u8]>::to_vec));
-        Ok(())
+        deposit::set_slot(
+            self.state,
+            &mut self.deposits,
+            &self.payer,
+            contract,
+            key,
+            value,
+        )
     }
 
     fn transfer(
@@ -206,19 +177,25 @@ impl<S: StateWrite> HostApi for StateHost<'_, '_, S> {
     }
 
     fn checkpoint(&mut self) -> Checkpoint {
-        self.marks
-            .push((self.state.checkpoint(), self.events.len()));
+        self.marks.push((
+            self.state.checkpoint(),
+            self.events.len(),
+            self.deposits.charged,
+            self.deposits.refunded,
+        ));
         Checkpoint(u64::try_from(self.marks.len().saturating_sub(1)).unwrap_or(u64::MAX))
     }
 
     fn rollback(&mut self, cp: Checkpoint) {
         let idx = usize::try_from(cp.0).unwrap_or(usize::MAX);
-        let Some(&(mark, events)) = self.marks.get(idx) else {
+        let Some(&(mark, events, charged, refunded)) = self.marks.get(idx) else {
             return;
         };
         self.marks.truncate(idx);
         self.state.rollback(mark);
         self.events.truncate(events);
+        self.deposits.charged = charged;
+        self.deposits.refunded = refunded;
     }
 
     fn commit(&mut self, cp: Checkpoint) {

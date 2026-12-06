@@ -15,19 +15,168 @@
 //!    vault inflow, and store the child records.
 //!
 //! Any failure rejects the whole block and leaves the state exactly as it was.
+//!
+//! **Binding the environment (security review of 9e31795, M-3).** The base fee is not the
+//! caller's choice. State carries a [`ParentRecord`] (height, base fee, gas used,
+//! timestamp of the last executed block; genesis writes height 0 with
+//! `params.min_base_fee`), and `apply_block` rejects an env whose height is not
+//! `parent + 1` or whose base fee is not `next_base_fee(parent.base_fee,
+//! parent.gas_used)` computed from the gas the parent **actually** used, or whose vault
+//! delays differ from the chain parameters. Nodes build the env with
+//! [`BlockEnv::from_header`] (header base fee == parent-derived, height, parent link,
+//! gas limit) and check the outcome with [`check_header_commitments`]; a producer that
+//! lowers the base fee to move value into tips is rejected either way.
 
 use crate::vault::{self, VaultError};
 use crate::{BlockEnv, Receipt, TxError, TxStatus, apply_tx};
 use bbc_consensus::coinbase::{BlockFees, CoinbaseError, CoinbaseSettlement};
+use bbc_consensus::fees::try_next_base_fee;
 use bbc_consensus::miner_pool::{MinerPool, is_reserved_address, miner_pool_address};
 use bbc_consensus::vault::vault_address;
 use bbc_crypto::hash::{merkle_root, tagged_hash, tags};
 use bbc_state::{Journaled, StateView, StateWrite};
+use bbc_types::BlockHeader;
 use bbc_types::params::ChainParams;
 use bbc_types::{Address, Amount, Hash32, SignedTx};
 
 /// Storage key of the miner-pool record inside the pool account.
 pub const POOL_RECORD_KEY: &[u8] = b"pool";
+/// Storage key (inside the pool account's protocol storage) of the [`ParentRecord`].
+pub const PARENT_RECORD_KEY: &[u8] = b"parent";
+
+/// What the next block's environment must be derived from: the last executed block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParentRecord {
+    /// Height of the last executed block (0 = genesis).
+    pub height: u64,
+    /// Its base fee.
+    pub base_fee: u128,
+    /// Gas its transactions actually used.
+    pub gas_used: u64,
+    /// Its timestamp.
+    pub timestamp: u64,
+}
+
+impl ParentRecord {
+    const LEN: usize = 40;
+    fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(Self::LEN);
+        v.extend_from_slice(&self.height.to_le_bytes());
+        v.extend_from_slice(&self.base_fee.to_le_bytes());
+        v.extend_from_slice(&self.gas_used.to_le_bytes());
+        v.extend_from_slice(&self.timestamp.to_le_bytes());
+        v
+    }
+    fn decode(b: &[u8]) -> Option<ParentRecord> {
+        let mut r = crate::codec::Rd::new(b);
+        let p = ParentRecord {
+            height: r.u64()?,
+            base_fee: r.u128()?,
+            gas_used: r.u64()?,
+            timestamp: r.u64()?,
+        };
+        r.done().then_some(p)
+    }
+}
+
+/// Read the stored parent record (written at genesis and by every block).
+pub fn load_parent<S: StateView>(s: &S) -> Result<ParentRecord, BlockError> {
+    let b = s
+        .storage(&miner_pool_address(), PARENT_RECORD_KEY)
+        .ok_or(BlockError::BadParentRecord)?;
+    ParentRecord::decode(&b).ok_or(BlockError::BadParentRecord)
+}
+
+pub(crate) fn save_parent<S: StateWrite>(s: &mut S, p: &ParentRecord) {
+    s.set_storage(
+        miner_pool_address(),
+        PARENT_RECORD_KEY.to_vec(),
+        Some(p.encode()),
+    );
+}
+
+/// The only valid environment for the next block on top of `s` (base fee derived from
+/// the parent record). For block producers/templates and tests.
+pub fn next_env<S: StateView>(
+    s: &S,
+    params: &ChainParams,
+    genesis_id: Hash32,
+    timestamp: u64,
+    miner: Address,
+) -> Result<BlockEnv, BlockError> {
+    let parent = load_parent(s)?;
+    Ok(BlockEnv {
+        chain_id: params.chain_id,
+        genesis_id,
+        height: parent.height.checked_add(1).ok_or(BlockError::Overflow)?,
+        timestamp,
+        base_fee: try_next_base_fee(params, parent.base_fee, parent.gas_used)
+            .ok_or(BlockError::Overflow)?,
+        miner,
+        vault_warmup_blocks: params.vault_warmup_blocks,
+        vault_unbonding_blocks: params.vault_unbonding_blocks,
+    })
+}
+
+impl BlockEnv {
+    /// Environment for executing `header` on top of `parent` (both already checked by
+    /// `bbc_consensus::validate_header`). Re-checks the fields execution depends on:
+    /// chain id, height and parent link, gas limit, and
+    /// `header.base_fee == next_base_fee(parent.base_fee, parent.gas_used)` (M-3).
+    pub fn from_header(
+        params: &ChainParams,
+        genesis_id: Hash32,
+        parent: &BlockHeader,
+        header: &BlockHeader,
+        miner: Address,
+    ) -> Result<BlockEnv, BlockError> {
+        if header.chain_id != params.chain_id || parent.chain_id != params.chain_id {
+            return Err(BlockError::WrongChain);
+        }
+        if Some(header.height) != parent.height.checked_add(1) || header.prev_id != parent.id() {
+            return Err(BlockError::HeaderMismatch("height or parent link"));
+        }
+        if header.gas_limit != params.block_gas_limit {
+            return Err(BlockError::HeaderMismatch("gas limit"));
+        }
+        let expected = try_next_base_fee(params, parent.base_fee, parent.gas_used)
+            .ok_or(BlockError::Overflow)?;
+        if header.base_fee != expected {
+            return Err(BlockError::BaseFeeMismatch {
+                expected,
+                got: header.base_fee,
+            });
+        }
+        Ok(BlockEnv {
+            chain_id: params.chain_id,
+            genesis_id,
+            height: header.height,
+            timestamp: header.timestamp,
+            base_fee: header.base_fee,
+            miner,
+            vault_warmup_blocks: params.vault_warmup_blocks,
+            vault_unbonding_blocks: params.vault_unbonding_blocks,
+        })
+    }
+}
+
+/// The header must commit to exactly what execution produced: gas used, receipts root
+/// and post-state root.
+pub fn check_header_commitments(
+    out: &BlockOutcome,
+    header: &BlockHeader,
+) -> Result<(), BlockError> {
+    if header.gas_used != out.gas_used {
+        return Err(BlockError::HeaderMismatch("gas used"));
+    }
+    if header.receipts_root != out.receipts_root {
+        return Err(BlockError::HeaderMismatch("receipts root"));
+    }
+    if header.state_root != out.state_root {
+        return Err(BlockError::HeaderMismatch("state root"));
+    }
+    Ok(())
+}
 
 /// Everything a valid block produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +240,28 @@ pub enum BlockError {
     /// Vault hook failed (out-of-order height, bad record, overflow).
     #[error("vault: {0}")]
     Vault(#[from] VaultError),
+    /// The parent record is missing or invalid.
+    #[error("missing or invalid parent record")]
+    BadParentRecord,
+    /// `env.base_fee` (or the header's) is not derived from the parent (review M-3).
+    #[error("base fee {got} != parent-derived {expected}")]
+    BaseFeeMismatch {
+        /// `next_base_fee(parent.base_fee, parent.gas_used)`.
+        expected: u128,
+        /// Supplied.
+        got: u128,
+    },
+    /// `env.height` is not the parent record's height + 1.
+    #[error("height {got} does not follow parent {parent}")]
+    HeightMismatch {
+        /// Parent record height.
+        parent: u64,
+        /// Supplied.
+        got: u64,
+    },
+    /// Environment or header disagrees with the chain or with execution.
+    #[error("header/env mismatch: {0}")]
+    HeaderMismatch(&'static str),
     /// Arithmetic overflow (fail closed).
     #[error("overflow")]
     Overflow,
@@ -145,6 +316,8 @@ pub fn receipt_leaf(r: &Receipt) -> Hash32 {
             &r.base_fee_to_miner_pool.to_le_bytes(),
             &r.base_fee_to_vault.to_le_bytes(),
             &r.tip.to_le_bytes(),
+            &r.storage_deposit_charged.to_le_bytes(),
+            &r.storage_deposit_refunded.to_le_bytes(),
             &[has_c],
             &c,
             &n_events.to_le_bytes(),
@@ -201,6 +374,29 @@ fn apply_block_inner<S: StateWrite>(
     if is_reserved_address(&env.miner) {
         return Err(BlockError::ReservedMiner);
     }
+    // (0) M-3: the env must be the one derived from the parent record and the params.
+    let parent_rec = load_parent(j)?;
+    if Some(env.height) != parent_rec.height.checked_add(1) {
+        return Err(BlockError::HeightMismatch {
+            parent: parent_rec.height,
+            got: env.height,
+        });
+    }
+    let expected = try_next_base_fee(params, parent_rec.base_fee, parent_rec.gas_used)
+        .ok_or(BlockError::Overflow)?;
+    if env.base_fee != expected {
+        return Err(BlockError::BaseFeeMismatch {
+            expected,
+            got: env.base_fee,
+        });
+    }
+    if env.vault_warmup_blocks != params.vault_warmup_blocks
+        || env.vault_unbonding_blocks != params.vault_unbonding_blocks
+    {
+        return Err(BlockError::HeaderMismatch(
+            "vault delays differ from chain params",
+        ));
+    }
     // (1) parent pool state, validated against the pool account.
     let parent = load_pool(j)?;
     check_pool(j, &parent)?;
@@ -250,6 +446,15 @@ fn apply_block_inner<S: StateWrite>(
     credit(j, vault_address(), tips_unclaimed)?;
     check_pool(j, &child)?;
     save_pool(j, &child);
+    save_parent(
+        j,
+        &ParentRecord {
+            height: env.height,
+            base_fee: env.base_fee,
+            gas_used,
+            timestamp: env.timestamp,
+        },
+    );
     vault::on_block(j, settlement.vault_inflow, env.height)?;
 
     let leaves: Vec<Hash32> = receipts.iter().map(receipt_leaf).collect();

@@ -20,10 +20,7 @@
 //!   overflow bound (`bbc_consensus::vault`) holds.
 
 use crate::codec::{Rd, put_u64, put_u128, put_u256};
-use bbc_consensus::vault::{
-    MIN_STAKE, UNBONDING_BLOCKS, VaultAcc, WARMUP_BLOCKS, entitlement_scaled, pending,
-    vault_address,
-};
+use bbc_consensus::vault::{MIN_STAKE, VaultAcc, entitlement_scaled, pending, vault_address};
 use bbc_state::{StateView, StateWrite};
 use bbc_types::{Address, Amount, U256};
 
@@ -43,8 +40,11 @@ const KEY_STATE: &[u8] = b"state";
 const POS_PREFIX: &[u8] = b"pos/";
 const QUEUE_PREFIX: &[u8] = b"warm/";
 
-/// Vault failures. In a transaction they make it invalid (state unchanged); in
-/// [`on_block`] they reject the block.
+/// Vault failures. In [`on_block`] they reject the block. In a transaction (review L-1):
+/// **stateless** errors (malformed arguments, unknown method, stake below `MIN_STAKE`;
+/// see [`check_static`]) and integrity errors (`BadState`, `Overflow`) make it invalid;
+/// **state-dependent** errors ([`VaultError::is_state_dependent`]) make it an included,
+/// fee-paying failed transaction whose vault effects are rolled back.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VaultError {
     /// Stake below `MIN_STAKE`.
@@ -88,6 +88,46 @@ pub enum VaultError {
     /// Arithmetic overflow (fail closed).
     #[error("overflow")]
     Overflow,
+}
+
+impl VaultError {
+    /// Errors that depend on the sender's current position or balance (nothing to claim,
+    /// unbonding not matured, ...): the tx is included as failed and pays its fee.
+    pub fn is_state_dependent(&self) -> bool {
+        matches!(
+            self,
+            VaultError::DustRemainder
+                | VaultError::NotEnoughStake
+                | VaultError::InsufficientFunds
+                | VaultError::NothingToWithdraw
+                | VaultError::NotMatured
+                | VaultError::NothingToClaim
+        )
+    }
+}
+
+/// Checks that need no state: method id, argument shape, `MIN_STAKE`. A tx failing these
+/// is invalid (never included).
+pub fn check_static(method: u32, args: &[u8]) -> Result<(), VaultError> {
+    match method {
+        methods::STAKE => {
+            if amount_arg(args)? < MIN_STAKE {
+                return Err(VaultError::BelowMinStake);
+            }
+        }
+        methods::UNSTAKE => {
+            if amount_arg(args)? == 0 {
+                return Err(VaultError::BadArgs);
+            }
+        }
+        methods::WITHDRAW | methods::CLAIM => {
+            if !args.is_empty() {
+                return Err(VaultError::BadArgs);
+            }
+        }
+        _ => return Err(VaultError::UnknownMethod),
+    }
+    Ok(())
 }
 
 /// Global vault record: the accumulator plus the height of the last `on_block`.
@@ -249,14 +289,23 @@ fn amount_arg(args: &[u8]) -> Result<u128, VaultError> {
     Ok(u128::from_le_bytes(a))
 }
 
-/// Execute one vault method for `who` (the transaction sender) at `height`.
+/// Execute one vault method for `who` (the transaction sender) at `height`, with the
+/// chain's warm-up and unbonding delays (`ChainParams::vault_*_blocks`, review L-2).
+///
+/// A new stake starts warming until `height + warmup_blocks`; a **top-up restarts** the
+/// warm-up of everything still warming. An unstake moves effective stake to unbonding
+/// until `height + unbonding_blocks`; a **second unstake restarts the unbonding** of
+/// everything already unbonding (review L-3; self-inflicted, documented in SPEC §4.8.1).
 pub fn call<S: StateWrite>(
     s: &mut S,
     who: &Address,
     method: u32,
     args: &[u8],
     height: u64,
+    warmup_blocks: u64,
+    unbonding_blocks: u64,
 ) -> Result<(), VaultError> {
+    check_static(method, args)?;
     let vault = vault_address();
     let mut st = load_state(s)?;
     let mut pos = load_position(s, who)?;
@@ -268,7 +317,7 @@ pub fn call<S: StateWrite>(
             }
             move_native(s, who, &vault, amount, VaultError::InsufficientFunds)?;
             let warm_at = height
-                .checked_add(WARMUP_BLOCKS)
+                .checked_add(warmup_blocks)
                 .ok_or(VaultError::Overflow)?;
             pos.warming = pos
                 .warming
@@ -307,7 +356,7 @@ pub fn call<S: StateWrite>(
                 .checked_add(amount)
                 .ok_or(VaultError::Overflow)?;
             pos.unbond_at = height
-                .checked_add(UNBONDING_BLOCKS)
+                .checked_add(unbonding_blocks)
                 .ok_or(VaultError::Overflow)?;
             save_state(s, &st);
         }

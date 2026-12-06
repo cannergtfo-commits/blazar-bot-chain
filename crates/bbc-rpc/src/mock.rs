@@ -71,6 +71,8 @@ pub fn receipt_status(s: &TxStatus) -> &'static str {
         TxStatus::Failed(ExecFailure::Revert(_)) => "reverted",
         TxStatus::Failed(ExecFailure::OutOfGas) => "out_of_gas",
         TxStatus::Failed(ExecFailure::Failed(_)) => "failed",
+        TxStatus::Failed(ExecFailure::StorageDepositLimit) => "storage_deposit_limit",
+        TxStatus::Failed(ExecFailure::Vault(_)) => "vault_failed",
     }
 }
 
@@ -195,6 +197,8 @@ impl MockBackend {
                 .saturating_add(self.params.target_block_time_secs),
             base_fee: next_base_fee(&self.params, head.base_fee, head.gas_used),
             miner: Address([0; 32]),
+            vault_warmup_blocks: self.params.vault_warmup_blocks,
+            vault_unbonding_blocks: self.params.vault_unbonding_blocks,
         }
     }
 
