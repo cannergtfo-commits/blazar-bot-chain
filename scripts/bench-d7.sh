@@ -77,5 +77,5 @@ rows = [json.loads(l) for l in open(sys.argv[1])]
 for r in rows:
     if r.get("event") == "d7_run" and "result" in r:
         b = r["result"]
-        print(f'{r["set"]:>14} h={b.get("height")}: {b.get("hashrate", 0):14,.1f} H/s  setup {b.get("setup_seconds", 0):6.1f}s  [{b.get("device")}]')
+        print(f'{r["set"]:>14} h={b.get("height")}: {b.get("hashrate", 0):14,.1f} H/s  setup {b.get("setup_seconds", 0):6.1f}s  period switch {b.get("period_switch_seconds") or 0:6.2f}s  [{b.get("device")}]')
 PY

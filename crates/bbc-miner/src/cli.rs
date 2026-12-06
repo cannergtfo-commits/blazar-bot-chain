@@ -556,6 +556,22 @@ fn bench(args: &[String], out: Out) -> Result<i32, MinerError> {
     let hashes = stats.hashes().saturating_sub(base);
     #[allow(clippy::cast_precision_loss)]
     let rate = hashes as f64 / el.max(1e-9);
+    // Period switch: the next ProgPoW period in the same epoch needs a fresh kernel
+    // (GPU: NVRTC / OpenCL compile) but no DAG rebuild. Measured after the hashing
+    // window so it does not disturb it; a tiny search forces the recompile.
+    let period_switch_seconds = if algo == "progpow" {
+        let next = height.saturating_add(params.progpow.period_length.max(1));
+        let job2 = Job {
+            height: next,
+            ..job
+        };
+        let switch_stats = Stats::default();
+        let c0 = Instant::now();
+        eng.search(&job2, 0, eng.threads(), &switch_stats)?;
+        Some(c0.elapsed().as_secs_f64())
+    } else {
+        None
+    };
     out.emit(&Event::Bench {
         algo: algo_name(&params).into(),
         backend: backend_name(backend).into(),
@@ -567,6 +583,7 @@ fn bench(args: &[String], out: Out) -> Result<i32, MinerError> {
         hashes,
         seconds: el,
         hashrate: rate,
+        period_switch_seconds,
     });
     Ok(exit::OK)
 }

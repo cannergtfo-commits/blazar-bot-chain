@@ -34,7 +34,7 @@ foreach ($name in $sets.Keys) {
     $row = @{ event = "d7_run"; set = $name; spec = $sets[$name]; result = ($line | ConvertFrom-Json) }
     ($row | ConvertTo-Json -Compress -Depth 4) | Out-File -Append -Encoding utf8 $Out
     $r = $row.result
-    Write-Host ("{0,14} h={1}: {2,14:N1} H/s  setup {3,6:N1}s  [{4}]" -f $name, $height, $r.hashrate, $r.setup_seconds, $r.device)
+    Write-Host ("{0,14} h={1}: {2,14:N1} H/s  setup {3,6:N1}s  period switch {4,6:N2}s  [{5}]" -f $name, $height, $r.hashrate, $r.setup_seconds, $r.period_switch_seconds, $r.device)
   }
 }
 Write-Host "wrote $Out"

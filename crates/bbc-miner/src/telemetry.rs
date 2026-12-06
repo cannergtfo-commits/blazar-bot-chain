@@ -124,6 +124,10 @@ pub enum Event {
         seconds: f64,
         /// Hashes per second.
         hashrate: f64,
+        /// Seconds to switch to the next ProgPoW period in the same epoch (kernel
+        /// recompile + one tiny search, no DAG rebuild); `None` for non-ProgPoW algos.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        period_switch_seconds: Option<f64>,
     },
     /// One self-test check.
     Check(Check),

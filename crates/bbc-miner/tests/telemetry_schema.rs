@@ -81,6 +81,7 @@ fn all_events() -> Vec<Event> {
             hashes: 1,
             seconds: 1.0,
             hashrate: 1.0,
+            period_switch_seconds: Some(0.5),
         },
         Event::Check(Check {
             name: "a".into(),

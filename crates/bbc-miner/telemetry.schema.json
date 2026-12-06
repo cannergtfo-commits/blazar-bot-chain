@@ -75,7 +75,8 @@
         "algo": { "enum": ["progpow-0.9.4-bbc", "dev-sha3"] }, "backend": { "enum": ["cpu", "cuda", "opencl"] }, "device": { "type": "string" },
         "threads": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 0 }, "params": { "type": "string" },
         "setup_seconds": { "type": "number", "minimum": 0 }, "hashes": { "type": "integer", "minimum": 0 },
-        "seconds": { "type": "number", "minimum": 0 }, "hashrate": { "type": "number", "minimum": 0 }
+        "seconds": { "type": "number", "minimum": 0 }, "hashrate": { "type": "number", "minimum": 0 },
+        "period_switch_seconds": { "type": "number", "minimum": 0 }
       }
     },
     {
