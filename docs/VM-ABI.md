@@ -114,4 +114,4 @@ the journaled reference implementation used by tests.
 * `contracts/` (separate wasm32 workspace): `bbc-contract-env` binds `Host` to the imports
   (the **only** guest `unsafe`, in `mod ffi` and the `export!` macro's `no_mangle`), and
   examples `token`, `nft`, `game`. `scripts/build-contracts.sh` builds them reproducibly
-  for `wasm32v1-none`; `--check` verifies the committed fixtures in `crates/bbc-vm/tests/fixtures`.
+  for `wasm32v1-none`; `--check` verifies the committed fixtures in `crates/bbc-vm/tests/fixtures`. The build pins rustc `-C metadata` and remaps paths so the fixture bytes do not depend on checkout path, user, or `CARGO_HOME`.
