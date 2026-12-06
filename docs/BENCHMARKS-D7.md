@@ -90,7 +90,9 @@ you want a steady-state number: rerun with `-Seconds 120`).
 ### RTX 2070 Super (Turing, 8 GB, driver 610.88, Windows, NVRTC 12.9 wheel), 2026-12-06
 
 Gate: `kernel_vs_verifier` PASS on CUDA and on OpenCL (10,016 random triples each, 0
-mismatches). Sweep: 30 s per run, mean of heights 0 and 4 (raw JSON lines in
+mismatches). Same PC, AMD side: the OpenCL kernel also passes on the Ryzen 7 5700G's Vega
+iGPU (`gfx90c`, `BBC_GPU_DEVICE=1`, 10,016 triples, 0 mismatches), a first check of AMD's
+OpenCL compiler (iGPU hashrate not benchmarked: shared system memory, not a D7 data point). Sweep: 30 s per run, mean of heights 0 and 4 (raw JSON lines in
 `docs/bench-results/d7-rtx2070s-*.jsonl`). Run-to-run spread is about 1-3%, so differences
 under ~3% are within noise for a single card.
 

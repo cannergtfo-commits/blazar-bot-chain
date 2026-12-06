@@ -53,8 +53,10 @@ bbc-miner bench --backend cuda --seconds 30
 parameters and checked on the CPU (emulator, host-compiled C, libclang syntax check).
 On real hardware, both kernels pass the kernel-vs-verifier test (10,016 random triples,
 0 mismatches each) on an **NVIDIA RTX 2070 Super** (Turing, driver 610.88, CUDA via NVRTC 12
-and NVIDIA OpenCL), 2026-12-06. **AMD has not been tested yet.** Before any testnet miner
-release the test must also pass on AMD (OpenCL) and more NVIDIA generations:
+and NVIDIA OpenCL), and the OpenCL kernel also passes on an **AMD Radeon Vega iGPU**
+(`gfx90c`, Ryzen 7 5700G, AMD's OpenCL compiler), 2026-12-06. Discrete AMD cards (RDNA2/3)
+are not tested yet. Before any testnet miner release the test must also pass on a discrete
+AMD card and more NVIDIA generations:
 
 ```sh
 BBC_REQUIRE_GPU=1 cargo test --release -p bbc-miner-gpu --features cuda \
