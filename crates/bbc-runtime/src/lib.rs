@@ -1,44 +1,70 @@
 //! # bbc-runtime
 //!
-//! Applies transactions to state. Phase 1 implements the complete path for native
-//! `Transfer` and `RotateKey` (authorization, replay protection, fees, burn, tip) so the
-//! security-critical skeleton is testable now; contract and native-module actions return
-//! `Unsupported` until tracks T5 (VM) and T5b (native modules) land.
+//! Applies transactions and blocks to state (track T4).
 //!
-//! Invariant (tested): for every applied tx,
-//! `total_native_before == total_native_after + burned`.
+//! * [`apply_tx`]: authorization, replay protection, fees, and the action: native
+//!   `Transfer`, `RotateKey` (with the new key's proof of possession), contract
+//!   `DeployContract`/`CallContract` on the wasmi VM with storage deposits, and the
+//!   holder-vault native module ([`vault`]). Native modules 1-4 return `Unsupported`.
+//! * [`block::apply_block`]: executes a block's transactions, settles the coinbase through
+//!   `MinerPool::settle` (the only settlement entry point), runs the vault `on_block`
+//!   exactly once, and keeps the miner-pool record equal to the pool account.
 //!
-//! `burned` is a Phase-1 placeholder: the base fee is debited here and not yet credited
-//! anywhere. T4 replaces it with the per-tx split (`bbc_consensus::coinbase::BlockFees`):
-//! miner half to the keyless miner pool, vault half to the holder vault (SPEC §4.8).
+//! **Fees (SPEC §4.8; nothing is burned).** Per transaction, `base = gas_used ·
+//! base_fee` is split by `split_base_fee`: the miner half (`floor(base/2)`) is credited to
+//! the keyless miner pool account and the vault half to the keyless vault account,
+//! immediately and exactly as the receipt reports (R-81-L1, T4-2). The **tip** is debited
+//! from the sender and paid **only through the coinbase** (T4-1): `apply_tx` never
+//! credits the block's miner; the block's coinbase may claim `subsidy + pool release +
+//! tips`, and unclaimed tips go to the vault. So for every applied transaction
+//! `total_native_before == total_native_after + tip`, and for every block
+//! `total_native_after == total_native_before + minted` with `minted <= subsidy`.
 //!
-//! The miner pool address (`bbc_consensus::miner_pool::miner_pool_address`) is keyless and
-//! reserved: a transaction may not be sent from it, transfer to it, or name it as the
-//! block's miner, so only the consensus release can move pool funds (R-FE-M2).
+//! **Reserved addresses (T4-3).** The miner pool and the vault are keyless. A transaction
+//! may not be sent from them, transfer to them, call them, or name one as the block's
+//! miner; contract transfers and call values to or from them fail; the coinbase may not
+//! pay them; genesis may not allocate to them; a derived contract address may not equal
+//! them. Only the pool release and the vault module move their funds.
 
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
-use bbc_consensus::fees::effective_tip;
-use bbc_consensus::miner_pool::is_reserved_address;
+pub mod block;
+mod codec;
+pub mod genesis;
+pub mod host;
+pub mod vault;
+
+use bbc_consensus::fees::{effective_tip, split_base_fee};
+use bbc_consensus::miner_pool::{is_reserved_address, miner_pool_address};
+use bbc_consensus::vault::vault_address;
+use bbc_crypto::hash::{tagged_hash, tags};
+use bbc_crypto::keys::{AccountKey, PublicKey};
 use bbc_crypto::sig::SigScheme;
-use bbc_state::StateWrite;
+use bbc_state::{Journaled, StateView, StateWrite};
 use bbc_types::encode::Canonical;
 use bbc_types::tx::{AuthError, MAX_TX_BYTES};
 use bbc_types::{Action, Address, Amount, Hash32, SignedTx};
+use bbc_vm::{CallContext, CallRequest, GasMeter, Vm, VmError, VmLimits, WasmiVm};
+
+pub use block::{BlockError, BlockOutcome, apply_block};
+pub use host::Event;
 
 /// Native module ids (consensus-critical).
 pub mod modules {
-    /// Fungible tokens (BBC-20 equivalent, protocol-native).
+    /// Fungible tokens (BBC-20 equivalent, protocol-native). Not implemented yet.
     pub const TOKENS: u32 = 1;
-    /// NFTs / multi-tokens (BBC-721 / BBC-1155 equivalent).
+    /// NFTs / multi-tokens (BBC-721 / BBC-1155 equivalent). Not implemented yet.
     pub const NFTS: u32 = 2;
-    /// Game/session payment channels.
+    /// Game/session payment channels. Not implemented yet.
     pub const CHANNELS: u32 = 3;
-    /// Agents registry (self-asserted agent profiles; untrusted metadata).
+    /// Agents registry (self-asserted agent profiles; untrusted metadata). Not yet.
     pub const AGENTS: u32 = 4;
+    /// Holder-staking vault ([`crate::vault`]). Transactions only; not callable from
+    /// contracts.
+    pub const VAULT: u32 = 5;
 }
 
-/// Gas schedule (Phase-1 proposal; tuned by benchmarks in T4/T5).
+/// Gas schedule (Phase-1 proposal; tuned by benchmarks on the real backend).
 pub mod gas {
     /// Base cost of any transaction.
     pub const TX_BASE: u64 = 21_000;
@@ -48,6 +74,42 @@ pub mod gas {
     pub const SIG_VERIFY: u64 = 30_000;
     /// Key registration / rotation (state growth of ~2 KB).
     pub const KEY_WRITE: u64 = 40_000;
+    /// Extra signature verification for a rotation's proof of possession.
+    pub const ROTATION_POP: u64 = SIG_VERIFY;
+    /// One vault operation (a few fixed-size protocol records).
+    pub const VAULT_OP: u64 = 40_000;
+    /// Contract deploy: account creation and code store.
+    pub const DEPLOY_BASE: u64 = 32_000;
+    /// Per byte of deployed code (permanent write; on top of `PER_BYTE` and validation).
+    pub const DEPLOY_PER_BYTE: u64 = 40;
+}
+
+/// Storage deposits (SPEC §7.1, R-B1-L1). State growth is paid for by locking BBC, not
+/// rent: nothing is evicted, freeing bytes refunds the deposit, and total state is
+/// bounded by locked supply (at most `SUPPLY_CAP / PER_BYTE` ≈ 2.1 TB even if every BBC
+/// were locked). Values are a PROPOSAL pending real-backend benchmarks.
+pub mod deposit {
+    /// Base units locked per byte: 10^13 = 0.00001 BBC (1 BBC per 100 KB).
+    pub const PER_BYTE: u128 = 10_000_000_000_000;
+    /// Bytes charged per storage slot on top of key + value (index/trie overhead).
+    pub const SLOT_OVERHEAD: u64 = 64;
+    /// Bytes charged per deployed contract on top of its code (account record).
+    pub const ACCOUNT_OVERHEAD: u64 = 128;
+
+    /// Charged bytes of a slot with a `key_len`-byte key and `value_len`-byte value.
+    pub fn slot_bytes(key_len: usize, value_len: usize) -> Option<u128> {
+        u128::from(SLOT_OVERHEAD)
+            .checked_add(u128::try_from(key_len).ok()?)?
+            .checked_add(u128::try_from(value_len).ok()?)
+    }
+    /// Charged bytes of a contract with `code_len` bytes of code.
+    pub fn contract_bytes(code_len: usize) -> Option<u128> {
+        u128::from(ACCOUNT_OVERHEAD).checked_add(u128::try_from(code_len).ok()?)
+    }
+    /// Deposit for `bytes` charged bytes.
+    pub fn for_bytes(bytes: u128) -> Option<u128> {
+        bytes.checked_mul(PER_BYTE)
+    }
 }
 
 /// Block-level environment for execution.
@@ -59,23 +121,58 @@ pub struct BlockEnv {
     pub genesis_id: Hash32,
     /// Height of the block being built.
     pub height: u64,
+    /// Header timestamp (seconds), visible to contracts.
+    pub timestamp: u64,
     /// Base fee of the block.
     pub base_fee: u128,
     /// Miner reward address.
     pub miner: Address,
 }
 
-/// Outcome of a successfully applied transaction.
+/// Why an included transaction's action failed (its fee is still charged and its nonce
+/// still advances; the action's writes are rolled back).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecFailure {
+    /// The contract reverted (with its revert data).
+    Revert(Vec<u8>),
+    /// Out of gas.
+    OutOfGas,
+    /// Trap, invalid module, bad entry, limits, insufficient funds or any other VM error.
+    Failed(String),
+}
+
+/// Outcome of an included transaction's action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxStatus {
+    /// The action took effect.
+    Success,
+    /// The action failed and was rolled back; fees were charged.
+    Failed(ExecFailure),
+}
+
+/// Outcome of an included transaction. Every amount here is exactly what moved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     /// Transaction id.
     pub txid: Hash32,
+    /// Success or failure of the action.
+    pub status: TxStatus,
     /// Gas used.
     pub gas_used: u64,
-    /// Base fee burned (base units).
-    pub burned: u128,
-    /// Tip paid to the miner (base units).
+    /// `gas_used · base_fee`, debited from the sender.
+    pub base_fee: u128,
+    /// Miner half of `base_fee` (`floor(base_fee / 2)`), credited to the keyless miner
+    /// pool and released to future miners over ~2,880 blocks.
+    pub base_fee_to_miner_pool: u128,
+    /// Vault half of `base_fee` (the remainder), credited to the holder vault.
+    pub base_fee_to_vault: u128,
+    /// `gas_used · effective_tip`, debited from the sender and claimable only by this
+    /// block's coinbase (unclaimed tips go to the vault).
     pub tip: u128,
+    /// Address of a successfully deployed contract.
+    pub contract_address: Option<Address>,
+    /// Events emitted by contracts (empty on failure).
+    pub events: Vec<Event>,
 }
 
 /// Reasons a transaction is invalid (it cannot be included in a block).
@@ -104,13 +201,13 @@ pub enum TxError {
     /// Witness key does not hash to the sender, or key sent when already registered.
     #[error("key mismatch")]
     KeyMismatch,
-    /// Signature / scheme failure.
+    /// Signature / scheme failure (including a bad rotation proof of possession).
     #[error("auth: {0}")]
     Auth(#[from] AuthError),
     /// `max_fee_per_gas` below the block base fee.
     #[error("fee below base fee")]
     FeeTooLow,
-    /// Gas limit below intrinsic gas.
+    /// Gas limit below intrinsic gas (or below a fixed-cost action).
     #[error("gas limit too low")]
     GasLimitTooLow,
     /// Balance cannot cover max fee + value.
@@ -119,13 +216,25 @@ pub enum TxError {
     /// Arithmetic overflow (should be unreachable with capped supply; fail closed).
     #[error("overflow")]
     Overflow,
-    /// Action not supported yet.
+    /// Action not supported yet (native modules 1-4).
     #[error("unsupported action")]
     Unsupported,
-    /// Sender, recipient or block miner is a protocol-reserved keyless address (the miner
-    /// pool). Only the consensus release may move those funds.
+    /// Sender, recipient, call target or block miner is a protocol-reserved keyless
+    /// address (miner pool or vault). Only consensus may move those funds.
     #[error("reserved protocol address")]
     ReservedAddress,
+    /// `CallContract` target has no code.
+    #[error("no contract at target")]
+    NoContract,
+    /// `CallContract` entry is not valid UTF-8.
+    #[error("bad entry point")]
+    BadEntry,
+    /// Vault module rejected the operation.
+    #[error("vault: {0}")]
+    Vault(#[from] vault::VaultError),
+    /// The state is inconsistent (a protocol invariant failed); fail closed.
+    #[error("internal state error")]
+    Internal,
 }
 
 /// Gas charged before execution.
@@ -138,12 +247,62 @@ pub fn intrinsic_gas(tx: &SignedTx, encoded_len: usize) -> Result<u64, TxError> 
     if tx.witness.public_key.is_some() || matches!(tx.body.action, Action::RotateKey { .. }) {
         g = g.checked_add(gas::KEY_WRITE).ok_or(TxError::Overflow)?;
     }
+    if matches!(tx.body.action, Action::RotateKey { .. }) {
+        g = g.checked_add(gas::ROTATION_POP).ok_or(TxError::Overflow)?;
+    }
     Ok(g)
+}
+
+/// `H("BBC/v1/contract-address", deployer ‖ salt ‖ code_hash)` (SPEC §5.6). Its own
+/// domain tag, so it can never equal an account address or a reserved address (and the
+/// runtime re-checks).
+pub fn contract_address(deployer: &Address, salt: &[u8; 32], code_hash: &Hash32) -> Address {
+    Address(tagged_hash(tags::CONTRACT_ADDRESS, &[&deployer.0, salt, &code_hash.0]).0)
+}
+
+fn credit<S: StateWrite>(s: &mut S, a: Address, amount: u128) -> Result<(), TxError> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let mut acct = s.account(&a);
+    acct.balance = acct
+        .balance
+        .checked_add(Amount(amount))
+        .ok_or(TxError::Overflow)?;
+    s.set_account(a, acct);
+    Ok(())
+}
+
+fn debit<S: StateWrite>(s: &mut S, a: Address, amount: u128) -> Result<(), TxError> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let mut acct = s.account(&a);
+    acct.balance = acct
+        .balance
+        .checked_sub(Amount(amount))
+        .ok_or(TxError::InsufficientFunds)?;
+    s.set_account(a, acct);
+    Ok(())
 }
 
 /// Validate and apply one transaction. On `Err`, state is unchanged.
 pub fn apply_tx<S: StateWrite>(
     state: &mut S,
+    env: &BlockEnv,
+    tx: &SignedTx,
+) -> Result<Receipt, TxError> {
+    let mut j = Journaled::new(state);
+    let mark = j.checkpoint();
+    let r = apply_tx_inner(&mut j, env, tx);
+    if r.is_err() {
+        j.rollback(mark);
+    }
+    r
+}
+
+fn apply_tx_inner<S: StateWrite>(
+    j: &mut Journaled<'_, S>,
     env: &BlockEnv,
     tx: &SignedTx,
 ) -> Result<Receipt, TxError> {
@@ -155,10 +314,13 @@ pub fn apply_tx<S: StateWrite>(
     if is_reserved_address(&body.sender) || is_reserved_address(&env.miner) {
         return Err(TxError::ReservedAddress);
     }
-    if let Action::Transfer { to, .. } = &body.action
-        && is_reserved_address(to)
-    {
-        return Err(TxError::ReservedAddress);
+    match &body.action {
+        Action::Transfer { to, .. } | Action::CallContract { contract: to, .. }
+            if is_reserved_address(to) =>
+        {
+            return Err(TxError::ReservedAddress);
+        }
+        _ => {}
     }
     if body.chain_id != env.chain_id {
         return Err(TxError::WrongChain);
@@ -166,7 +328,7 @@ pub fn apply_tx<S: StateWrite>(
     if env.height > body.valid_until {
         return Err(TxError::Expired);
     }
-    let mut sender = state.account(&body.sender);
+    let mut sender = j.account(&body.sender);
     if body.nonce != sender.nonce {
         return Err(TxError::BadNonce {
             expected: sender.nonce,
@@ -176,7 +338,6 @@ pub fn apply_tx<S: StateWrite>(
 
     // --- authorization ---
     let scheme = SigScheme::from_id(tx.witness.scheme).map_err(AuthError::from)?;
-    let mut register_key = None;
     match (&sender.auth_key, &tx.witness.public_key) {
         (Some((s, pk)), None) => {
             let stored = SigScheme::from_id(*s).map_err(AuthError::from)?;
@@ -188,7 +349,7 @@ pub fn apply_tx<S: StateWrite>(
                 return Err(TxError::KeyMismatch);
             }
             tx.verify_with_key(env.chain_id, &env.genesis_id, scheme, pk)?;
-            register_key = Some((scheme.id(), pk.clone()));
+            sender.auth_key = Some((scheme.id(), pk.clone()));
         }
         (None, None) => return Err(TxError::MissingKey),
     }
@@ -200,6 +361,10 @@ pub fn apply_tx<S: StateWrite>(
         body.max_priority_fee_per_gas,
     )
     .ok_or(TxError::FeeTooLow)?;
+    let price = env
+        .base_fee
+        .checked_add(tip_per_gas)
+        .ok_or(TxError::Overflow)?;
     let intrinsic = intrinsic_gas(tx, encoded_len)?;
     if body.gas_limit < intrinsic {
         return Err(TxError::GasLimitTooLow);
@@ -208,402 +373,267 @@ pub fn apply_tx<S: StateWrite>(
         .checked_mul(body.max_fee_per_gas)
         .ok_or(TxError::Overflow)?;
     let value = match &body.action {
-        Action::Transfer { amount, .. } => *amount,
-        Action::RotateKey { .. } => Amount::ZERO,
-        _ => return Err(TxError::Unsupported),
+        Action::Transfer { amount, .. } | Action::CallContract { value: amount, .. } => *amount,
+        _ => Amount::ZERO,
     };
     let needed = max_fee.checked_add(value.0).ok_or(TxError::Overflow)?;
     if sender.balance.0 < needed {
         return Err(TxError::InsufficientFunds);
     }
 
-    // --- execute (all checks passed; from here on only infallible-by-construction math) ---
-    let gas_used = intrinsic;
-    let burned = u128::from(gas_used)
+    // --- key rotation (authorized by the current key above + the new key's PoP) ---
+    if let Action::RotateKey {
+        scheme: new_s,
+        public_key,
+        pop,
+    } = &body.action
+    {
+        let (cur_s, cur_pk) = sender.auth_key.clone().ok_or(TxError::MissingKey)?;
+        let current = PublicKey::from_wire(cur_s, cur_pk).map_err(AuthError::from)?;
+        let new_key = PublicKey::from_wire(*new_s, public_key.clone()).map_err(AuthError::from)?;
+        let key = AccountKey::from_parts(body.sender, current, sender.key_epoch);
+        let rot = key.propose_rotation(new_key).map_err(AuthError::from)?;
+        rot.verify_pop(env.chain_id, &env.genesis_id, pop)
+            .map_err(AuthError::from)?;
+        sender.auth_key = Some((rot.new_key.scheme().id(), rot.new_key.as_bytes().to_vec()));
+        sender.key_epoch = rot.new_key_epoch;
+    }
+
+    // --- prepay the whole gas limit at the effective price; refund the rest below ---
+    let prepay = u128::from(body.gas_limit)
+        .checked_mul(price)
+        .ok_or(TxError::Overflow)?;
+    sender.nonce = sender.nonce.checked_add(1).ok_or(TxError::Overflow)?;
+    sender.balance = sender
+        .balance
+        .checked_sub(Amount(prepay))
+        .ok_or(TxError::InsufficientFunds)?;
+    j.set_account(body.sender, sender);
+
+    // --- execute the action ---
+    let exec_limit = body.gas_limit.saturating_sub(intrinsic);
+    let mut meter = GasMeter::new(exec_limit);
+    let exec_mark = j.checkpoint();
+    let mut contract_address_out = None;
+    let mut events = Vec::new();
+    let status = match &body.action {
+        Action::Transfer { to, amount } => {
+            debit(j, body.sender, amount.0)?;
+            credit(j, *to, amount.0)?;
+            TxStatus::Success
+        }
+        Action::RotateKey { .. } => TxStatus::Success,
+        Action::Native {
+            module,
+            method,
+            args,
+        } => {
+            if *module != modules::VAULT {
+                return Err(TxError::Unsupported);
+            }
+            meter
+                .charge(gas::VAULT_OP)
+                .map_err(|_| TxError::GasLimitTooLow)?;
+            vault::call(j, &body.sender, *method, args, env.height)?;
+            TxStatus::Success
+        }
+        Action::DeployContract {
+            code,
+            init_args,
+            salt,
+        } => {
+            let r = deploy(j, env, &body.sender, code, init_args, salt, &mut meter);
+            match r {
+                Ok((addr, ev)) => {
+                    contract_address_out = Some(addr);
+                    events = ev;
+                    TxStatus::Success
+                }
+                Err(e) => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(failure(e))
+                }
+            }
+        }
+        Action::CallContract {
+            contract,
+            value,
+            entry,
+            args,
+        } => {
+            let code_hash = j.account(contract).code_hash.ok_or(TxError::NoContract)?;
+            let entry = core::str::from_utf8(entry).map_err(|_| TxError::BadEntry)?;
+            let code = j.code(&code_hash).ok_or(TxError::Internal)?;
+            let r = call_contract(
+                j,
+                env,
+                &body.sender,
+                contract,
+                *value,
+                &code,
+                entry,
+                args,
+                &mut meter,
+            );
+            match r {
+                Ok(ev) => {
+                    events = ev;
+                    TxStatus::Success
+                }
+                Err(e) => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(failure(e))
+                }
+            }
+        }
+    };
+
+    // --- settle gas: refund the unused prepay, split the base fee, hold the tip ---
+    let gas_used = intrinsic
+        .checked_add(meter.used())
+        .ok_or(TxError::Overflow)?;
+    if gas_used > body.gas_limit {
+        return Err(TxError::Internal);
+    }
+    let refund = u128::from(body.gas_limit.saturating_sub(gas_used))
+        .checked_mul(price)
+        .ok_or(TxError::Overflow)?;
+    credit(j, body.sender, refund)?;
+    let base_fee = u128::from(gas_used)
         .checked_mul(env.base_fee)
         .ok_or(TxError::Overflow)?;
     let tip = u128::from(gas_used)
         .checked_mul(tip_per_gas)
         .ok_or(TxError::Overflow)?;
-    let fee = burned.checked_add(tip).ok_or(TxError::Overflow)?;
-
-    if let Some(k) = register_key {
-        sender.auth_key = Some(k);
-    }
-    if let Action::RotateKey {
-        scheme: new_s,
-        public_key,
-    } = &body.action
-    {
-        let s = SigScheme::from_id(*new_s).map_err(AuthError::from)?;
-        if !s.is_active() || public_key.len() != s.public_key_len() {
-            return Err(TxError::Auth(AuthError::SchemeMismatch));
-        }
-        sender.auth_key = Some((s.id(), public_key.clone()));
-    }
-    sender.nonce = sender.nonce.checked_add(1).ok_or(TxError::Overflow)?;
-    sender.balance = sender
-        .balance
-        .checked_sub(Amount(fee))
-        .and_then(|b| b.checked_sub(value))
-        .ok_or(TxError::InsufficientFunds)?;
-
-    // Compute every new balance before writing anything, so an overflow leaves state untouched.
-    let to = match &body.action {
-        Action::Transfer { to, .. } => Some(*to),
-        _ => None,
-    };
-    let mut writes: Vec<(Address, bbc_state::Account)> = vec![(body.sender, sender)];
-    for (addr, credit) in [(to, value), (Some(env.miner), Amount(tip))] {
-        let Some(addr) = addr else { continue };
-        if credit == Amount::ZERO {
-            continue;
-        }
-        let mut acct = match writes.iter().find(|(a, _)| *a == addr) {
-            Some((_, a)) => a.clone(),
-            None => state.account(&addr),
-        };
-        acct.balance = acct.balance.checked_add(credit).ok_or(TxError::Overflow)?;
-        writes.retain(|(a, _)| *a != addr);
-        writes.push((addr, acct));
-    }
-    for (a, acct) in writes {
-        state.set_account(a, acct);
-    }
+    let split = split_base_fee(base_fee);
+    credit(j, miner_pool_address(), split.miner)?;
+    credit(j, vault_address(), split.vault)?;
     Ok(Receipt {
         txid: body.txid(),
+        status,
         gas_used,
-        burned,
+        base_fee,
+        base_fee_to_miner_pool: split.miner,
+        base_fee_to_vault: split.vault,
         tip,
+        contract_address: contract_address_out,
+        events,
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bbc_crypto::sig::{contexts, signing::MlDsa65Keypair};
-    use bbc_state::{Account, MemoryState, StateView};
-    use bbc_types::{TxBody, Witness};
-
-    const CHAIN: u32 = 0xBBC0_0003;
-
-    fn env() -> BlockEnv {
-        BlockEnv {
-            chain_id: CHAIN,
-            genesis_id: Hash32([7; 32]),
-            height: 10,
-            base_fee: 100,
-            miner: Address([0xaa; 32]),
-        }
-    }
-
-    struct User {
-        kp: MlDsa65Keypair,
-        addr: Address,
-    }
-
-    fn user(seed: u8) -> User {
-        let kp = MlDsa65Keypair::from_seed(&[seed; 32]);
-        let addr = Address::from_public_key(SigScheme::MlDsa65, &kp.public_key());
-        User { kp, addr }
-    }
-
-    fn tx(u: &User, nonce: u64, action: Action, with_pk: bool) -> SignedTx {
-        let body = TxBody {
-            chain_id: CHAIN,
-            sender: u.addr,
-            nonce,
-            valid_until: 100,
-            gas_limit: 300_000,
-            max_fee_per_gas: 150,
-            max_priority_fee_per_gas: 10,
-            action,
-        };
-        let sig =
-            u.kp.sign_deterministic(
-                body.signing_message(&env().genesis_id).as_bytes(),
-                contexts::TX,
-            )
-            .unwrap();
-        SignedTx {
-            body,
-            witness: Witness {
-                scheme: 1,
-                public_key: with_pk.then(|| u.kp.public_key()),
-                signature: sig,
-            },
-        }
-    }
-
-    fn funded(u: &User) -> MemoryState {
-        let mut s = MemoryState::default();
-        s.set_account(
-            u.addr,
-            Account {
-                balance: Amount(10u128.pow(20)),
-                ..Default::default()
-            },
-        );
-        s
-    }
-
-    #[test]
-    fn transfer_conserves_supply_minus_burn() {
-        let a = user(1);
-        let mut s = funded(&a);
-        let before = s.total_native().unwrap();
-        let t = tx(
-            &a,
-            0,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1234),
-            },
-            true,
-        );
-        let r = apply_tx(&mut s, &env(), &t).unwrap();
-        assert_eq!(s.total_native().unwrap() + r.burned, before);
-        assert_eq!(s.account(&Address([9; 32])).balance, Amount(1234));
-        assert_eq!(s.account(&env().miner).balance, Amount(r.tip));
-        assert_eq!(s.account(&a.addr).nonce, 1);
-        assert!(s.account(&a.addr).auth_key.is_some());
-    }
-
-    #[test]
-    fn miner_pool_address_is_unusable_by_transactions() {
-        use bbc_consensus::miner_pool::miner_pool_address;
-        let pool = miner_pool_address();
-        let a = user(1);
-        // Transfer into the pool.
-        let mut s = funded(&a);
-        let before = s.state_root();
-        let t = tx(
-            &a,
-            0,
-            Action::Transfer {
-                to: pool,
-                amount: Amount(1),
-            },
-            true,
-        );
-        assert_eq!(apply_tx(&mut s, &env(), &t), Err(TxError::ReservedAddress));
-        assert_eq!(s.state_root(), before);
-        // Pool named as the block's miner (would route tips into it).
-        let mut e = env();
-        e.miner = pool;
-        let ok = tx(
-            &a,
-            0,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1),
-            },
-            true,
-        );
-        assert_eq!(apply_tx(&mut s, &e, &ok), Err(TxError::ReservedAddress));
-        // A tx claiming the pool as sender, even with a funded pool and a (wrong) key.
-        let mut s2 = MemoryState::default();
-        s2.set_account(
-            pool,
-            Account {
-                balance: Amount(10u128.pow(20)),
-                ..Default::default()
-            },
-        );
-        let snapshot = s2.state_root();
-        let mut forged = ok.clone();
-        forged.body.sender = pool;
-        assert_eq!(
-            apply_tx(&mut s2, &env(), &forged),
-            Err(TxError::ReservedAddress)
-        );
-        assert_eq!(s2.state_root(), snapshot);
-    }
-
-    #[test]
-    fn replay_and_key_rules() {
-        let a = user(1);
-        let mut s = funded(&a);
-        let t = tx(
-            &a,
-            0,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1),
-            },
-            true,
-        );
-        apply_tx(&mut s, &env(), &t).unwrap();
-        // exact replay fails on nonce
-        assert!(matches!(
-            apply_tx(&mut s, &env(), &t),
-            Err(TxError::BadNonce { .. })
-        ));
-        // after registration, sending the key again is rejected (keeps blocks small, one encoding)
-        let t2 = tx(
-            &a,
-            1,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1),
-            },
-            true,
-        );
-        assert_eq!(apply_tx(&mut s, &env(), &t2), Err(TxError::KeyMismatch));
-        let t3 = tx(
-            &a,
-            1,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1),
-            },
-            false,
-        );
-        apply_tx(&mut s, &env(), &t3).unwrap();
-    }
-
-    #[test]
-    fn stolen_key_for_other_address_rejected_and_state_untouched() {
-        let a = user(1);
-        let b = user(2);
-        let mut s = funded(&a);
-        // b signs a tx claiming to be a, presenting b's key
-        let mut t = tx(
-            &b,
-            0,
-            Action::Transfer {
-                to: b.addr,
-                amount: Amount(1),
-            },
-            true,
-        );
-        t.body.sender = a.addr;
-        let root = bbc_state::StateWrite::state_root(&s);
-        assert_eq!(apply_tx(&mut s, &env(), &t), Err(TxError::KeyMismatch));
-        assert_eq!(bbc_state::StateWrite::state_root(&s), root);
-    }
-
-    #[test]
-    fn fee_and_funds_checks() {
-        let a = user(1);
-        let mut s = funded(&a);
-        let mut e = env();
-        e.base_fee = 151;
-        let t = tx(
-            &a,
-            0,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1),
-            },
-            true,
-        );
-        assert_eq!(apply_tx(&mut s, &e, &t), Err(TxError::FeeTooLow));
-        let t = tx(
-            &a,
-            0,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(u128::MAX),
-            },
-            true,
-        );
-        assert!(matches!(
-            apply_tx(&mut s, &env(), &t),
-            Err(TxError::InsufficientFunds | TxError::Overflow)
-        ));
-        let mut e = env();
-        e.height = 101;
-        let t = tx(
-            &a,
-            0,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1),
-            },
-            true,
-        );
-        assert_eq!(apply_tx(&mut s, &e, &t), Err(TxError::Expired));
-    }
-
-    #[test]
-    fn self_transfer_and_miner_sender_are_consistent() {
-        let a = user(1);
-        let mut s = funded(&a);
-        let before = s.total_native().unwrap();
-        let mut e = env();
-        e.miner = a.addr; // miner pays itself the tip
-        let t = tx(
-            &a,
-            0,
-            Action::Transfer {
-                to: a.addr,
-                amount: Amount(500),
-            },
-            true,
-        );
-        let r = apply_tx(&mut s, &e, &t).unwrap();
-        assert_eq!(s.total_native().unwrap() + r.burned, before);
-    }
-
-    #[test]
-    fn rotate_key_then_old_key_fails() {
-        let a = user(1);
-        let new = MlDsa65Keypair::from_seed(&[50; 32]);
-        let mut s = funded(&a);
-        let t = tx(
-            &a,
-            0,
-            Action::RotateKey {
-                scheme: 1,
-                public_key: new.public_key(),
-            },
-            true,
-        );
-        apply_tx(&mut s, &env(), &t).unwrap();
-        let old = tx(
-            &a,
-            1,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1),
-            },
-            false,
-        );
-        assert!(matches!(
-            apply_tx(&mut s, &env(), &old),
-            Err(TxError::Auth(_))
-        ));
-        let rotated = User {
-            kp: new,
-            addr: a.addr,
-        };
-        let ok = tx(
-            &rotated,
-            1,
-            Action::Transfer {
-                to: Address([9; 32]),
-                amount: Amount(1),
-            },
-            false,
-        );
-        apply_tx(&mut s, &env(), &ok).unwrap();
-    }
-
-    #[test]
-    fn contracts_fail_closed_for_now() {
-        let a = user(1);
-        let mut s = funded(&a);
-        let t = tx(
-            &a,
-            0,
-            Action::Native {
-                module: modules::TOKENS,
-                method: 0,
-                args: vec![],
-            },
-            true,
-        );
-        assert_eq!(apply_tx(&mut s, &env(), &t), Err(TxError::Unsupported));
+fn failure(e: VmError) -> ExecFailure {
+    match e {
+        VmError::Revert(d) => ExecFailure::Revert(d),
+        VmError::OutOfGas => ExecFailure::OutOfGas,
+        other => ExecFailure::Failed(other.to_string()),
     }
 }
+
+fn new_vm() -> Result<WasmiVm, VmError> {
+    WasmiVm::new(VmLimits::default())
+}
+
+/// Deploy: validate, derive the address, lock the code deposit from the deployer, store
+/// the code, then run an exported `init` entry (if any) with `init_args`.
+fn deploy<S: StateWrite>(
+    j: &mut Journaled<'_, S>,
+    env: &BlockEnv,
+    deployer: &Address,
+    code: &[u8],
+    init_args: &[u8],
+    salt: &[u8; 32],
+    meter: &mut GasMeter,
+) -> Result<(Address, Vec<Event>), VmError> {
+    meter.charge(bbc_vm::gas::cost(
+        gas::DEPLOY_BASE,
+        gas::DEPLOY_PER_BYTE,
+        code.len(),
+    ))?;
+    meter.charge(bbc_vm::gas::cost(
+        bbc_vm::gas::INSTANTIATE_BASE,
+        bbc_vm::gas::PER_CODE_BYTE,
+        code.len(),
+    ))?;
+    let limits = VmLimits::default();
+    let info = bbc_vm::validate(code, &limits)?;
+    let addr = contract_address(deployer, salt, &info.code_hash);
+    if is_reserved_address(&addr) {
+        return Err(VmError::ReservedAddress);
+    }
+    let mut acct = j.account(&addr);
+    if acct.code_hash.is_some() || acct.auth_key.is_some() || acct.nonce != 0 {
+        return Err(VmError::InvalidModule("contract address in use"));
+    }
+    let dep = deposit::contract_bytes(code.len())
+        .and_then(deposit::for_bytes)
+        .ok_or(VmError::Host)?;
+    let mut d = j.account(deployer);
+    d.balance = d
+        .balance
+        .checked_sub(Amount(dep))
+        .ok_or(VmError::InsufficientFunds)?;
+    j.set_account(*deployer, d);
+    acct = j.account(&addr);
+    acct.storage_deposit = acct
+        .storage_deposit
+        .checked_add(Amount(dep))
+        .ok_or(VmError::Host)?;
+    acct.code_hash = Some(info.code_hash);
+    j.set_account(addr, acct);
+    if j.code(&info.code_hash).is_none() {
+        j.set_code(info.code_hash, Some(code.to_vec()));
+    }
+    let mut events = Vec::new();
+    if info.entries.iter().any(|e| e == "init") {
+        events = call_contract(
+            j,
+            env,
+            deployer,
+            &addr,
+            Amount::ZERO,
+            code,
+            "init",
+            init_args,
+            meter,
+        )?;
+    } else if !init_args.is_empty() {
+        return Err(VmError::BadEntry);
+    }
+    Ok((addr, events))
+}
+
+/// Top-level contract call: move `value` from the caller, then run `entry`.
+#[allow(clippy::too_many_arguments)]
+fn call_contract<S: StateWrite>(
+    j: &mut Journaled<'_, S>,
+    env: &BlockEnv,
+    caller: &Address,
+    contract: &Address,
+    value: Amount,
+    code: &[u8],
+    entry: &str,
+    args: &[u8],
+    meter: &mut GasMeter,
+) -> Result<Vec<Event>, VmError> {
+    let vm = new_vm()?;
+    if value != Amount::ZERO {
+        meter.charge(bbc_vm::gas::TRANSFER)?;
+        // Reserved source/target are refused here too (T4-3: `CallContract.value`).
+        host::move_balance(j, caller, contract, value.0)?;
+    }
+    let mut host = host::StateHost::new(j, *caller);
+    let ctx = CallContext {
+        caller: *caller,
+        contract: *contract,
+        value,
+        height: env.height,
+        timestamp: env.timestamp,
+        depth: 0,
+    };
+    let req = CallRequest { code, entry, args };
+    vm.call(&req, &ctx, &mut host, meter, &VmLimits::default())?;
+    Ok(host.events)
+}
+
+#[cfg(test)]
+mod tests;

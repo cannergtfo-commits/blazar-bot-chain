@@ -110,6 +110,19 @@ impl TxFees {
         }
     }
 
+    /// Exactly what the executor moved for one transaction (receipt fields are copied,
+    /// not recomputed, so the API can never disagree with the state deltas).
+    pub fn from_receipt(r: &bbc_runtime::Receipt) -> Self {
+        let miner = r.base_fee_to_miner_pool.to_string();
+        TxFees {
+            base_fee_to_miner_pool: miner.clone(),
+            base_fee_to_miner: miner,
+            base_fee_to_vault: r.base_fee_to_vault.to_string(),
+            tip_to_miner: r.tip.to_string(),
+            fee_split_live: FEE_SPLIT_LIVE,
+        }
+    }
+
     /// Zero fees (invalid / failed simulation).
     pub fn zero() -> Self {
         Self::new(0, 0)

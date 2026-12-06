@@ -1,0 +1,260 @@
+//! Block execution (track T4): transactions, coinbase settlement, miner pool, vault.
+//!
+//! Per block, in this order (TRACKS T4 "miner smoothing pool wiring"):
+//! 1. Load the **parent** miner-pool record (`MinerPool::from_bytes`, validated restore)
+//!    and check it equals the pool account balance (T4-4). The release the coinbase may
+//!    claim is computed from this parent value only.
+//! 2. Execute every transaction ([`crate::apply_tx`]): base-fee halves go to the pool and
+//!    vault accounts per tx, tips are held for the coinbase; accumulate `BlockFees`.
+//! 3. `MinerPool::settle(params, height, coinbase, &fees)`: the only settlement entry
+//!    point (consecutive-height guard, cap `subsidy + release + tips`, reserved outputs
+//!    refused). A coinbase that claims its own block's base fee is over the cap.
+//! 4. Pay the coinbase outputs, debit the claimed release from the pool account, credit
+//!    unclaimed tips to the vault account, and check the pool account equals the child
+//!    `MinerPool` balance; then run the vault `on_block` exactly once with the block's
+//!    vault inflow, and store the child records.
+//!
+//! Any failure rejects the whole block and leaves the state exactly as it was.
+
+use crate::vault::{self, VaultError};
+use crate::{BlockEnv, Receipt, TxError, TxStatus, apply_tx};
+use bbc_consensus::coinbase::{BlockFees, CoinbaseError, CoinbaseSettlement};
+use bbc_consensus::miner_pool::{MinerPool, is_reserved_address, miner_pool_address};
+use bbc_consensus::vault::vault_address;
+use bbc_crypto::hash::{merkle_root, tagged_hash, tags};
+use bbc_state::{Journaled, StateView, StateWrite};
+use bbc_types::params::ChainParams;
+use bbc_types::{Address, Amount, Hash32, SignedTx};
+
+/// Storage key of the miner-pool record inside the pool account.
+pub const POOL_RECORD_KEY: &[u8] = b"pool";
+
+/// Everything a valid block produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockOutcome {
+    /// One receipt per transaction, in block order.
+    pub receipts: Vec<Receipt>,
+    /// Merkle root of the receipts (header `receipts_root`).
+    pub receipts_root: Hash32,
+    /// Fees the block's transactions paid.
+    pub fees: BlockFees,
+    /// Coinbase settlement (minted, released, vault inflow, ...).
+    pub settlement: CoinbaseSettlement,
+    /// Child miner-pool state stored with the block.
+    pub pool: MinerPool,
+    /// Gas used by all transactions.
+    pub gas_used: u64,
+    /// State root after the block (header `state_root`).
+    pub state_root: Hash32,
+}
+
+/// Why a block is invalid. The state is unchanged whenever this is returned.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BlockError {
+    /// Chain parameters fail `ChainParams::validate`.
+    #[error("bad chain parameters: {0}")]
+    BadParams(&'static str),
+    /// `env.chain_id` differs from the parameters.
+    #[error("wrong chain id")]
+    WrongChain,
+    /// Height 0 is genesis, not an executable block.
+    #[error("height 0 is genesis")]
+    ZeroHeight,
+    /// The block's miner is a reserved keyless address.
+    #[error("block miner is a reserved address")]
+    ReservedMiner,
+    /// A transaction is invalid.
+    #[error("tx {index}: {error}")]
+    Tx {
+        /// Position in the block.
+        index: usize,
+        /// Why.
+        error: TxError,
+    },
+    /// Transactions use more than the block gas limit.
+    #[error("block gas limit exceeded")]
+    GasLimit,
+    /// Coinbase invalid (over the cap, dust, reserved output, wrong height, ...).
+    #[error("coinbase: {0}")]
+    Coinbase(#[from] CoinbaseError),
+    /// The miner-pool record is missing or invalid.
+    #[error("missing or invalid miner-pool record")]
+    BadPoolRecord,
+    /// Pool account balance differs from the `MinerPool` record (T4-4).
+    #[error("miner pool account {account} != pool record {record}")]
+    PoolMismatch {
+        /// Balance of the pool account.
+        account: u128,
+        /// `MinerPool::balance()`.
+        record: u128,
+    },
+    /// Vault hook failed (out-of-order height, bad record, overflow).
+    #[error("vault: {0}")]
+    Vault(#[from] VaultError),
+    /// Arithmetic overflow (fail closed).
+    #[error("overflow")]
+    Overflow,
+}
+
+/// Read and validate the stored miner-pool record (written at genesis).
+pub fn load_pool<S: StateView>(s: &S) -> Result<MinerPool, BlockError> {
+    let b = s
+        .storage(&miner_pool_address(), POOL_RECORD_KEY)
+        .ok_or(BlockError::BadPoolRecord)?;
+    MinerPool::from_bytes(&b).map_err(|_| BlockError::BadPoolRecord)
+}
+
+pub(crate) fn save_pool<S: StateWrite>(s: &mut S, p: &MinerPool) {
+    s.set_storage(
+        miner_pool_address(),
+        POOL_RECORD_KEY.to_vec(),
+        Some(p.to_bytes().to_vec()),
+    );
+}
+
+/// T4-4: the pool account must hold exactly the record's balance.
+fn check_pool<S: StateView>(s: &S, p: &MinerPool) -> Result<(), BlockError> {
+    let account = s.account(&miner_pool_address()).balance.0;
+    if account != p.balance() {
+        return Err(BlockError::PoolMismatch {
+            account,
+            record: p.balance(),
+        });
+    }
+    Ok(())
+}
+
+/// Receipt leaf: every field that moved value or changed status is committed.
+pub fn receipt_leaf(r: &Receipt) -> Hash32 {
+    let status: u8 = match r.status {
+        TxStatus::Success => 0,
+        TxStatus::Failed(_) => 1,
+    };
+    let (has_c, c) = match r.contract_address {
+        Some(a) => (1u8, a.0),
+        None => (0u8, [0u8; 32]),
+    };
+    let n_events = u32::try_from(r.events.len()).unwrap_or(u32::MAX);
+    tagged_hash(
+        tags::RECEIPT,
+        &[
+            &r.txid.0,
+            &[status],
+            &r.gas_used.to_le_bytes(),
+            &r.base_fee.to_le_bytes(),
+            &r.base_fee_to_miner_pool.to_le_bytes(),
+            &r.base_fee_to_vault.to_le_bytes(),
+            &r.tip.to_le_bytes(),
+            &[has_c],
+            &c,
+            &n_events.to_le_bytes(),
+        ],
+    )
+}
+
+fn credit<S: StateWrite>(s: &mut S, a: Address, amount: u128) -> Result<(), BlockError> {
+    if amount == 0 {
+        return Ok(());
+    }
+    let mut acct = s.account(&a);
+    acct.balance = acct
+        .balance
+        .checked_add(Amount(amount))
+        .ok_or(BlockError::Overflow)?;
+    s.set_account(a, acct);
+    Ok(())
+}
+
+/// Execute a block on top of its parent's state. On `Err` the state is unchanged.
+pub fn apply_block<S: StateWrite>(
+    state: &mut S,
+    params: &ChainParams,
+    env: &BlockEnv,
+    coinbase: &[(Address, u128)],
+    txs: &[SignedTx],
+) -> Result<BlockOutcome, BlockError> {
+    let mut j = Journaled::new(state);
+    let mark = j.checkpoint();
+    let r = apply_block_inner(&mut j, params, env, coinbase, txs);
+    if r.is_err() {
+        j.rollback(mark);
+    }
+    let mut out = r?;
+    out.state_root = j.state_root();
+    Ok(out)
+}
+
+fn apply_block_inner<S: StateWrite>(
+    j: &mut Journaled<'_, S>,
+    params: &ChainParams,
+    env: &BlockEnv,
+    coinbase: &[(Address, u128)],
+    txs: &[SignedTx],
+) -> Result<BlockOutcome, BlockError> {
+    params.validate().map_err(|e| BlockError::BadParams(e.0))?;
+    if env.chain_id != params.chain_id {
+        return Err(BlockError::WrongChain);
+    }
+    if env.height == 0 {
+        return Err(BlockError::ZeroHeight);
+    }
+    if is_reserved_address(&env.miner) {
+        return Err(BlockError::ReservedMiner);
+    }
+    // (1) parent pool state, validated against the pool account.
+    let parent = load_pool(j)?;
+    check_pool(j, &parent)?;
+
+    // (2) transactions.
+    let mut fees = BlockFees::ZERO;
+    let mut receipts = Vec::with_capacity(txs.len());
+    let mut gas_used: u64 = 0;
+    for (index, tx) in txs.iter().enumerate() {
+        let r = apply_tx(j, env, tx).map_err(|error| BlockError::Tx { index, error })?;
+        gas_used = gas_used
+            .checked_add(r.gas_used)
+            .ok_or(BlockError::Overflow)?;
+        if gas_used > params.block_gas_limit {
+            return Err(BlockError::GasLimit);
+        }
+        fees.add_tx(r.base_fee, r.tip).ok_or(BlockError::Overflow)?;
+        receipts.push(r);
+    }
+
+    // (3) settlement through the guarded entry point only.
+    let (settlement, child) = parent.settle(params, env.height, coinbase, &fees)?;
+
+    // (4) pay outputs, move the release out of the pool, unclaimed tips to the vault.
+    for (a, v) in coinbase {
+        credit(j, *a, *v)?;
+    }
+    let pool_addr = miner_pool_address();
+    let mut pool_acct = j.account(&pool_addr);
+    pool_acct.balance = pool_acct
+        .balance
+        .checked_sub(Amount(settlement.pool_released))
+        .ok_or(BlockError::PoolMismatch {
+            account: pool_acct.balance.0,
+            record: child.balance(),
+        })?;
+    j.set_account(pool_addr, pool_acct);
+    let tips_unclaimed = settlement
+        .vault_inflow
+        .checked_sub(fees.vault_half())
+        .ok_or(BlockError::Overflow)?;
+    credit(j, vault_address(), tips_unclaimed)?;
+    check_pool(j, &child)?;
+    save_pool(j, &child);
+    vault::on_block(j, settlement.vault_inflow, env.height)?;
+
+    let leaves: Vec<Hash32> = receipts.iter().map(receipt_leaf).collect();
+    Ok(BlockOutcome {
+        receipts_root: merkle_root(&leaves),
+        receipts,
+        fees,
+        settlement,
+        pool: child,
+        gas_used,
+        state_root: Hash32::ZERO,
+    })
+}

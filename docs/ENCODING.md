@@ -25,7 +25,9 @@ Layouts:
   max_fee u128 ‖ max_tip u128 ‖ action`.
 * **Action:**
   * tag 0 Transfer: `to [32] ‖ amount u128`;
-  * tag 1 RotateKey: `scheme u8 ‖ pk bytes`;
+  * tag 1 RotateKey: `scheme u8 ‖ pk bytes ‖ pop bytes` (T4: `pop` is the new key's
+    proof of possession over `rotation_pop_message(chain_id, genesis_id, address,
+    key_epoch + 1, new_key)`, context `BBC/v1/key-rotation`, at most 16 KiB);
   * tag 2 Deploy: `code ‖ init_args ‖ salt [32]`;
   * tag 3 Call: `contract [32] ‖ value u128 ‖ entry ‖ args`;
   * tag 4 Native: `module u32 ‖ method u32 ‖ args`.

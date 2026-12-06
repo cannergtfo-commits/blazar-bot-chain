@@ -8,7 +8,7 @@ use crate::backend::*;
 use crate::fees::TxFees;
 use bbc_consensus::fees::next_base_fee;
 use bbc_crypto::hash::tagged_hash;
-use bbc_runtime::{BlockEnv, TxError, apply_tx};
+use bbc_runtime::{BlockEnv, ExecFailure, TxError, TxStatus, apply_tx};
 use bbc_state::{MemoryState, StateView, StateWrite};
 use bbc_types::encode::Canonical;
 use bbc_types::params::ChainParams;
@@ -57,6 +57,16 @@ fn network_name(n: Network) -> &'static str {
     }
 }
 
+/// Stable receipt status string.
+pub fn receipt_status(s: &TxStatus) -> &'static str {
+    match s {
+        TxStatus::Success => "success",
+        TxStatus::Failed(ExecFailure::Revert(_)) => "reverted",
+        TxStatus::Failed(ExecFailure::OutOfGas) => "out_of_gas",
+        TxStatus::Failed(ExecFailure::Failed(_)) => "failed",
+    }
+}
+
 /// Map a runtime error to a typed, stable rejection.
 pub fn rejection(e: &TxError) -> Rejection {
     let (reason, detail) = match e {
@@ -77,8 +87,15 @@ pub fn rejection(e: &TxError) -> Rejection {
         TxError::Unsupported => ("Unsupported", None),
         TxError::ReservedAddress => (
             "ReservedAddress",
-            Some("the keyless miner pool address cannot send, receive or mine".into()),
+            Some(
+                "the keyless miner pool and vault addresses cannot send, receive, be called or mine"
+                    .into(),
+            ),
         ),
+        TxError::NoContract => ("NoContract", None),
+        TxError::BadEntry => ("BadEntry", None),
+        TxError::Vault(v) => ("VaultRejected", Some(json!(v.to_string()))),
+        TxError::Internal => ("Internal", None),
     };
     Rejection {
         reason: reason.to_string(),
@@ -163,6 +180,9 @@ impl MockBackend {
             chain_id: self.params.chain_id,
             genesis_id: self.genesis,
             height: head.height.saturating_add(1),
+            timestamp: head
+                .timestamp
+                .saturating_add(self.params.target_block_time_secs),
             base_fee: next_base_fee(&self.params, head.base_fee, head.gas_used),
             miner: Address([0; 32]),
         }
@@ -185,9 +205,9 @@ impl MockBackend {
                 tx_ids.push(txid.to_hex());
                 let receipt = ReceiptInfo {
                     txid: txid.to_hex(),
-                    status: "success".to_string(),
+                    status: receipt_status(&r.status).to_string(),
                     gas_used: r.gas_used,
-                    fees: TxFees::new(r.burned, r.tip),
+                    fees: TxFees::from_receipt(&r),
                     events: Vec::new(),
                 };
                 g.included.insert(
@@ -257,7 +277,7 @@ impl MockBackend {
                     ok: true,
                     txid: txid.to_hex(),
                     gas_used: r.gas_used,
-                    fees: TxFees::new(r.burned, r.tip),
+                    fees: TxFees::from_receipt(&r),
                     height: env.height,
                     error: None,
                     state_diff,
@@ -499,6 +519,7 @@ pub fn vm_error_name(e: &VmError) -> &'static str {
         VmError::InsufficientFunds => "InsufficientFunds",
         VmError::NoContract => "NoContract",
         VmError::NativeFailed => "NativeFailed",
+        VmError::ReservedAddress => "ReservedAddress",
         VmError::Host | VmError::NotImplemented => "Internal",
     }
 }

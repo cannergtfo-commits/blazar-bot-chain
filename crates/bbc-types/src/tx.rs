@@ -36,12 +36,19 @@ pub enum Action {
         /// Amount in base units.
         amount: Amount,
     },
-    /// Replace the account's authorization key (address stays the same).
+    /// Replace the account's authorization key (address stays the same). Authorized by
+    /// the **current** key (the tx signature) and by a proof of possession from the
+    /// **new** key (`pop`), so a typo or an unusable key cannot brick the account
+    /// (security review I-4).
     RotateKey {
         /// New scheme id.
         scheme: u8,
         /// New public key.
         public_key: Vec<u8>,
+        /// Signature by the new key over
+        /// `bbc_crypto::keys::rotation_pop_message(chain_id, genesis_id, address,
+        /// key_epoch + 1, new_key)` with context `BBC/v1/key-rotation`.
+        pop: Vec<u8>,
     },
     /// Deploy a WASM contract.
     DeployContract {
@@ -82,10 +89,15 @@ impl Canonical for Action {
                 put::b32(out, &to.0);
                 put::u128(out, amount.0);
             }
-            Action::RotateKey { scheme, public_key } => {
+            Action::RotateKey {
+                scheme,
+                public_key,
+                pop,
+            } => {
                 put::u8(out, 1);
                 put::u8(out, *scheme);
                 put::bytes(out, public_key);
+                put::bytes(out, pop);
             }
             Action::DeployContract {
                 code,
@@ -131,6 +143,7 @@ impl Canonical for Action {
             1 => Ok(Action::RotateKey {
                 scheme: r.u8()?,
                 public_key: r.bytes(MAX_PK_BYTES)?,
+                pop: r.bytes(MAX_SIG_BYTES)?,
             }),
             2 => Ok(Action::DeployContract {
                 code: r.bytes(MAX_CODE_BYTES)?,
@@ -461,6 +474,7 @@ mod tests {
             Action::RotateKey {
                 scheme: 1,
                 public_key: vec![1, 2, 3],
+                pop: vec![4, 5],
             },
             Action::DeployContract {
                 code: vec![0, 97, 115, 109],

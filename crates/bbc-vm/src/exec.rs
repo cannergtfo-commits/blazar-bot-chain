@@ -946,9 +946,10 @@ impl WasmiVm {
                     VmError::NoContract => status::NO_CONTRACT,
                     VmError::InsufficientFunds => status::INSUFFICIENT_FUNDS,
                     VmError::NativeFailed => status::NATIVE_FAILED,
-                    VmError::InvalidModule(_) | VmError::BadEntry | VmError::LimitExceeded(_) => {
-                        status::INVALID
-                    }
+                    VmError::InvalidModule(_)
+                    | VmError::BadEntry
+                    | VmError::LimitExceeded(_)
+                    | VmError::ReservedAddress => status::INVALID,
                     VmError::Trap => status::TRAP,
                     VmError::Host | VmError::NotImplemented => return Err(e),
                 };
