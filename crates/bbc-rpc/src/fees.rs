@@ -24,6 +24,19 @@ pub const BASE_FEE_MINER_NUM: u128 = 1;
 /// Denominator of [`BASE_FEE_MINER_NUM`].
 pub const BASE_FEE_MINER_DEN: u128 = 2;
 
+/// Whether the node's blocks actually pay the base fee out as the miner/vault split these
+/// fields describe. **`false` until T4** (block assembly and state execution wire the split
+/// per transaction): until then the figures are the *specified* disposition, a preview, not
+/// a ledger. Surfaced to agents as `fee_split_live` on receipts, simulations and estimates
+/// so nothing treats a preview number as settled.
+///
+/// TODO(T4): when `bbc_consensus::fees` (wave1-crypto-consensus) is merged, make
+/// [`split_base_fee`] a direct call to its `split_base_fee` and drop the local mirror;
+/// T4 splits **per tx**, so rounding is `floor(fee_i/2)` per transaction (not per block sum),
+/// and the receipts must then be produced by the executor, at which point flip this to
+/// `true`.
+pub const FEE_SPLIT_LIVE: bool = false;
+
 /// How a base-fee total is divided. `miner + vault == total` always.
 ///
 /// Field names and rounding match `bbc_consensus::fees::BaseFeeSplit` on
@@ -70,6 +83,9 @@ pub struct TxFees {
     pub base_fee_to_vault: String,
     /// Tip paid to the miner (100% of the effective tip).
     pub tip_to_miner: String,
+    /// `false` until T4: the split above is the specified disposition, not yet settled by
+    /// block execution (see [`FEE_SPLIT_LIVE`]).
+    pub fee_split_live: bool,
 }
 
 impl TxFees {
@@ -80,6 +96,7 @@ impl TxFees {
             base_fee_to_miner: s.miner.to_string(),
             base_fee_to_vault: s.vault.to_string(),
             tip_to_miner: tip.to_string(),
+            fee_split_live: FEE_SPLIT_LIVE,
         }
     }
 
@@ -118,6 +135,8 @@ pub struct FeeEstimate {
     /// Suggested normal tip total (`gas_limit × tip_normal`), paid 100% to the miner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tip_to_miner: Option<String>,
+    /// `false` until T4 (see [`FEE_SPLIT_LIVE`]): the split fields are a preview.
+    pub fee_split_live: bool,
 }
 
 /// Compute the estimate.
@@ -148,6 +167,7 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         base_fee_to_miner: split.as_ref().map(|s| s.0.clone()),
         base_fee_to_vault: split.as_ref().map(|s| s.1.clone()),
         tip_to_miner: split.as_ref().map(|s| s.2.clone()),
+        fee_split_live: FEE_SPLIT_LIVE,
     }
 }
 

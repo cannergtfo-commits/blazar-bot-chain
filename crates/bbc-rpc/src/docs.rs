@@ -235,6 +235,10 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
+        "**Not live yet:** every such response carries `fee_split_live: false`. Until block execution pays the split out (milestone T4) these figures are the specified disposition, a preview; do not treat them as settled balances. Because T4 splits per transaction, rounding is `floor(fee_i / 2)` per tx."
+    );
+    let _ = writeln!(
+        s,
         "The split is exact: miner share + vault share = base fee. Rounding follows `bbc_consensus::fees::split_base_fee` (miner down, vault remainder).\n"
     );
     let _ = writeln!(s, "## Limits\n");
