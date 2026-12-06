@@ -5,7 +5,7 @@ use bbc_consensus::emission::{block_reward, total_issued};
 use bbc_consensus::fees::next_base_fee;
 use bbc_consensus::validate::{HeaderError, validate_header};
 use bbc_crypto::Hash32;
-use bbc_pow::{DevSha3, search, verifier_for};
+use bbc_pow::{DevSha3, PowError, search, verifier_for};
 use bbc_types::header::HEADER_VERSION;
 use bbc_types::{BASE_UNITS_PER_BBC, BlockHeader, ChainParams, U256};
 use proptest::prelude::*;
@@ -131,7 +131,17 @@ fn no_header_validates_off_regtest_in_phase1() {
         let r = validate_header(&p, &a, &g, &h, &[g.timestamp], h.timestamp, pow.as_ref());
         // ProgPoW is now real (T2): the header carries no valid work, so it is rejected by
         // the PoW check (was `NotImplemented` while ProgPoW was a stub).
-        assert!(matches!(r, Err(HeaderError::Pow(_))), "{r:?}");
+        // Gate-B review: pin the reason. A "work" failure only; never NotAllowed /
+        // NotImplemented / EpochTooHigh, which would mean the verifier was not really run.
+        assert!(
+            matches!(
+                r,
+                Err(HeaderError::Pow(
+                    PowError::BadMix | PowError::InsufficientWork
+                ))
+            ),
+            "{r:?}"
+        );
     }
 }
 
@@ -150,7 +160,11 @@ fn dev_pow_cannot_validate_mainnet_headers_even_if_passed_in() {
     };
     let h = child(&p, &a, &g);
     let r = validate_header(&p, &a, &g, &h, &[g.timestamp], h.timestamp, &DevSha3);
-    assert!(r.is_err(), "mainnet header accepted with dev PoW");
+    assert_eq!(
+        r,
+        Err(HeaderError::PowMismatch),
+        "mainnet header with dev PoW"
+    );
 }
 
 #[test]
