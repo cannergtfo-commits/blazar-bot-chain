@@ -97,10 +97,14 @@ mod cache_flood {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    /// Same algorithm, cheap sizes, so builds take milliseconds.
-    pub fn tiny() -> ProgPowConfig {
+    /// Cache size for the pinned-hit flood test. Big enough that one build takes tens of
+    /// milliseconds even in release (so a hit that queued behind the build lock would show
+    /// up against the 250 ms bound), small enough for a 2-core runner.
+    pub const FLOOD_BUILD_BYTES: u64 = 4 << 20;
+
+    pub fn flood_cfg() -> ProgPowConfig {
         let mut p = PROGPOW_BBC_PROPOSED;
-        p.cache_bytes_init = 1 << 20;
+        p.cache_bytes_init = FLOOD_BUILD_BYTES;
         p.cache_bytes_growth = 1 << 10;
         p.dataset_bytes_init = 1 << 28;
         bbc_config(p)
@@ -133,36 +137,117 @@ mod cache_flood {
     }
 }
 
-/// A *built*, pinned tip epoch must stay a pure cache hit however hard distinct off-window
-/// epochs are hammered (hits must not queue behind the global build lock or be evicted).
+/// Hits on a *built*, pinned tip epoch must stay pure cache hits however hard distinct
+/// off-window epochs are hammered: they must not queue behind the global build lock and
+/// must not be evicted.
+///
+/// The flood is only meaningful while it is actually building, and how fast that happens
+/// depends on the machine (a 2-core CI runner builds far fewer contexts per second than a
+/// workstation). So the observation window is **condition-driven, not time-driven**: lookups
+/// continue until the flood has completed `MIN_BUILDS` builds *and* at least `MIN_LOOKUPS`
+/// lookups were made, or a generous deadline expires, in which case the test FAILS with an
+/// explicit message (it never passes vacuously). The pinned-epoch property is checked
+/// across that whole window, on every lookup: each hit must be fast, and the pinned epochs
+/// must still be resident (checked periodically while the flood runs, and at the end).
 #[test]
 fn pinned_built_tip_epoch_is_never_delayed_or_evicted_by_a_flood() {
-    use cache_flood::*;
     use bbc_pow::progpow::EpochCache;
+    use cache_flood::*;
     use std::sync::Arc;
-    let cfg = tiny();
+    use std::time::{Duration, Instant};
+    const MIN_BUILDS: u64 = 12;
+    const MIN_LOOKUPS: u32 = 300;
+    const DEADLINE: Duration = Duration::from_secs(90);
+    // Unchanged from the original test: a pinned hit only needs the state mutex, so even a
+    // loaded 2-core runner stays orders of magnitude below this; a hit that queued behind
+    // the build lock would wait for whole builds (see `FLOOD_BUILD_BYTES`).
+    const HIT_BOUND: Duration = Duration::from_millis(250);
+
+    let cfg = flood_cfg();
     let c = Arc::new(EpochCache::new(4));
     c.pin_tip_window(100);
     for e in [99, 100, 101] {
         c.get(&cfg, e).expect("build tip window");
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let hs = flood(&c, cfg, 6, &stop);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let mut worst = std::time::Duration::ZERO;
     let builds_before = c.builds();
-    for i in 0..300 {
-        worst = worst.max(latency(&c, &cfg, 99 + (i % 3)));
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    let hs = flood(&c, cfg, 6, &stop);
+    // Lookups run on a probe thread so a hit that is *blocked* (e.g. starved behind the
+    // build lock) turns into a clear failure after `HARD_STALL` instead of hanging the run.
+    const HARD_STALL: Duration = Duration::from_secs(10);
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<u32>();
+    let (rsp_tx, rsp_rx) = std::sync::mpsc::channel::<Duration>();
+    let probe = {
+        let (c, cfg) = (Arc::clone(&c), cfg);
+        std::thread::spawn(move || {
+            while let Ok(e) = req_rx.recv() {
+                if rsp_tx.send(latency(&c, &cfg, e)).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let start = Instant::now();
+    let (mut worst, mut lookups, mut resident_checks) = (Duration::ZERO, 0u32, 0u32);
+    let mut violation: Option<String> = None;
+    let mut timed_out = false;
+    loop {
+        let built = c.builds() - builds_before;
+        if built >= MIN_BUILDS && lookups >= MIN_LOOKUPS {
+            break;
+        }
+        if start.elapsed() > DEADLINE {
+            timed_out = true;
+            break;
+        }
+        req_tx.send(99 + (lookups % 3)).expect("probe alive");
+        let Ok(d) = rsp_rx.recv_timeout(HARD_STALL) else {
+            violation = Some(format!("tip hit blocked for more than {HARD_STALL:?} (lookup {})", lookups + 1));
+            break;
+        };
+        worst = worst.max(d);
+        lookups += 1;
+        if d >= HIT_BOUND && violation.is_none() {
+            violation = Some(format!("tip hit delayed {d:?} (lookup {lookups}, {built} flood builds so far)"));
+        }
+        if lookups % 8 == 0 {
+            resident_checks += 1;
+            let held = c.cached_epochs();
+            if ![99, 100, 101].iter().all(|e| held.contains(e)) && violation.is_none() {
+                violation = Some(format!("tip window evicted: {held:?} (lookup {lookups})"));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
+    let builds_in_window = c.builds() - builds_before;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for h in hs {
         h.join().expect("flooder");
     }
+    drop(req_tx);
+    if violation.is_none() {
+        probe.join().expect("probe");
+    }
     let held = c.cached_epochs();
-    assert!(held.contains(&99) && held.contains(&100) && held.contains(&101), "tip window evicted: {held:?}");
-    assert!(c.builds() > builds_before + 10, "flood did not actually build");
-    assert!(worst < std::time::Duration::from_millis(250), "tip hit delayed {worst:?}");
+    assert!(
+        violation.is_none(),
+        "pinned-epoch property violated: {} (worst hit {worst:?}, {lookups} lookups, {builds_in_window} flood builds)",
+        violation.unwrap_or_default()
+    );
+    assert!(
+        [99, 100, 101].iter().all(|e| held.contains(e)),
+        "tip window evicted at end: {held:?}"
+    );
+    assert!(
+        !timed_out,
+        "flood only completed {builds_in_window} of {MIN_BUILDS} builds in {DEADLINE:?} ({lookups} lookups): \
+         the flood is not building, so the property was not exercised (not passing vacuously)"
+    );
+    assert!(resident_checks >= 30, "too few residency checks: {resident_checks}");
+    println!(
+        "ok: {lookups} hits, worst {worst:?}, {builds_in_window} flood builds in {:?}, {resident_checks} residency checks",
+        start.elapsed()
+    );
 }
 
 /// Measurement with the real 48 MiB cache: head-of-line delay for a *miss* in the pinned
