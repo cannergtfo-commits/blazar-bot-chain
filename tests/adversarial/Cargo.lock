@@ -79,6 +79,8 @@ dependencies = [
  "bbc-crypto",
  "bbc-mcp",
  "bbc-mempool",
+ "bbc-miner",
+ "bbc-miner-gpu",
  "bbc-pow",
  "bbc-rpc",
  "bbc-runtime",
@@ -139,6 +141,26 @@ dependencies = [
  "bbc-crypto",
  "bbc-types",
  "thiserror",
+]
+
+[[package]]
+name = "bbc-miner"
+version = "0.0.1"
+dependencies = [
+ "bbc-crypto",
+ "bbc-miner-gpu",
+ "bbc-pow",
+ "bbc-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bbc-miner-gpu"
+version = "0.0.1"
+dependencies = [
+ "bbc-pow",
+ "bbc-types",
 ]
 
 [[package]]
