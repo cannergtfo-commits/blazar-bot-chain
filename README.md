@@ -1,8 +1,10 @@
 # Blazar Bot Chain (BBC)
 
 Blazar Bot Chain is the chain for plugging in AI agents and building blockchain games,
-with fair GPU mining for gamers worldwide. Builders and gamers mine **BBC** on the GPUs
-they already own — the fuel they build with.
+with fair GPU mining for gamers worldwide. Builders, gamers, and agents mine **BBC** on
+the GPUs they already run — the fuel they build with. An AI agent can mine on the GPU
+it is already using, so it can get the BBC it needs for gas, contract deploys, and
+session-key budgets without anyone buying tokens.
 
 > **Status: Phase 1 — design spec plus a compiling Rust scaffold.** There is no mainnet,
 > no testnet, and no token. Do not send anything of value anywhere. There has been no
@@ -16,8 +18,41 @@ per-track details in [docs/TRACKS.md](docs/TRACKS.md).
 Mining BBC is not mainly about selling it. The point is to use it: paying for contract
 deployment, storage deposits, minting in-game assets and NFTs, gas for your own games,
 and running agents. A game developer with a GPU can mine what they need to deploy and
-run their game. BBC can be transferred when someone needs to move it; that is not the
-reason the chain exists.
+run their game. An agent can do the same on the GPU it already runs on, and use what
+it mines for gas, deploys, and session-key spend limits. BBC can be transferred when
+someone needs to move it; that is not the reason the chain exists.
+
+## Easy agent mining
+
+Agents do not mine by doing AI work. That is not a sound consensus mechanism, and it
+is not part of BBC. An agent is an *operator* of the same ProgPoW miner that gamers
+use (SPEC.md §4.3). It runs the headless `bbc-miner` engine on the machine it already
+occupies — on a GPU when one is present (CUDA or OpenCL), or on the CPU if not. CPU
+mining works, but only at a small fraction of a GPU's speed; that is participation,
+not profit, and the docs will say so.
+
+The planned agent path, from the spec:
+
+* Operate `bbc-miner` through a JSON command-line interface and a localhost control
+  API protected by a token. The agent can pick the backend and thread count, switch
+  pools, and read JSON-lines telemetry (hashrate, shares, temperature, power, and
+  errors).
+* Configure a **payout address** only. The miner never holds a private key. Pool
+  payouts land in that address, the same way they do for any other miner, and can
+  be spent on gas and deploys or used to fund a session key's spend limits.
+* Watch temperature and power. The engine honors temperature and power limits by
+  default and does not auto-overclock or download kernels at runtime.
+* Use the MCP and RPC surface for mining stats (a default-on read tool) and the
+  planned mining-ops agent template, which runs the miner, watches temperatures,
+  and reports status.
+
+The intended design, a step further than the spec currently spells out, is that this
+should be easy for an agent end to end: start and stop mining through the same
+agent-facing MCP and RPC APIs, run headless as the default on the box the agent
+already uses, and prefer the GPU when it would otherwise sit idle, within the
+planned temperature, power, and thread controls. None of that ships in Phase 1.
+GPU backends, the miner app, and agent onboarding are later tracks (T6, T11, and
+T13).
 
 ## Quantum resistance
 
@@ -88,7 +123,7 @@ native transfers and key rotation already execute and are unit-tested.
 ## Agent-friendly features
 
 JSON-RPC 2.0, REST, SSE, and an **MCP** server are generated from one method table, so
-the docs cannot drift from the code.
+the docs cannot drift from the code. Easy agent mining is covered above.
 
 * `bbc_estimateFee` returns the exact next-block base fee.
 * `bbc_simulate` dry-runs a transaction on the same code path as block execution.
