@@ -111,6 +111,34 @@ received within one block interval, decide with T3 relay data).
   consecutive-height guard (reject or no-op a repeated, skipped or out-of-order height).
   Otherwise state forks between nodes and inflow is stranded. `tests/adversarial/tests/vault_drip.rs`
   pins this behaviour and must stay.
+* **Miner smoothing pool wiring (R-FE-M2, decided 2026-12-06).** The consensus math is done
+  (`bbc_consensus::miner_pool`, `coinbase::BlockFees`); T4 wires it into block execution:
+  * Store the pool balance as the native account at `miner_pool_address()`
+    (`H("BBC/v1/miner-pool")`) inside the state root, so it follows reorgs. Store the
+    `MinerPool` value (balance, height, lifetime in/released) alongside the block's
+    post-state; the next block settles on **its parent's** value, never the tip's.
+  * Per block, in order: (1) read `release = MinerPool::next_release` from the parent
+    state, before executing any tx; (2) execute txs, accumulating
+    `BlockFees::add_tx(gas_used_i × base_fee, tip_i)` **per tx** (miner half
+    `floor(fee_i / 2)`); (3) `MinerPool::settle(params, height, coinbase_outputs, &fees)`
+    validates `outputs ≤ subsidy + release + tips` and returns the child pool state;
+    (4) apply `pool_after`, credit `vault_inflow` with exactly one vault `on_block` call.
+    `settle` enforces `height == parent + 1`; do not bypass it with `settle_coinbase`.
+  * Replace the Phase-1 base-fee debit-without-credit in `apply_tx` and the direct tip
+    credit to `env.miner` with this flow (tips must be counted once: either credited per
+    tx and excluded from the coinbase cap, or claimed only through the coinbase, not both).
+  * Keep the keyless rules: `apply_tx` already rejects the pool as sender, transfer
+    recipient and block miner (`TxError::ReservedAddress`), and the coinbase rejects it as
+    an output. Contract value transfers (T5/T5b), native-module payouts, genesis
+    allocations and any future account-creation path must reject it too. No RPC writes it.
+  * Receipts: `base_fee_to_miner` means "credited to the miner pool". Flip
+    `fee_split_live` to `true` only once (1)–(4) run in block processing and the
+    receipts come from the executor.
+  * Acceptance additions: over a random block stream (10^5), the state's pool account
+    equals `MinerPool::balance()`; `pool + Σ vault inflow + Σ fees paid to miners = Σ
+    fees in`; total native supply = Σ minted ≤ cap; a reorg to a competing branch
+    reproduces the branch's pool balance bit-for-bit (the `reorg_pool_follows_chain_state`
+    unit test at state level); a block whose coinbase claims its own base fee is rejected.
 
 **Acceptance:**
 * Invariants under a random tx stream (proptest, 10^5 cases):

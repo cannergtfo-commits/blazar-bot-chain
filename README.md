@@ -98,7 +98,7 @@ GPU backends and the miner app are later tracks (T6 and T11). On `main`, the Pro
 | Block time | 30 seconds |
 | Reward | Ramps to 2.5 BBC over the first 86,400 blocks; then 2.5 BBC, halving every 4,200,000 blocks |
 | Supply | Hard cap. Issuance converges to about **20.89 million BBC** (the slow start permanently forgoes about 108,000 BBC). Hard ceiling: 21,000,000 BBC. No tail emission. |
-| Fees | EIP-1559 style. The next block's base fee is deterministic, so `bbc_estimateFee` returns the exact minimum. Of each transaction's base fee, half is paid to the block's miner and half is credited to a protocol-native, opt-in holder staking vault that has no admin key. Tips go entirely to the miner. Nothing is burned. Supply grows only through mining rewards. |
+| Fees | EIP-1559 style. The next block's base fee is deterministic, so `bbc_estimateFee` returns the exact minimum. Of each transaction's base fee, half goes to miners through a keyless protocol miner pool that pays it out evenly over about a day (so no miner profits from stuffing its own block), and half is credited to a protocol-native, opt-in holder staking vault that has no admin key. Tips go entirely to the block's miner. Nothing is burned. Supply grows only through mining rewards. |
 
 The base fee moves by at most one-eighth per block around a 50% gas target, with a
 floor of `min_base_fee` (SPEC.md §4.8 and §13.1).

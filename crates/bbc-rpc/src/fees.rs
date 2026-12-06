@@ -4,9 +4,12 @@
 //! header: two nodes at the same head return byte-identical answers, and there is no
 //! mempool sampling an attacker could skew.
 //!
-//! Of each transaction's base fee (`gas_used × base_fee`), half (rounded down) is paid
-//! to the block's miner and the remainder to the protocol-native holder staking vault.
-//! Tips go 100% to the miner. Nothing is burned.
+//! Of each transaction's base fee (`gas_used × base_fee`), half (rounded down) is the
+//! miner half and the remainder goes to the protocol-native holder staking vault. The
+//! miner half is credited to the keyless protocol miner pool and released to miners over
+//! ~2,880 blocks (`floor(pool / 2880)` per block, R-FE-M2), not to the miner of the
+//! block that includes the tx. Tips go 100% to that block's miner. Nothing is burned.
+//! The JSON field keeps its name `base_fee_to_miner` (it is still the miners' share).
 
 use crate::backend::Head;
 use bbc_consensus::fees::next_base_fee;
@@ -17,7 +20,7 @@ use serde::Serialize;
 /// only order txs within a block (the base fee is deterministic and not burned).
 pub const TIPS: [u128; 3] = [1_000_000_000, 2_000_000_000, 5_000_000_000];
 
-/// Share of every base fee paid to the block's miner, as a fraction `NUM/DEN`.
+/// Miner share of every base fee (paid via the miner pool), as a fraction `NUM/DEN`.
 /// Matches `bbc_consensus::fees::{BASE_FEE_MINER_NUM, BASE_FEE_MINER_DEN}` on
 /// `wave1-crypto-consensus`.
 pub const BASE_FEE_MINER_NUM: u128 = 1;
@@ -76,7 +79,8 @@ fn mul_div_floor(a: u128, num: u128, den: u128) -> u128 {
 /// Flattened onto receipts, simulations and (when a gas limit is given) fee estimates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TxFees {
-    /// Miner share of the base fee (`floor(base_fee_total / 2)`).
+    /// Miner share of the base fee (`floor(base_fee_total / 2)`), credited to the miner
+    /// pool and released to miners over ~2,880 blocks (not to this block's miner at once).
     pub base_fee_to_miner: String,
     /// Vault share of the base fee (the remainder). `base_fee_to_miner + base_fee_to_vault`
     /// equals the base fee total.
