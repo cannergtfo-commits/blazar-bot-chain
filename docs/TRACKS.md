@@ -154,6 +154,15 @@ received within one block interval, decide with T3 relay data).
 * Telemetry JSON schema is validated in tests.
 * No private key paths exist anywhere in the miner.
 * RTX 2070 Super benchmark published.
+* **Kernel-vs-verifier test (required, gate for any testnet miner release).** Upstream
+  ProgPoW CUDA/OpenCL kernels apply Keccak padding words that the published 0.9.4 vectors
+  (and therefore our verifier) do not, and KawPoW-derived kernels use other constants. CI
+  must run the GPU kernel and `bbc_pow::progpow::hash` on the 5 pinned `BBC_VECTORS` in
+  `bbc-pow/tests/progpow_vectors.rs` plus 10^4 random (header, nonce, height) triples
+  across a period boundary and an epoch boundary, and require byte-identical `mix_hash`
+  and `final_hash`. Publish the vectors in SPEC §4.1.1 for third-party miners. Hardware
+  benchmarks must cover NVIDIA and AMD across 2-3 generations before the ProgPoW
+  parameters are finalised (SPEC §4.1.1).
 
 ## T7 Agent API (`bbc-rpc`, `bbc-mcp`)
 **Interfaces:** ✅ `METHODS` table, `errors`, ✅ `bbc_mcp::tools`.
@@ -181,6 +190,33 @@ received within one block interval, decide with T3 relay data).
 **Acceptance:**
 * A 4-node devnet in CI mines 100 blocks, survives the kill/restart of one node and a
   network partition, and converges.
+
+**Header/PoW DoS requirements (security review R-FE-M1; T2 delivered the `bbc-pow` half:
+claimed-mix pre-check, single-flight builds, LRU with a pinned tip window). The node must
+add all of the following before testnet, each with a test:**
+* **Epoch window.** Outside initial sync, reject a header whose epoch is outside
+  `[tip_epoch - 1, tip_epoch + 1]` *before* any PoW call, and call
+  `bbc_pow::progpow::pin_tip_epoch(tip_epoch)` whenever the tip's epoch changes. During
+  IBD the epoch follows the header chain being synced (headers connect in order), and
+  only one IBD peer's headers are verified at a time.
+* **Max reorg depth / checkpoint floor.** Never accept a fork whose fork point is deeper
+  than the configured max reorg depth (default 1,000 blocks) or below the last release
+  checkpoint. This is a *storage/relay* rule for side branches, not a consensus rule
+  (SPEC §4.6: a consensus max-depth rule can split the network); a node that is offline
+  longer than the depth resyncs from its checkpoint.
+* **Side-branch low-work limits.** Headers presync / minimum-chain-work before a side
+  branch is stored (Bitcoin's low-difficulty header-spam lesson); bound `ChainIndex`
+  side-branch memory (headers per branch and in total) and evict by least work.
+* **Per-peer build budgets.** At most 1 off-window epoch-cache build per peer per hour
+  (token bucket); invalid-PoW headers and shares count toward the ban score; disconnect on
+  the first invalid mix after a passing pre-check (a passing pre-check costs the sender
+  about target-difficulty work, so it is not free spam); P2Pool shares get their own
+  token bucket.
+* **Concurrency.** Header verification runs on a bounded worker pool; `EpochCache` already
+  serialises builds, so waiting workers must not hold other locks.
+* **Tests:** an adversarial run that cycles 100 distinct old epochs from many peers keeps
+  the tip epoch cached, builds at most 1 cache at a time, and keeps header-accept
+  latency for the tip bounded.
 
 ## T9 SDKs + Wallet (`bbc-sdk`, TS/Python)
 **Work:**

@@ -16,6 +16,7 @@
 
 use crate::ethash::{self, Item, LightCache, SeedKind};
 pub use bbc_types::params::{PROGPOW_BBC_PROPOSED, PROGPOW_REFERENCE_0_9_4, ProgPowParams};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Lanes that work together on one hash.
@@ -662,20 +663,6 @@ pub fn hash_variant(
 // ----------------------------------------------------------------------------------
 // Shared epoch-context cache.
 
-const CONTEXT_CACHE_SLOTS: usize = 3;
-
-fn contexts() -> &'static Mutex<Vec<Arc<EpochContext>>> {
-    static C: OnceLock<Mutex<Vec<Arc<EpochContext>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn same(c: &EpochContext, cfg: &ProgPowConfig, epoch: u32) -> bool {
-    c.epoch == epoch
-        && c.seed == cfg.seed
-        && c.parents == cfg.variant.dataset_parents
-        && c.params == cfg.params
-}
-
 /// Epoch of `height` under `cfg`, refusing epochs above `cfg.max_epoch`.
 pub fn epoch_of(cfg: &ProgPowConfig, height: u64) -> Result<u32, ProgPowError> {
     let e = height
@@ -688,30 +675,202 @@ pub fn epoch_of(cfg: &ProgPowConfig, height: u64) -> Result<u32, ProgPowError> {
     Ok(e)
 }
 
-/// Get (building and caching if needed) the context for `height`.
+/// Slots in the process-wide epoch cache: three pinned tip-window epochs
+/// (`tip-1`, `tip`, `tip+1`) plus one ordinary LRU slot for IBD and reorgs.
+pub const CONTEXT_CACHE_SLOTS: usize = 4;
+
+type Built = Result<Arc<EpochContext>, ProgPowError>;
+
+struct CacheEntry {
+    epoch: u32,
+    seed: SeedKind,
+    parents: u32,
+    params: ProgPowParams,
+    /// Single-flight cell: the first caller builds, every other caller for the same key
+    /// blocks on this cell and shares the result.
+    cell: Arc<OnceLock<Built>>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: Vec<CacheEntry>,
+    pinned: Vec<u32>,
+    tick: u64,
+}
+
+/// Cache of epoch contexts: real LRU, tip window pinned, **single-flight** builds.
+///
+/// Security review R-FE-M1: before this, concurrent misses each built their own 48 MiB
+/// copy (N peers = N x 1.5 s and N x 48 MiB) and the FIFO policy let four cycling epochs
+/// evict the tip epoch on every switch. Now:
+/// * one build per (epoch, seed, parents, params) at a time; waiters share the result;
+/// * at most **one build at all** runs at once (global build lock), so a flood of distinct
+///   old epochs cannot multiply CPU and memory;
+/// * hits refresh recency (LRU), and epochs in the pinned tip window are never evicted by
+///   other requests.
+pub struct EpochCache {
+    state: Mutex<CacheState>,
+    build_lock: Mutex<()>,
+    slots: usize,
+    builds: AtomicU64,
+}
+
+impl EpochCache {
+    /// New cache with `slots` entries (>= 1).
+    pub fn new(slots: usize) -> Self {
+        Self {
+            state: Mutex::new(CacheState::default()),
+            build_lock: Mutex::new(()),
+            slots: slots.max(1),
+            builds: AtomicU64::new(0),
+        }
+    }
+
+    /// Number of context builds started so far (for tests and metrics).
+    pub fn builds(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
+    }
+
+    /// Epochs currently held (most recently used last).
+    pub fn cached_epochs(&self) -> Vec<u32> {
+        let g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut v: Vec<&CacheEntry> = g.entries.iter().collect();
+        v.sort_by_key(|e| e.last_used);
+        v.into_iter().map(|e| e.epoch).collect()
+    }
+
+    /// Pin the epochs around the chain tip: `tip_epoch - 1 ..= tip_epoch + 1`. Pinned
+    /// entries are not evicted to make room for other epochs. The node calls this when
+    /// its tip's epoch changes (T8).
+    pub fn pin_tip_window(&self, tip_epoch: u32) {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        g.pinned = vec![
+            tip_epoch.saturating_sub(1),
+            tip_epoch,
+            tip_epoch.saturating_add(1),
+        ];
+        g.pinned.dedup();
+    }
+
+    /// Get or build the context for `epoch` under `cfg`.
+    pub fn get(&self, cfg: &ProgPowConfig, epoch: u32) -> Built {
+        let cell = {
+            let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            g.tick = g.tick.wrapping_add(1);
+            let tick = g.tick;
+            let hit = g.entries.iter_mut().find(|e| {
+                e.epoch == epoch
+                    && e.seed == cfg.seed
+                    && e.parents == cfg.variant.dataset_parents
+                    && e.params == cfg.params
+            });
+            if let Some(e) = hit {
+                e.last_used = tick;
+                Arc::clone(&e.cell)
+            } else {
+                if g.entries.len() >= self.slots {
+                    // Evict the least recently used entry that is not pinned. If every
+                    // slot is pinned (only possible with a tiny cache), evict the LRU one
+                    // anyway rather than refuse service.
+                    let pinned = g.pinned.clone();
+                    let victim = g
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| !pinned.contains(&e.epoch))
+                        .min_by_key(|(_, e)| e.last_used)
+                        .or_else(|| {
+                            g.entries
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, e)| e.last_used)
+                        })
+                        .map(|(i, _)| i);
+                    if let Some(i) = victim {
+                        g.entries.swap_remove(i);
+                    }
+                }
+                let cell = Arc::new(OnceLock::new());
+                g.entries.push(CacheEntry {
+                    epoch,
+                    seed: cfg.seed,
+                    parents: cfg.variant.dataset_parents,
+                    params: cfg.params,
+                    cell: Arc::clone(&cell),
+                    last_used: tick,
+                });
+                cell
+            }
+        };
+        // Outside the state lock: slow work never blocks hits on other epochs. Only one
+        // thread runs the closure per cell; the global build lock serialises distinct cells.
+        cell.get_or_init(|| {
+            let _one_at_a_time = self.build_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            EpochContext::build_with(cfg.seed, epoch, cfg.variant.dataset_parents, cfg.params)
+                .map(Arc::new)
+        })
+        .clone()
+    }
+}
+
+fn global_cache() -> &'static EpochCache {
+    static C: OnceLock<EpochCache> = OnceLock::new();
+    C.get_or_init(|| EpochCache::new(CONTEXT_CACHE_SLOTS))
+}
+
+/// Pin the tip window in the process-wide cache (see [`EpochCache::pin_tip_window`]).
+pub fn pin_tip_epoch(tip_epoch: u32) {
+    global_cache().pin_tip_window(tip_epoch);
+}
+
+/// Epochs held by the process-wide cache (LRU order, most recent last).
+pub fn cached_epochs() -> Vec<u32> {
+    global_cache().cached_epochs()
+}
+
+/// Get (building and caching if needed) the context for `height` from the process-wide
+/// cache.
 pub fn context_for(cfg: &ProgPowConfig, height: u64) -> Result<Arc<EpochContext>, ProgPowError> {
     let epoch = epoch_of(cfg, height)?;
-    {
-        let guard = contexts().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(c) = guard.iter().find(|c| same(c, cfg, epoch)) {
-            return Ok(Arc::clone(c));
-        }
+    global_cache().get(cfg, epoch)
+}
+
+/// Cheap pre-check (R-FE-M1): the final hash a header **claims**, computed from
+/// `hash_init` and the claimed `mix` only (two Keccak-f800 calls, ~0.6 us, no epoch
+/// context, no DAG). In 0.9.4 `final = Keccak-f800(hash_init || mix)`, so a header whose
+/// claimed mix does not satisfy the target can be rejected before any cache work. A
+/// passing pre-check proves nothing about the mix itself; the full evaluation must still
+/// bind it. Forging a claimed mix that passes costs about target-difficulty Keccak work.
+///
+/// `None` if the variant's final pass is not `hash_init || mix` (not used by BBC).
+pub fn claimed_final_hash(
+    variant: &Variant,
+    header: &[u8; 32],
+    nonce: u64,
+    claimed_mix: &[u8; 32],
+) -> Option<[u8; 32]> {
+    if variant.final_keccak != FinalKeccak::HashInitDigest {
+        return None;
     }
-    // Build outside the lock; a racing duplicate build is harmless.
-    let built = Arc::new(EpochContext::build_with(
-        cfg.seed,
-        epoch,
-        cfg.variant.dataset_parents,
-        cfg.params,
-    )?);
-    let mut guard = contexts().lock().unwrap_or_else(|p| p.into_inner());
-    if !guard.iter().any(|c| same(c, cfg, epoch)) {
-        if guard.len() >= CONTEXT_CACHE_SLOTS {
-            guard.remove(0);
-        }
-        guard.push(Arc::clone(&built));
+    let mut st = [0u32; 25];
+    st[..8].copy_from_slice(&bytes_to_words(header));
+    st[8] = lo32(nonce);
+    st[9] = hi32(nonce);
+    if variant.padding {
+        st[10] = 0x0000_0001;
+        st[18] = 0x8000_8081;
     }
-    Ok(built)
+    let hash_init = keccak_f800_progpow(st);
+    let mut st = [0u32; 25];
+    st[..8].copy_from_slice(&hash_init);
+    st[8..16].copy_from_slice(&bytes_to_words(claimed_mix));
+    if variant.padding {
+        st[17] = 0x0000_0001;
+        st[24] = 0x8000_8081;
+    }
+    Some(words_to_bytes(&keccak_f800_progpow(st)))
 }
 
 /// Evaluate ProgPoW 0.9.4 under `cfg`.
@@ -723,4 +882,87 @@ pub fn evaluate(
 ) -> Result<ProgPowResult, ProgPowError> {
     let ctx = context_for(cfg, height)?;
     Ok(hash_variant(&ctx, &cfg.variant, height, header, nonce))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    /// Smallest legal parameters so a build takes milliseconds.
+    fn tiny() -> ProgPowConfig {
+        let mut p = PROGPOW_BBC_PROPOSED;
+        p.cache_bytes_init = 1 << 20;
+        p.cache_bytes_growth = 1 << 10;
+        p.dataset_bytes_init = 1 << 28;
+        bbc_config(p)
+    }
+
+    #[test]
+    fn single_flight_one_build_per_epoch_under_contention() {
+        let c = Arc::new(EpochCache::new(4));
+        let cfg = tiny();
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let c = Arc::clone(&c);
+                std::thread::spawn(move || c.get(&cfg, 3).map(|x| x.epoch()))
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().ok().and_then(Result::ok), Some(3));
+        }
+        assert_eq!(c.builds(), 1, "16 racing callers must share one build");
+        // Distinct epochs raced together: exactly one build each.
+        let handles: Vec<_> = (10..14)
+            .flat_map(|e| (0..4).map(move |_| e))
+            .map(|e| {
+                let c = Arc::clone(&c);
+                std::thread::spawn(move || c.get(&cfg, e).is_ok())
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().ok(), Some(true));
+        }
+        assert_eq!(c.builds(), 1 + 4);
+    }
+
+    #[test]
+    fn lru_refreshes_on_hit_and_evicts_least_recent() {
+        let c = EpochCache::new(3);
+        let cfg = tiny();
+        for e in [1, 2, 3] {
+            assert!(c.get(&cfg, e).is_ok());
+        }
+        assert!(c.get(&cfg, 1).is_ok()); // refresh epoch 1
+        assert!(c.get(&cfg, 4).is_ok()); // evicts 2 (least recently used), not 1
+        let held = c.cached_epochs();
+        assert!(held.contains(&1) && held.contains(&3) && held.contains(&4));
+        assert!(!held.contains(&2));
+        assert_eq!(c.builds(), 4);
+    }
+
+    #[test]
+    fn pinned_tip_window_survives_off_window_flood() {
+        let c = EpochCache::new(CONTEXT_CACHE_SLOTS);
+        let cfg = tiny();
+        c.pin_tip_window(100);
+        for e in [99, 100, 101] {
+            assert!(c.get(&cfg, e).is_ok());
+        }
+        let before = c.builds();
+        // Flood with many distinct old epochs: only the single unpinned slot churns.
+        for e in 0..20 {
+            assert!(c.get(&cfg, e).is_ok());
+        }
+        let held = c.cached_epochs();
+        for e in [99, 100, 101] {
+            assert!(held.contains(&e), "pinned epoch {e} was evicted: {held:?}");
+        }
+        assert_eq!(held.len(), CONTEXT_CACHE_SLOTS);
+        assert_eq!(c.builds(), before + 20);
+        // The pinned epochs are hits (no rebuild).
+        for e in [99, 100, 101] {
+            assert!(c.get(&cfg, e).is_ok());
+        }
+        assert_eq!(c.builds(), before + 20);
+    }
 }

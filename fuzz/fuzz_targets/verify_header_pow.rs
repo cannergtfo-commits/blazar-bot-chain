@@ -4,7 +4,8 @@
 //! Properties:
 //! * never panics for any height (including far beyond `MAX_EPOCH`), nonce, mix, target;
 //! * `verify` is consistent with `evaluate`: it accepts iff the recomputed mix equals the
-//!   header's mix and the value is <= target; and the returned value is the evaluated one;
+//!   header's mix and the value is <= target (a claimed mix whose implied value exceeds
+//!   the target is `InsufficientWork` before the mix is bound, R-FE-M1); and the returned value is the evaluated one;
 //! * a header whose mix was copied from the evaluation but whose target is below the
 //!   value is `InsufficientWork`, never accepted.
 //!
@@ -66,7 +67,11 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(v, Err(PowError::EpochTooHigh));
         }
         Ok(out) => {
-            let expect = if out.mix_hash != header.mix_hash {
+            // R-FE-M1 order: the claimed-mix target check runs before the mix is bound.
+            let claimed = algo.claimed_value(&header);
+            let expect = if claimed.is_some_and(|c| c > header.target) {
+                Err(PowError::InsufficientWork)
+            } else if out.mix_hash != header.mix_hash {
                 Err(PowError::BadMix)
             } else if out.value > header.target {
                 Err(PowError::InsufficientWork)
