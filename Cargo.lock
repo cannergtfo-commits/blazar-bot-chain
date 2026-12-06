@@ -168,6 +168,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbc-miner-gpu"
+version = "0.0.1"
+dependencies = [
+ "bbc-crypto",
+ "bbc-pow",
+ "bbc-types",
+ "keccak",
+ "sha3",
+]
+
+[[package]]
 name = "bbc-node"
 version = "0.0.1"
 dependencies = [

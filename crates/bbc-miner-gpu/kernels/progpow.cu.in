@@ -1,0 +1,128 @@
+/* Blazar Bot Chain ProgPoW 0.9.4 CUDA kernel (generated per period by bbc-miner-gpu;
+ * compiled at runtime with NVRTC; never downloaded). One hash per 16-thread lane group;
+ * launch with blockDim.x a multiple of 32 and gridDim.x * blockDim.x / 16 hashes. */
+
+#define PP_CNT_DAG @CNT_DAG@u
+#define PP_MAX_RESULTS @MAX_RESULTS@u
+
+extern "C" __global__ void bbc_dag_generate(const unsigned int *__restrict__ cache,
+                                            unsigned int n_items, uint4 *__restrict__ dag,
+                                            unsigned int start_item, unsigned int count) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= count) return;
+    unsigned int index = start_item + gid;
+    unsigned int item[16];
+    pp_dataset_item(cache, n_items, index, item);
+    for (unsigned int k = 0u; k < 4u; k++)
+        dag[(size_t)index * 4u + k] =
+            make_uint4(item[4u * k], item[4u * k + 1u], item[4u * k + 2u], item[4u * k + 3u]);
+}
+
+extern "C" __global__ void bbc_progpow_search(const uint4 *__restrict__ dag,
+                                              unsigned int num_entries,
+                                              const unsigned int *__restrict__ header,
+                                              unsigned long long start_nonce,
+                                              unsigned long long target_hi64,
+                                              unsigned int *__restrict__ results) {
+    __shared__ unsigned int c_dag[PP_CACHE_WORDS];
+    for (unsigned int i = threadIdx.x; i < PP_CACHE_WORDS / 4u; i += blockDim.x) {
+        uint4 v = dag[i];
+        c_dag[4u * i] = v.x;
+        c_dag[4u * i + 1u] = v.y;
+        c_dag[4u * i + 2u] = v.z;
+        c_dag[4u * i + 3u] = v.w;
+    }
+    __syncthreads();
+
+    const unsigned int lane = threadIdx.x & 15u;
+    const unsigned long long nonce =
+        start_nonce + (((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) >> 4);
+    unsigned int hdr[8];
+    for (unsigned int i = 0u; i < 8u; i++) hdr[i] = header[i];
+    unsigned int hinit[8];
+    pp_hash_init(hdr, nonce, hinit);
+    const unsigned long long seed = ((unsigned long long)hinit[1] << 32) | hinit[0];
+    unsigned int mix[PP_REGS];
+    pp_fill_mix(seed, lane, mix);
+
+    for (unsigned int l = 0u; l < PP_CNT_DAG; l++) {
+        unsigned int leader0 = __shfl_sync(0xffffffffu, mix[0], l % PP_LANES, PP_LANES);
+        unsigned int base = leader0 % num_entries;
+        uint4 d = dag[(size_t)base * PP_LANES + ((lane ^ l) % PP_LANES)];
+        bbc_progpow_loop(mix, c_dag, d.x, d.y, d.z, d.w);
+    }
+
+    unsigned int lh = PP_FNV_OFFSET;
+    PP_UNROLL
+    for (unsigned int i = 0u; i < PP_REGS; i++) lh = pp_fnv1a(lh, mix[i]);
+    unsigned int digest[8];
+    for (unsigned int i = 0u; i < 8u; i++) digest[i] = PP_FNV_OFFSET;
+    for (unsigned int l = 0u; l < PP_LANES; l++) {
+        unsigned int v = __shfl_sync(0xffffffffu, lh, l, PP_LANES);
+        digest[l % 8u] = pp_fnv1a(digest[l % 8u], v);
+    }
+    if (lane == 0u) {
+        unsigned int fin[8];
+        pp_hash_final(hinit, digest, fin);
+        if (pp_final_hi64(fin) <= target_hi64) {
+            unsigned int slot = atomicAdd(&results[0], 1u);
+            if (slot < PP_MAX_RESULTS) {
+                results[1u + 2u * slot] = (unsigned int)nonce;
+                results[2u + 2u * slot] = (unsigned int)(nonce >> 32);
+            }
+        }
+    }
+}
+
+/* Debug entry for the kernel-vs-verifier test: writes mix digest and final hash of one
+ * nonce per lane group (out: 16 words per hash). */
+extern "C" __global__ void bbc_progpow_hash_debug(const uint4 *__restrict__ dag,
+                                                  unsigned int num_entries,
+                                                  const unsigned int *__restrict__ header,
+                                                  const unsigned long long *__restrict__ nonces,
+                                                  unsigned int n, unsigned int *__restrict__ out) {
+    __shared__ unsigned int c_dag[PP_CACHE_WORDS];
+    for (unsigned int i = threadIdx.x; i < PP_CACHE_WORDS / 4u; i += blockDim.x) {
+        uint4 v = dag[i];
+        c_dag[4u * i] = v.x;
+        c_dag[4u * i + 1u] = v.y;
+        c_dag[4u * i + 2u] = v.z;
+        c_dag[4u * i + 3u] = v.w;
+    }
+    __syncthreads();
+    const unsigned int lane = threadIdx.x & 15u;
+    unsigned int hid = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
+    const unsigned int valid = hid < n;
+    if (!valid) hid = 0u; /* keep every lane in the shuffles */
+    const unsigned long long nonce = nonces[hid];
+    unsigned int hdr[8];
+    for (unsigned int i = 0u; i < 8u; i++) hdr[i] = header[i];
+    unsigned int hinit[8];
+    pp_hash_init(hdr, nonce, hinit);
+    const unsigned long long seed = ((unsigned long long)hinit[1] << 32) | hinit[0];
+    unsigned int mix[PP_REGS];
+    pp_fill_mix(seed, lane, mix);
+    for (unsigned int l = 0u; l < PP_CNT_DAG; l++) {
+        unsigned int leader0 = __shfl_sync(0xffffffffu, mix[0], l % PP_LANES, PP_LANES);
+        unsigned int base = leader0 % num_entries;
+        uint4 d = dag[(size_t)base * PP_LANES + ((lane ^ l) % PP_LANES)];
+        bbc_progpow_loop(mix, c_dag, d.x, d.y, d.z, d.w);
+    }
+    unsigned int lh = PP_FNV_OFFSET;
+    PP_UNROLL
+    for (unsigned int i = 0u; i < PP_REGS; i++) lh = pp_fnv1a(lh, mix[i]);
+    unsigned int digest[8];
+    for (unsigned int i = 0u; i < 8u; i++) digest[i] = PP_FNV_OFFSET;
+    for (unsigned int l = 0u; l < PP_LANES; l++) {
+        unsigned int v = __shfl_sync(0xffffffffu, lh, l, PP_LANES);
+        digest[l % 8u] = pp_fnv1a(digest[l % 8u], v);
+    }
+    if (lane == 0u && valid) {
+        unsigned int fin[8];
+        pp_hash_final(hinit, digest, fin);
+        for (unsigned int i = 0u; i < 8u; i++) {
+            out[16u * hid + i] = digest[i];
+            out[16u * hid + 8u + i] = fin[i];
+        }
+    }
+}
