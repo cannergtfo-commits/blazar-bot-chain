@@ -3,8 +3,9 @@
 //! Spec: SPEC.md §4.8.1. Summary:
 //! * A **native module** (not a contract). No admin key, no owner, no parameters that can
 //!   be changed without a hard fork.
-//! * Inflow: the vault half of every base fee plus any fees a miner left unclaimed
-//!   ([`crate::coinbase`]). Nothing is burned.
+//! * Inflow: the vault half of every base fee plus any tips a miner left unclaimed
+//!   ([`crate::coinbase`]). Nothing is burned. (The miner half goes to the miner
+//!   smoothing pool, [`crate::miner_pool`]; an unclaimed pool release stays there.)
 //! * Reward-per-share accumulator (Synthetix / MasterChef style): O(1) per action.
 //!   `acc` is scaled by [`ACC_PRECISION`] = 10^30 and every division rounds **down**, so
 //!   the sum of all claims can never exceed the inflow. Rounding dust and any inflow

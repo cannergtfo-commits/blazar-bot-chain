@@ -75,6 +75,10 @@ pub fn rejection(e: &TxError) -> Rejection {
         TxError::InsufficientFunds => ("InsufficientFunds", None),
         TxError::Overflow => ("Overflow", None),
         TxError::Unsupported => ("Unsupported", None),
+        TxError::ReservedAddress => (
+            "ReservedAddress",
+            Some("the keyless miner pool address cannot send, receive or mine".into()),
+        ),
     };
     Rejection {
         reason: reason.to_string(),

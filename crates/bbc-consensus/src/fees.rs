@@ -1,4 +1,5 @@
-//! EIP-1559-style base fee (burned) plus miner tip.
+//! EIP-1559-style base fee plus miner tip. Nothing is burned: the base fee is split
+//! between the miner pool and the holder vault ([`split_base_fee`], SPEC §4.8).
 //!
 //! The next base fee depends only on the parent header, so wallets and bots can compute
 //! the exact minimum fee for the next block with no guessing (`bbc_estimateFee`).
@@ -50,8 +51,9 @@ fn compute(params: &ChainParams, base: u128, used: u64) -> Option<u128> {
     }
 }
 
-/// Share of every base fee paid to the block's miner, as a fraction `NUM/DEN`. The rest
-/// goes to the native holder-staking vault. **Nothing is burned** (owner decision,
+/// Miner share of every base fee, as a fraction `NUM/DEN`. It is credited to the keyless
+/// miner smoothing pool and released to miners over ~2,880 blocks
+/// ([`crate::miner_pool`], R-FE-M2). The rest goes to the native holder-staking vault. **Nothing is burned** (owner decision,
 /// 2026-12-06; SPEC.md §4.8).
 pub const BASE_FEE_MINER_NUM: u128 = 1;
 /// Denominator of [`BASE_FEE_MINER_NUM`].
@@ -66,7 +68,8 @@ pub struct BaseFeeSplit {
     pub vault: u128,
 }
 
-/// Split a block's summed base fee (`Σ gas_used_i * base_fee`). The miner half is rounded
+/// Split one transaction's base fee (`gas_used * base_fee`; consensus splits per tx via
+/// [`crate::coinbase::BlockFees::add_tx`]). The miner half is rounded
 /// down and the vault takes the remainder, so `miner + vault == total` with no rounding leak.
 pub fn split_base_fee(total: u128) -> BaseFeeSplit {
     // total * 1 / 2 cannot overflow; generic NUM/DEN uses a 256-bit-safe path.
