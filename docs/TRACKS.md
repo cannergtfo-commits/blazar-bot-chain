@@ -98,14 +98,21 @@ received within one block interval, decide with T3 relay data).
 **Interfaces:**
 * ✅ `StateView`/`StateWrite`, `Account`, `MemoryState`.
 * ✅ `apply_tx`, `BlockEnv`, `Receipt`, `TxError`, `gas`, `modules`.
+* ✅ (Wave 2, branch `wave2-t4-runtime`) `Journaled` undo-log state, `block::apply_block`
+  (receipts + receipts root, coinbase via `MinerPool::settle`, one vault `on_block`),
+  `genesis::apply_genesis`, `vault` (native module 5), `deposit`, `RotateKey { pop }`.
 
 **Work:**
-* JMT authenticated state over SHA3-256 (redb or RocksDB backend).
-* `apply_block` with receipts and the receipts root.
-* Storage deposits.
-* Session keys with scopes, caps, expiry and revocation.
+* JMT authenticated state over SHA3-256 (redb or RocksDB backend). **Open:** `MemoryState`
+  still uses the placeholder sorted-leaf Merkle root (now committing every field).
+* ✅ `apply_block` with receipts and the receipts root.
+* ✅ Storage deposits (`bbc_runtime::deposit`; payer pays growth, the freeing tx's payer is
+  refunded; rate a proposal). **Open (R-B1-L1):** cold/warm read/write benchmarks on the
+  real backend with a ≥10 GB state, needs the JMT backend first.
+* Session keys with scopes, caps, expiry and revocation. **Open.**
 * Native modules: tokens (1), NFTs/items (2), channels (3), agents registry (4).
-* Coinbase handling.
+  **Open** (`Unsupported`); the vault is module 5 (✅).
+* ✅ Coinbase handling.
 * **Vault drip (R-FE-L1, head of security).** The vault carry drips per *credit call*, not
   per height. The runtime must call `on_block` **exactly once per block**, with a
   consecutive-height guard (reject or no-op a repeated, skipped or out-of-order height).
@@ -140,8 +147,17 @@ received within one block interval, decide with T3 relay data).
     reproduces the branch's pool balance bit-for-bit (the `reorg_pool_follows_chain_state`
     unit test at state level); a block whose coinbase claims its own base fee is rejected.
 
-**Must-fix (head of security, review of 5af7a67; not implemented here, `fee_split_live`
-stays false):**
+**Must-fix (head of security, review of 5af7a67). Implemented on `wave2-t4-runtime`,
+pending head-of-security review; `fee_split_live` stays `false` until that review:**
+- ✅ T4-1: tips are paid only through the coinbase (`apply_tx` never credits the miner).
+- ✅ T4-2: per-tx split credited to the pool and vault accounts; `Receipt::burned` removed.
+- ✅ T4-3: vault has its own tag `BBC/v1/vault`; both reserved addresses rejected
+  everywhere listed below (VM `transfer`/sub-call value → `INVALID`).
+- ✅ T4-4: pool record at `(miner_pool_address, "pool")`, validated `MinerPool::restore`,
+  checked against the pool account at the parent and the child of every block.
+- ✅ T4-5: `settle_coinbase` is `pub(crate)`.
+
+Original text:
 - **T4-1:** count tips exactly once, either credited per tx and excluded from the coinbase cap, or paid only through the coinbase. Add a supply-conservation test across `apply_tx` plus settlement.
 - **T4-2:** `apply_tx` still debits `gas_used × base_fee` and credits it nowhere (`burned`, a Phase-1 placeholder). This directly contradicts "nothing is burned". The RPC `fee_split_live: false` flag stops receipts claiming otherwise. Do not launch or flip the flag until this is replaced by the per-tx split into the pool and the vault.
 - **T4-3:** extend the reserved-address rejection to the VM host `transfer` and sub-calls, `CallContract.value`, native-module payouts, genesis allocations and contract-address derivation. Give the vault address its own keyless tag. Add tests.

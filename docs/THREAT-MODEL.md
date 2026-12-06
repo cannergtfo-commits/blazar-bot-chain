@@ -49,7 +49,8 @@ its PR.
 * **Cross-scheme signature reuse (R27-L5).** Scheme id now bound into the tx signing
   message.
 * **Key rotation to an unusable key (I-4).** Proof-of-possession message and check fixed in
-  `bbc-crypto::keys`; T4 must carry it in `RotateKey`.
+  `bbc-crypto::keys`; `RotateKey` carries it (`pop`, verified against `key_epoch + 1`, so
+  a proof cannot be replayed after the epoch moves) since T4.
 * **Wallet seed theft at rest.** Argon2id + XChaCha20-Poly1305 keystore; bounded KDF params
   on open so a hostile file cannot exhaust memory; wrong password = tamper = one error.
 * **PoW verifier mis-wiring (R27-L1).** `validate_header` rejects verifiers not bound to
@@ -74,7 +75,8 @@ its PR.
   pool; supply changes only by subsidy; release ≤ parent pool and never includes the
   block's own fees; exactly one settlement per height; vault payouts ≤ inflows (exact
   scaled accumulator, rounding down). Pool and vault have no admin key; the pool address
-  is refused as tx sender, recipient, block miner and coinbase output. Warm-up defeats
+  and the vault address are refused as tx sender, recipient, call target, block miner,
+  coinbase output, contract transfer/value target and genesis allocation (T4-3). Warm-up defeats
   just-in-time staking; unbonding delay bounds fast exits. Residual (SPEC §4.8.2,
   R-FM-M1): pure self-dealing recovers only ≈ (h + s)/2 per unit stuffed and is a loss at
   ε = 1; "always a loss" for a pure miner (`s = 0`) holds only for ε ≥ 0.25. At ε ≤ 0.1,

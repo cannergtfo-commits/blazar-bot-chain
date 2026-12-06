@@ -480,10 +480,18 @@ main input if D1 is ever revisited (a hard fork).
   stuffed fee is released to whoever mines the next ~2,880 blocks. It also removes the
   fee-sniping incentive to reorg a single fee-rich block. The residual incentives are
   quantified in §4.8.2.
-* **Runtime gap (for T4):** `bbc-runtime` still debits the base fee in `apply_tx` without
-  crediting it anywhere (Phase-1 placeholder) and credits tips to `env.miner` directly.
-  T4 must route both through `BlockFees` + `MinerPool::settle` and the vault before
-  testnet, and only then set `fee_split_live` to `true`.
+* **Runtime (T4, `bbc-runtime`).** `apply_tx` splits each tx's base fee with
+  `split_base_fee` and credits the miner half to the pool account and the vault half to
+  the vault account at once, exactly as the receipt reports. The tip is debited from the
+  sender and paid **only** through the coinbase (never credited per tx), so tips count
+  once. `block::apply_block` checks the stored `MinerPool` record against the pool account
+  (parent state), executes the txs (accumulating `BlockFees` per tx), settles through
+  `MinerPool::settle` only, pays the outputs, moves the release out of the pool account,
+  sends unclaimed tips to the vault, re-checks record == account (child state) and calls
+  the vault `on_block` exactly once. Any failure rejects the whole block with no state
+  change. The pool record (`MinerPool::to_bytes`, 56 bytes) lives in state storage at
+  `(miner_pool_address, "pool")`, inside the state root. `fee_split_live` flips to `true`
+  only after head-of-security review.
 
 #### 4.8.1 Holder staking vault (native module; state machine is T4)
 * Protocol-native module with **no admin key and no owner**; parameters change only by
@@ -509,6 +517,17 @@ main input if D1 is ever revisited (a hard fork).
   `claim`, `on_block`) and the accumulator math (`VaultAcc`, `pending`) are fixed in Wave
   1; T4 implements the state machine, storage and the `Stake`/`Unstake`/`Claim` actions.
 * Invariant for T4: Σ claims + Σ pending + carry ≤ Σ vault inflows, at every block.
+* **T4 implementation (`bbc_runtime::vault`, native module 5, transactions only; not
+  callable from contracts).** Address `H("BBC/v1/vault")` (keyless, own tag). Methods:
+  `STAKE = 0` (args: amount, u128 LE, ≥ `MIN_STAKE`), `UNSTAKE = 1` (amount, from the
+  effective stake only; a remainder below `MIN_STAKE` is refused), `WITHDRAW = 2` (all
+  matured unbonding), `CLAIM = 3`. Gas `VAULT_OP = 40,000`. A failing vault operation makes
+  the tx invalid (never included), so no fee is taken for it. Records in vault storage:
+  `"state"` (accumulator + last height, 104 B), `"pos/" ‖ address` (112 B, deleted when
+  empty), `"warm/" ‖ height_be` (addresses whose warm-up ends at that height; promotion
+  happens in `on_block` before that block's credit). A top-up restarts the warm-up of all
+  still-warming stake (conservative; never earlier than the newest stake's). Unbonding
+  restarts on each unstake. `on_block` rejects any height other than last + 1.
 * Because the next base fee is deterministic, `bbc_estimateFee` returns the **exact**
   minimum for the next block. Bots never guess.
 * Single-dimensional gas in v1, with bytes priced through per-byte gas. Separate
@@ -655,6 +674,8 @@ remove that class.
   immutable or freezable metadata hashes, royalties as a signalled field, and atomic swaps
   (no escrow drift).
 * **Channels (module 3):** game and session channels (§7.2).
+* **Agents registry (module 4).**
+* **Holder staking vault (module 5, §4.8.1):** implemented in T4. Transactions only.
 * Contracts can call native modules through host functions. DeFi (AMMs, lending) is built
   as contracts on top of native tokens.
 
@@ -768,6 +789,14 @@ Target: **"agent plugged in" in under 10 minutes**, safely.
   refunds the deposit, NEAR-style. Nothing is evicted by surprise, the cost is predictable
   for designers, and state growth is bounded by locked supply. The deposit rate is set
   with T4 benchmarks.
+* **T4 (proposal, `bbc_runtime::deposit`):** `PER_BYTE = 10^13` base units (0.00001 BBC;
+  1 BBC per 100 KB). A slot is charged `64 + key + value` bytes, a contract
+  `128 + code` bytes. The tx sender pays for growth when a write or deploy increases a
+  contract's charged bytes; shrinking or deleting refunds the difference to the sender of
+  the freeing tx. Deposits are held on the contract's `storage_deposit` (counted in
+  supply), never burned. A tx that cannot pay its deposit is included as failed: all its effects roll back and
+  it still pays its gas fee.
+  Bounded total: `SUPPLY_CAP / PER_BYTE` ≈ 2.1 TB.
 * Native NFTs and tokens have compact fixed-size records, so game items are cheap.
 
 ### 7.2 High-frequency logic: session channels

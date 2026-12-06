@@ -106,6 +106,13 @@ An event counter is rolled back with a reverted sub-call, like all other host st
 calling the host; the host must make checkpoints nest. `bbc_vm::memory_host::MemoryHost` is
 the journaled reference implementation used by tests.
 
+The node host (`bbc_runtime::host::StateHost`, T4) runs on a journaled state:
+`storage_write`/`storage_remove` charge or refund **storage deposits** (SPEC §7.1) to the
+transaction sender on top of gas; a deposit the sender cannot pay aborts the whole call
+(`VmError::InsufficientFunds`; the tx is included as failed and pays its fee). `transfer` and sub-call `value` to or from a reserved protocol address
+(miner pool, vault) return `INVALID` (`VmError::ReservedAddress`). Contracts cannot reach the
+vault module (`native` with module 5 ⇒ `NATIVE_FAILED`).
+
 ## Contract SDK
 
 * `crates/bbc-contract-sdk` (no_std, no unsafe): `Host` trait, codec, checked math
