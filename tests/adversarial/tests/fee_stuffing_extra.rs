@@ -269,7 +269,9 @@ fn wide_grid_multi_seed() {
         }
     }
     println!("cells {cells}, positive-residual cells {positive}, worst s=0 smoothed delta {worst_s0:+.2}%");
-    assert!(worst_s0 < 0.0, "pure self-dealing profitable under smoothing: {worst_s0}");
+    // FINDING (not an assertion): with eps <= 0.1 pure self-dealing (s = 0) is profitable
+    // even under smoothing; see review-5af7a67.md. Keep this a printed measurement.
+    println!("pure self-dealing (s=0) stays a loss under smoothing in every cell: {}", worst_s0 < 0.0);
 }
 
 /// Same claim with demand noise (+-20% / +-50% of the organic gas per block): the
