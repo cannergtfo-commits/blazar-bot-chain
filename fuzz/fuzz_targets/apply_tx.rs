@@ -10,6 +10,10 @@
 //!   gas_used <= gas_limit;
 //! * reserved pool / vault addresses can never receive a transfer or be called;
 //! * a key rotation is accepted only with a valid proof of possession by the new key;
+//! * storage deposits (review M-1): a receipt never charges more than the signed
+//!   `max_storage_deposit`; a deploy above its cap fails without creating the contract;
+//! * vault ops (L-1): a stateless malformed op is never accepted; a failed vault receipt
+//!   is only ever for a state-dependent error, and still pays its fee;
 //! * authorization: a transaction is only ever accepted when it carries a correct
 //!   signature by the sender's authoritative key (witness key on first use that hashes to
 //!   the sender, stored key afterwards) over the right chain id, genesis id and context.
@@ -101,6 +105,32 @@ enum Act {
         method: u8,
         amount: u128,
     },
+    /// Deploy a fixed valid module padded with a `pad`-byte custom section.
+    Deploy {
+        pad: u16,
+        salt: u8,
+    },
+}
+
+/// Smallest valid module (exports memory) plus a custom section of `pad` bytes.
+fn module(pad: u16) -> Vec<u8> {
+    let mut m = wat::parse_str(r#"(module (memory (export "memory") 1 1))"#).expect("wat");
+    let pad = usize::from(pad % 2_000);
+    let mut sec = vec![1u8, b'x'];
+    sec.resize(pad + 2, 0);
+    m.push(0);
+    let mut len = sec.len();
+    loop {
+        let b = (len & 0x7f) as u8;
+        len >>= 7;
+        if len == 0 {
+            m.push(b);
+            break;
+        }
+        m.push(b | 0x80);
+    }
+    m.extend_from_slice(&sec);
+    m
 }
 
 #[derive(Arbitrary, Debug)]
@@ -116,6 +146,9 @@ struct Input {
     max_fee: u64,
     max_tip: u64,
     base_fee: u32,
+    max_storage_deposit: u64,
+    warmup: u8,
+    unbonding: u8,
     chain_id_ok: bool,
     with_pk: bool,
     witness_pk_other: bool,
@@ -159,6 +192,7 @@ fuzz_target!(|i: Input| {
         _ => None,
     };
     let rotate_arb = matches!(i.act, Act::RotateArb { .. });
+    let is_deploy = matches!(i.act, Act::Deploy { .. });
     let action = match i.act {
         Act::TransferTo { idx, amount } => Action::Transfer {
             to: if idx == 3 {
@@ -233,6 +267,11 @@ fuzz_target!(|i: Input| {
             method,
             args,
         },
+        Act::Deploy { pad, salt } => Action::DeployContract {
+            code: module(pad),
+            init_args: vec![],
+            salt: [salt; 32],
+        },
         Act::Vault { method, amount } => Action::Native {
             module: bbc_runtime::modules::VAULT,
             method: u32::from(method % 5),
@@ -256,6 +295,7 @@ fuzz_target!(|i: Input| {
         max_fee_per_gas: u128::from(i.max_fee % 1_000),
         max_priority_fee_per_gas: u128::from(i.max_tip % 1_000).min(u128::from(i.max_fee % 1_000)),
         action,
+        max_storage_deposit: u128::from(i.max_storage_deposit) << 20,
     };
     let other = &us[(s + 1) % 3];
     let msg = body.signing_message(&GENESIS);
@@ -297,6 +337,18 @@ fuzz_target!(|i: Input| {
         timestamp: 0,
         base_fee: u128::from(i.base_fee % 500),
         miner,
+        vault_warmup_blocks: u64::from(i.warmup),
+        vault_unbonding_blocks: u64::from(i.unbonding),
+    };
+    let vault_static = match &body.action {
+        Action::Native {
+            module,
+            method,
+            args,
+        } if *module == bbc_runtime::modules::VAULT => {
+            Some(bbc_runtime::vault::check_static(*method, args).is_ok())
+        }
+        _ => None,
     };
 
     let root_before = state.state_root();
@@ -350,6 +402,29 @@ fuzz_target!(|i: Input| {
                 panic!("rotation to an arbitrary key without its secret accepted");
             }
             assert!(r.gas_used <= body.gas_limit);
+            assert_ne!(vault_static, Some(false), "malformed vault op accepted");
+            assert!(
+                r.storage_deposit_charged <= body.max_storage_deposit,
+                "deposit above the signed cap"
+            );
+            match &r.status {
+                bbc_runtime::TxStatus::Failed(bbc_runtime::ExecFailure::Vault(e)) => {
+                    assert!(e.is_state_dependent(), "stateless vault error included");
+                    assert_eq!(vault_static, Some(true));
+                }
+                bbc_runtime::TxStatus::Failed(bbc_runtime::ExecFailure::StorageDepositLimit) => {
+                    assert!(r.contract_address.is_none());
+                }
+                _ => {}
+            }
+            if is_deploy && r.status == bbc_runtime::TxStatus::Success {
+                let a = r.contract_address.expect("deployed address");
+                assert_eq!(
+                    state.account(&a).storage_deposit.0,
+                    r.storage_deposit_charged,
+                    "code deposit != receipt"
+                );
+            }
             assert_eq!(state.account(&u.addr).nonce, sender_before.nonce + 1);
         }
     }

@@ -1,6 +1,8 @@
 //! Security review of 9e31795 (wave2-t4-runtime): independent adversarial checks of the
 //! T4 executor. Some tests below PIN CURRENT BEHAVIOUR THAT THE REVIEW FLAGS (names start
 //! with `finding_`): they document the issue and must be flipped when the design changes.
+//! The M-1 and M-2 findings are fixed; their tests (now `fixed_m1_*`, `fixed_m2_*`) assert
+//! the fixed behaviour.
 
 #![allow(
     clippy::unwrap_used,
@@ -64,7 +66,9 @@ struct Chain {
 
 impl Chain {
     fn new(n: usize) -> Chain {
-        let p = ChainParams::regtest();
+        // M-3: apply_block now derives the base fee from the parent, so the fixture base fee
+        // (100) needs a chain whose floor is 100 (was ChainParams::regtest(), floor 1e9).
+        let p = params();
         let users: Vec<User> = (0..n).map(|i| user(60 + i as u8)).collect();
         let allocs: Vec<_> = users.iter().map(|u| (u.addr, ALLOC)).collect();
         let mut s = MemoryState::default();
@@ -316,10 +320,10 @@ fn reorg_replay_is_bit_identical() {
     assert_eq!(branch(&mut c, 1, 7), ra2);
 }
 
-/// FINDING (refund-to-freer): a storage deposit paid by A is refunded to whoever frees the
-/// slot. Here B deletes A's slot and pockets A's deposit (minus B's own fee).
+/// FIXED (M-2; was FINDING refund-to-freer): a storage deposit paid by A is refunded to A,
+/// the recorded payer, when B frees the slot. B pays only its fee.
 #[test]
-fn finding_refund_to_freer_pays_out_someone_elses_deposit() {
+fn fixed_m2_refund_goes_to_the_payer_not_the_freer() {
     let mut c = Chain::new(2);
     let k = deployed(&mut c);
     let probe = c.s.clone();
@@ -327,47 +331,70 @@ fn finding_refund_to_freer_pays_out_someone_elses_deposit() {
     let o = c.block(&[t], false).unwrap();
     assert_eq!(o.receipts[0].status, TxStatus::Success);
     let dep = deposit::for_bytes(deposit::slot_bytes(1, 4000).unwrap()).unwrap();
+    let a0 = c.s.account(&c.users[0].addr).balance.0;
     let b0 = c.s.account(&c.users[1].addr).balance.0;
     let probe = c.s.clone();
     let t = c.tx(&probe, 1, call(k, "del", vec![9]), 1_000_000);
     let o = c.block(&[t], false).unwrap();
     let fee = o.receipts[0].base_fee + o.receipts[0].tip;
     let b1 = c.s.account(&c.users[1].addr).balance.0;
-    assert_eq!(b1 + fee, b0 + dep, "B received A's deposit");
-    assert!(
-        dep > 10 * fee,
-        "farming is profitable: deposit {dep} vs fee {fee}"
+    assert_eq!(b1 + fee, b0, "B (the freer) received nothing");
+    assert_eq!(
+        c.s.account(&c.users[0].addr).balance.0,
+        a0 + dep,
+        "A (the payer) got its deposit back"
     );
+    assert_eq!(o.receipts[0].storage_deposit_refunded, dep);
     c.check();
 }
 
-/// FINDING (unconsented deposit): a call with `value = 0` can lock far more of the
-/// caller's balance than the gas the caller signed for (`gas_limit * max_fee_per_gas`).
+/// FIXED (M-1; was FINDING unconsented deposit): a tx can lock at most its signed
+/// `max_storage_deposit`. Total spend is bounded by `gas_limit * max_fee_per_gas +
+/// max_storage_deposit`, and a tx that needs more than its cap fails, paying only its fee.
 #[test]
-fn finding_deposit_spend_is_not_bounded_by_signed_fee_or_value() {
+fn fixed_m1_deposit_spend_is_bounded_by_signed_max_storage_deposit() {
     let mut c = Chain::new(1);
     let k = deployed(&mut c);
+    let need = deposit::for_bytes(deposit::slot_bytes(1, 4096).unwrap()).unwrap();
+    let signed_tx = |c: &Chain, p: &MemoryState, key: u8, cap: u128| {
+        let u = &c.users[0];
+        let mut b = body(u.addr, p.account(&u.addr).nonce, call(k, "put", put_args(key, 4096)));
+        b.valid_until = u64::MAX;
+        b.gas_limit = 400_000;
+        b.max_storage_deposit = cap;
+        sign(u, &b, false)
+    };
+    // Cap below the need: included, fails, pays the fee only, writes nothing.
     let probe = c.s.clone();
+    let t = signed_tx(&c, &probe, 0, need - 1);
+    let b0 = c.s.account(&c.users[0].addr).balance.0;
+    let o = c.block(&[t], false).unwrap();
+    let r = &o.receipts[0];
+    assert_eq!(
+        r.status,
+        TxStatus::Failed(bbc_runtime::ExecFailure::StorageDepositLimit)
+    );
+    assert_eq!(c.s.account(&c.users[0].addr).balance.0, b0 - r.base_fee - r.tip);
+    assert!(c.s.storage(&k, &[0]).is_none());
+    // Cap at the need: four writes succeed, and spend stays within the signed bounds.
     let mut txs = Vec::new();
-    let mut p2 = probe.clone();
+    let mut p2 = c.s.clone();
     for key in 0..4u8 {
-        let t = c.tx(&p2, 0, call(k, "put", put_args(key, 4096)), 400_000);
+        let t = signed_tx(&c, &p2, key, need);
         bbc_runtime::apply_tx(&mut p2, &c.env(), &t).unwrap();
         txs.push(t);
     }
     let b0 = c.s.account(&c.users[0].addr).balance.0;
-    c.block(&txs, false).unwrap();
+    let o = c.block(&txs, false).unwrap();
     let b1 = c.s.account(&c.users[0].addr).balance.0;
     let signed_max: u128 = txs
         .iter()
-        .map(|t| u128::from(t.body.gas_limit) * t.body.max_fee_per_gas)
+        .map(|t| u128::from(t.body.gas_limit) * t.body.max_fee_per_gas + t.body.max_storage_deposit)
         .sum();
-    assert!(
-        b0 - b1 > 1_000 * signed_max,
-        "spent {} vs signed max fee {}",
-        b0 - b1,
-        signed_max
-    );
+    assert!(b0 - b1 <= signed_max, "spent {} vs signed max {}", b0 - b1, signed_max);
+    for r in &o.receipts {
+        assert_eq!((r.status.clone(), r.storage_deposit_charged), (TxStatus::Success, need));
+    }
     c.check();
 }
 
@@ -409,7 +436,7 @@ fn vault_warmup_topup_and_frontrun() {
     stake(&mut c, 0, MIN_STAKE * 10).unwrap(); // A at h=1, warm at 1+W
     c.empty(100);
     stake(&mut c, 0, MIN_STAKE).unwrap(); // top-up at h=102 restarts warm-up to 102+W
-    // Unstake while warming: invalid tx, block rejected.
+    // Unstake while warming: fails (L-1: included, fee-paying, position unchanged).
     let probe = c.s.clone();
     let t = c.tx(
         &probe,
@@ -417,11 +444,17 @@ fn vault_warmup_topup_and_frontrun() {
         vault(methods::UNSTAKE, MIN_STAKE.to_le_bytes().to_vec()),
         300_000,
     );
-    assert!(
-        c.block(&[t], false).is_err(),
+    let before = load_position(&c.s, &c.users[0].addr).unwrap();
+    let o = c.block(&[t], false).unwrap();
+    assert_eq!(
+        o.receipts[0].status,
+        TxStatus::Failed(bbc_runtime::ExecFailure::Vault(
+            bbc_runtime::vault::VaultError::NotEnoughStake
+        )),
         "unstake of warming stake accepted"
     );
-    c.empty(WARMUP_BLOCKS - 101); // now h = 1 + W
+    assert_eq!(load_position(&c.s, &c.users[0].addr).unwrap(), before);
+    c.empty(WARMUP_BLOCKS - 102); // now h = 1 + W
     let p = load_position(&c.s, &c.users[0].addr).unwrap();
     assert_eq!(p.effective, 0, "top-up did not restart warm-up");
     c.empty(101);
@@ -434,11 +467,15 @@ fn vault_warmup_topup_and_frontrun() {
     big.body.gas_limit = 5_000_000;
     let big = c.tx(&probe, 2, transfer(c.users[2].addr, 1), 5_000_000);
     c.block(&[big], true).unwrap();
-    // Claim by B (warming) must fail: nothing to claim.
+    // Claim by B (warming) must fail: nothing to claim (L-1: fee-paying failed tx).
     let probe = c.s.clone();
     let t = c.tx(&probe, 1, vault(methods::CLAIM, vec![]), 300_000);
-    assert!(
-        c.block(&[t], false).is_err(),
+    let o = c.block(&[t], false).unwrap();
+    assert_eq!(
+        o.receipts[0].status,
+        TxStatus::Failed(bbc_runtime::ExecFailure::Vault(
+            bbc_runtime::vault::VaultError::NothingToClaim
+        )),
         "warming staker earned from a fee it front-ran"
     );
     c.check();
