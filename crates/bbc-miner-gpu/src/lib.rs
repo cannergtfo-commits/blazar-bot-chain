@@ -16,6 +16,10 @@
 //!
 //! [`ProgPowParams`]: bbc_pow::progpow::ProgPowParams
 
+#[cfg(feature = "cuda")]
+mod cuda;
 pub mod emulate;
 pub mod host;
 pub mod kernel;
+#[cfg(feature = "opencl")]
+mod opencl;

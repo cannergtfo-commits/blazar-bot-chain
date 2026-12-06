@@ -15,12 +15,34 @@ commits to — is:
    VM host imports (`unsafe extern` with `safe fn` items) and the `export!` macro emits
    `#[unsafe(no_mangle)]`. That code runs only inside the VM sandbox; `scripts/check-unsafe.sh`
    fails on any other `unsafe` under `contracts/`.
+   The second, off-by-default exception is **GPU driver FFI** (see below).
 4. Require independent review (head-of-security agent) per track before merge, then a
    professional external audit before any mainnet with real value.
 5. Run fuzzing, property tests and an adversarial testnet continuously.
 6. Ship a bug bounty sized to TVL once mainnet exists, and an incident runbook.
 
 Until those gates are green, treat every binary as experimental and keep funds at zero.
+
+## GPU driver FFI (`crates/bbc-miner-gpu`, features `cuda` / `opencl`)
+
+Talking to a GPU means calling the vendor driver (CUDA driver API + NVRTC, or an OpenCL
+ICD) through `cudarc` / `opencl3`. Kernel launches and OpenCL argument binding are
+inherently `unsafe`: the compiler cannot check that host arguments match the kernel
+signature. Policy:
+
+* Only `crates/bbc-miner-gpu/src/cuda.rs` and `src/opencl.rs` may contain `unsafe`, each
+  behind its cargo feature (off by default; release builds for nodes never enable them).
+  The crate's own `[lints]` table equals the workspace table except
+  `unsafe_code = "deny"` (not `forbid`, which cannot be locally allowed); every other
+  file in the crate is still denied. `scripts/check-unsafe.sh` enforces the lint parity,
+  the two-file allowlist, the feature gates, and a `// SAFETY:` comment on every
+  `unsafe` block.
+* The miner is **not consensus code** and holds **no keys**. Every GPU result is
+  re-verified on the CPU by `bbc-pow` before it is submitted, so a kernel or FFI bug can
+  lose hashrate or crash the miner but cannot produce an invalid block or move funds.
+* Driver libraries are loaded at runtime from the system; nothing is downloaded. Kernel
+  source is generated locally from the verifier's own parameters.
+* `bbc-miner` (CLI, RPC client, CPU miner) and every node crate stay `forbid`.
 
 ## Scope
 

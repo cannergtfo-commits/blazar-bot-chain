@@ -2,26 +2,28 @@
  * bbc-miner-gpu; built at runtime from this source; never downloaded). One hash per
  * 16 work-items; the work-group size is fixed to PP_GROUP (a multiple of 16). OpenCL 1.2
  * has no sub-group shuffles, so the leader broadcast and the lane-hash gather go through
- * local memory. */
+ * local memory. The DAG is split in two buffers (entries [0, split) and [split, n)): many
+ * drivers cap one allocation at 1/4 of VRAM (2 GiB on an 8 GB card), below the 3 GiB DAG. */
 
 #define PP_CNT_DAG @CNT_DAG@u
 #define PP_MAX_RESULTS @MAX_RESULTS@u
 #define PP_GROUP @GROUP@u
 
-__kernel void bbc_dag_generate(__global const uint *cache, uint n_items, __global uint4 *dag,
-                               uint start_item, uint count) {
+__kernel void bbc_dag_generate(__global const uint *cache, uint n_items, __global uint4 *dag_part,
+                               uint part_base_item, uint start_item, uint count) {
     uint gid = (uint)get_global_id(0);
     if (gid >= count) return;
     uint index = start_item + gid;
     uint item[16];
     pp_dataset_item(cache, n_items, index, item);
     for (uint k = 0u; k < 4u; k++)
-        dag[(ulong)index * 4u + k] =
+        dag_part[(ulong)(index - part_base_item) * 4u + k] =
             (uint4)(item[4u * k], item[4u * k + 1u], item[4u * k + 2u], item[4u * k + 3u]);
 }
 
 /* Shared body of the search and debug kernels. `hid_nonce` is this group's nonce. */
-void pp_hash_group(__global const uint4 *dag, uint num_entries, __global const uint *header,
+void pp_hash_group(__global const uint4 *dag0, __global const uint4 *dag1, uint split,
+                   uint num_entries, __global const uint *header,
                    ulong nonce, __local uint *c_dag, __local uint *share, __local uint *lhash,
                    uint *digest, uint *fin) {
     const uint lid = (uint)get_local_id(0);
@@ -39,7 +41,9 @@ void pp_hash_group(__global const uint4 *dag, uint num_entries, __global const u
         barrier(CLK_LOCAL_MEM_FENCE);
         uint base = share[grp] % num_entries;
         barrier(CLK_LOCAL_MEM_FENCE);
-        uint4 d = dag[(ulong)base * PP_LANES + ((lane ^ l) % PP_LANES)];
+        uint slot = (lane ^ l) % PP_LANES;
+        uint4 d = base < split ? dag0[(ulong)base * PP_LANES + slot]
+                               : dag1[(ulong)(base - split) * PP_LANES + slot];
         bbc_progpow_loop(mix, c_dag, d.x, d.y, d.z, d.w);
     }
     uint lh = PP_FNV_OFFSET;
@@ -64,16 +68,17 @@ void pp_load_cdag(__global const uint4 *dag, __local uint *c_dag) {
 }
 
 __kernel __attribute__((reqd_work_group_size(PP_GROUP, 1, 1)))
-void bbc_progpow_search(__global const uint4 *dag, uint num_entries, __global const uint *header,
+void bbc_progpow_search(__global const uint4 *dag0, __global const uint4 *dag1, uint split,
+                        uint num_entries, __global const uint *header,
                         ulong start_nonce, ulong target_hi64, __global volatile uint *results) {
     __local uint c_dag[PP_CACHE_WORDS];
     __local uint share[PP_GROUP / PP_LANES];
     __local uint lhash[PP_GROUP];
-    pp_load_cdag(dag, c_dag);
+    pp_load_cdag(dag0, c_dag);
     const ulong nonce = start_nonce + ((ulong)get_global_id(0) >> 4);
     uint digest[8];
     uint fin[8];
-    pp_hash_group(dag, num_entries, header, nonce, c_dag, share, lhash, digest, fin);
+    pp_hash_group(dag0, dag1, split, num_entries, header, nonce, c_dag, share, lhash, digest, fin);
     if ((get_local_id(0) & 15u) == 0u && pp_final_hi64(fin) <= target_hi64) {
         uint slot = atomic_inc(&results[0]);
         if (slot < PP_MAX_RESULTS) {
@@ -84,18 +89,19 @@ void bbc_progpow_search(__global const uint4 *dag, uint num_entries, __global co
 }
 
 __kernel __attribute__((reqd_work_group_size(PP_GROUP, 1, 1)))
-void bbc_progpow_hash_debug(__global const uint4 *dag, uint num_entries, __global const uint *header,
+void bbc_progpow_hash_debug(__global const uint4 *dag0, __global const uint4 *dag1, uint split,
+                            uint num_entries, __global const uint *header,
                             __global const ulong *nonces, uint n, __global uint *out) {
     __local uint c_dag[PP_CACHE_WORDS];
     __local uint share[PP_GROUP / PP_LANES];
     __local uint lhash[PP_GROUP];
-    pp_load_cdag(dag, c_dag);
+    pp_load_cdag(dag0, c_dag);
     uint hid = (uint)(get_global_id(0) >> 4);
     const uint valid = hid < n;
     if (!valid) hid = 0u; /* every work-item must reach the barriers */
     uint digest[8];
     uint fin[8];
-    pp_hash_group(dag, num_entries, header, nonces[hid], c_dag, share, lhash, digest, fin);
+    pp_hash_group(dag0, dag1, split, num_entries, header, nonces[hid], c_dag, share, lhash, digest, fin);
     if ((get_local_id(0) & 15u) == 0u && valid) {
         for (uint i = 0u; i < 8u; i++) {
             out[16u * hid + i] = digest[i];

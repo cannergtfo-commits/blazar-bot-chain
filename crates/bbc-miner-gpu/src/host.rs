@@ -126,3 +126,53 @@ pub fn dag_geometry(cfg: &ProgPowConfig, epoch: u32) -> Result<(u64, u32, u32), 
         .map_err(|_| GpuError::Invalid("items".into()))?;
     Ok((bytes, entries, items))
 }
+
+/// Split `16 * n` little-endian kernel output words into `(mix, final)` byte pairs.
+pub fn split_debug_words(words: &[u32], n: usize) -> Vec<DebugHash> {
+    let (chunks, _) = words.as_chunks::<16>();
+    chunks
+        .iter()
+        .take(n)
+        .map(|c| {
+            let mut mix = [0u8; 32];
+            let mut fin = [0u8; 32];
+            for (dst, src) in mix.as_chunks_mut::<4>().0.iter_mut().zip(c.iter().take(8)) {
+                *dst = src.to_le_bytes();
+            }
+            for (dst, src) in fin.as_chunks_mut::<4>().0.iter_mut().zip(c.iter().skip(8)) {
+                *dst = src.to_le_bytes();
+            }
+            (mix, fin)
+        })
+        .collect()
+}
+
+/// Little-endian `u32` words of a 32-byte header (the kernels' header layout).
+pub fn header_words(header: &[u8; 32]) -> [u32; 8] {
+    let mut w = [0u32; 8];
+    for (dst, c) in w.iter_mut().zip(header.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*c);
+    }
+    w
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+    use super::*;
+
+    #[test]
+    fn debug_words_and_header_layout() {
+        let w: Vec<u32> = (0..32u32).collect();
+        let v = split_debug_words(&w, 2);
+        assert_eq!(v.len(), 2);
+        assert_eq!(&v[0].0[..8], &[0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&v[1].1[..4], &[24, 0, 0, 0]);
+        let mut h = [0u8; 32];
+        h[0] = 1;
+        h[31] = 0x80;
+        let hw = header_words(&h);
+        assert_eq!(hw[0], 1);
+        assert_eq!(hw[7], 0x8000_0000);
+    }
+}

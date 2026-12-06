@@ -14,7 +14,7 @@ extern "C" __global__ void bbc_dag_generate(const unsigned int *__restrict__ cac
     unsigned int item[16];
     pp_dataset_item(cache, n_items, index, item);
     for (unsigned int k = 0u; k < 4u; k++)
-        dag[(size_t)index * 4u + k] =
+        dag[(unsigned long long)index * 4u + k] =
             make_uint4(item[4u * k], item[4u * k + 1u], item[4u * k + 2u], item[4u * k + 3u]);
 }
 
@@ -48,7 +48,7 @@ extern "C" __global__ void bbc_progpow_search(const uint4 *__restrict__ dag,
     for (unsigned int l = 0u; l < PP_CNT_DAG; l++) {
         unsigned int leader0 = __shfl_sync(0xffffffffu, mix[0], l % PP_LANES, PP_LANES);
         unsigned int base = leader0 % num_entries;
-        uint4 d = dag[(size_t)base * PP_LANES + ((lane ^ l) % PP_LANES)];
+        uint4 d = dag[(unsigned long long)base * PP_LANES + ((lane ^ l) % PP_LANES)];
         bbc_progpow_loop(mix, c_dag, d.x, d.y, d.z, d.w);
     }
 
@@ -105,7 +105,7 @@ extern "C" __global__ void bbc_progpow_hash_debug(const uint4 *__restrict__ dag,
     for (unsigned int l = 0u; l < PP_CNT_DAG; l++) {
         unsigned int leader0 = __shfl_sync(0xffffffffu, mix[0], l % PP_LANES, PP_LANES);
         unsigned int base = leader0 % num_entries;
-        uint4 d = dag[(size_t)base * PP_LANES + ((lane ^ l) % PP_LANES)];
+        uint4 d = dag[(unsigned long long)base * PP_LANES + ((lane ^ l) % PP_LANES)];
         bbc_progpow_loop(mix, c_dag, d.x, d.y, d.z, d.w);
     }
     unsigned int lh = PP_FNV_OFFSET;
