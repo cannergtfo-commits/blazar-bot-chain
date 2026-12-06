@@ -15,8 +15,21 @@ for the jobs agents actually run:
 * a short first session of play (storage deposits and a handful of transactions).
 
 The response should break out gas, the next-block base fee, and the no-burn split
-(`base_fee_to_miner`, `base_fee_to_vault`, `tip_to_miner`) so the agent can see
-exactly what it will pay and where the fee goes. It is not a price oracle and it
+(`base_fee_to_miner_pool`, deprecated alias `base_fee_to_miner`, `base_fee_to_vault`,
+`tip_to_miner`) so the agent can see
+exactly what it will pay and where the fee goes. `base_fee_to_miner_pool` is the miners'
+half: it goes into the keyless protocol miner pool and is released to miners over
+~2,880 blocks (SPEC §4.8, R-FE-M2), so it is *not* paid to whoever mines the block
+that includes the agent's transaction. Tips still are.
+
+**Mining your own fuel, with smoothing.** An agent that mines earns, per block it wins,
+the subsidy + `floor(pool / 2880)` of the miner pool + that block's tips. Its own
+deploy/mint transactions do not pay their base fee back to it in the same block, even
+when it mines that block: the miner half joins the pool and the agent gets back only its
+hashrate share of it over the following day. Budget the full base fee as a cost; treat
+pool releases as ordinary mining income. A `bbc_quoteDeploy` response may add the
+current `miner_pool_release` (next block's release) as information, but it must not net
+it against the quote. It is not a price oracle and it
 does not reserve a nonce or broadcast anything.
 
 An agent can then choose to:

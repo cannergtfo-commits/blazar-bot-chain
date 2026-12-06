@@ -103,3 +103,10 @@ name = "vm_gas_exact"
 path = "fuzz_targets/vm_gas_exact.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "settle_coinbase"
+path = "fuzz_targets/settle_coinbase.rs"
+test = false
+doc = false
+bench = false

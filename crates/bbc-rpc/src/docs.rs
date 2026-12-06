@@ -221,7 +221,7 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
-        "3. `bbc_simulate` it: check `ok`, `gas_used`, `base_fee_to_miner` / `base_fee_to_vault` / `tip_to_miner` (the two base-fee halves sum to the base fee; nothing is burned), `state_diff`; on failure `error.reason` is a stable name."
+        "3. `bbc_simulate` it: check `ok`, `gas_used`, `base_fee_to_miner_pool` (deprecated alias `base_fee_to_miner`) / `base_fee_to_vault` / `tip_to_miner` (the two base-fee halves sum to the base fee; nothing is burned), `state_diff`; on failure `error.reason` is a stable name."
     );
     let _ = writeln!(
         s,
@@ -231,7 +231,7 @@ pub fn agent_md() -> String {
     let _ = writeln!(s, "## Fees (no burn)\n");
     let _ = writeln!(
         s,
-        "Of each transaction's base fee (`gas_used × base_fee`), `floor(1/2)` is paid to the block's miner and the remainder to the protocol-native, opt-in holder staking vault. Tips go 100% to the miner. Fields: `base_fee_to_miner`, `base_fee_to_vault`, `tip_to_miner` on receipts, simulations, and `bbc_estimateFee` (when `gas_limit` is given)."
+        "Of each transaction's base fee (`gas_used × base_fee`), `floor(1/2)` is the miners' share and the remainder goes to the protocol-native, opt-in holder staking vault. The miners' share is credited to a keyless protocol miner pool and paid out to miners over about a day (each block's miner gets `floor(pool / 2880)`), not to the miner of the block that includes your tx. Tips go 100% to that block's miner. Fields: `base_fee_to_miner_pool` (deprecated serialized alias `base_fee_to_miner` for one release), `base_fee_to_vault`, `tip_to_miner` on receipts, simulations, and `bbc_estimateFee` (when `gas_limit` is given)."
     );
     let _ = writeln!(
         s,

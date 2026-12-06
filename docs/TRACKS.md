@@ -111,6 +111,54 @@ received within one block interval, decide with T3 relay data).
   consecutive-height guard (reject or no-op a repeated, skipped or out-of-order height).
   Otherwise state forks between nodes and inflow is stranded. `tests/adversarial/tests/vault_drip.rs`
   pins this behaviour and must stay.
+* **Miner smoothing pool wiring (R-FE-M2, decided 2026-12-06).** The consensus math is done
+  (`bbc_consensus::miner_pool`, `coinbase::BlockFees`); T4 wires it into block execution:
+  * Store the pool balance as the native account at `miner_pool_address()`
+    (`H("BBC/v1/miner-pool")`) inside the state root, so it follows reorgs. Store the
+    `MinerPool` value (balance, height, lifetime in/released) alongside the block's
+    post-state; the next block settles on **its parent's** value, never the tip's.
+  * Per block, in order: (1) read `release = MinerPool::next_release` from the parent
+    state, before executing any tx; (2) execute txs, accumulating
+    `BlockFees::add_tx(gas_used_i × base_fee, tip_i)` **per tx** (miner half
+    `floor(fee_i / 2)`); (3) `MinerPool::settle(params, height, coinbase_outputs, &fees)`
+    validates `outputs ≤ subsidy + release + tips` and returns the child pool state;
+    (4) apply `pool_after`, credit `vault_inflow` with exactly one vault `on_block` call.
+    `settle` enforces `height == parent + 1`; do not bypass it with `settle_coinbase`.
+  * Replace the Phase-1 base-fee debit-without-credit in `apply_tx` and the direct tip
+    credit to `env.miner` with this flow (tips must be counted once: either credited per
+    tx and excluded from the coinbase cap, or claimed only through the coinbase, not both).
+  * Keep the keyless rules: `apply_tx` already rejects the pool as sender, transfer
+    recipient and block miner (`TxError::ReservedAddress`), and the coinbase rejects it as
+    an output. Contract value transfers (T5/T5b), native-module payouts, genesis
+    allocations and any future account-creation path must reject it too. No RPC writes it.
+  * Receipts: `base_fee_to_miner_pool` (deprecated serialized alias `base_fee_to_miner`,
+    R-FM-L1) means "credited to the miner pool". Flip `fee_split_live` to `true` only
+    once (1)–(4) run in block processing and the receipts come from the executor.
+  * Acceptance additions: over a random block stream (10^5), the state's pool account
+    equals `MinerPool::balance()`; `pool + Σ vault inflow + Σ fees paid to miners = Σ
+    fees in`; total native supply = Σ minted ≤ cap; a reorg to a competing branch
+    reproduces the branch's pool balance bit-for-bit (the `reorg_pool_follows_chain_state`
+    unit test at state level); a block whose coinbase claims its own base fee is rejected.
+
+**Must-fix (head of security, review of 5af7a67; not implemented here, `fee_split_live`
+stays false):**
+- **T4-1:** count tips exactly once, either credited per tx and excluded from the coinbase cap, or paid only through the coinbase. Add a supply-conservation test across `apply_tx` plus settlement.
+- **T4-2:** `apply_tx` still debits `gas_used × base_fee` and credits it nowhere (`burned`, a Phase-1 placeholder). This directly contradicts "nothing is burned". The RPC `fee_split_live: false` flag stops receipts claiming otherwise. Do not launch or flip the flag until this is replaced by the per-tx split into the pool and the vault.
+- **T4-3:** extend the reserved-address rejection to the VM host `transfer` and sub-calls, `CallContract.value`, native-module payouts, genesis allocations and contract-address derivation. Give the vault address its own keyless tag. Add tests.
+- **T4-4:** persist the pool as a state account and check `MinerPool.balance == pool account balance` at every block. `MinerPool` has no restore constructor. Add a validated one that checks `balance == total_in − total_released`, and put the value in the state root. The 10^5-block acceptance test in TRACKS covers this.
+- **T4-5:** `settle_coinbase` is `pub` and re-exported from `bbc-consensus`, and it bypasses the consecutive-height guard. Demote it to `pub(crate)` or stop re-exporting it, so T4 can only call `MinerPool::settle`.
+
+**Testnet go/no-go and monitoring (R-FM-M1, SPEC §4.8.2):** measured demand elasticity ε
+is a go/no-go metric on testnet. If measured ε comes out below about 0.25, the economics
+must be revisited before mainnet. The ±12.5%/block base-fee denominator does not help
+(the gain is from the new equilibrium, not the ramp speed). Monitor, with alert
+thresholds:
+* the share of effective vault stake held by the top 1, 5 and 10 addresses (alert if one
+  entity has more than 25%);
+* correlation of top miners with top stakers;
+* base fee vs utilisation (sustained base fee growth with blocks mostly above target from
+  one miner);
+* the per-miner share of full blocks.
 
 **Acceptance:**
 * Invariants under a random tx stream (proptest, 10^5 cases):

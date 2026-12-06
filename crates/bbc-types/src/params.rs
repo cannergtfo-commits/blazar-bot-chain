@@ -159,7 +159,14 @@ pub struct ChainParams {
     pub base_fee_change_denominator: u128,
     /// Gas target = limit / elasticity.
     pub gas_elasticity: u64,
+    /// Miner smoothing pool release window `K` (R-FE-M2, owner decision 2026-12-06): each
+    /// block pays its miner `floor(pool / K)` of the protocol miner pool (all of it when
+    /// the pool holds fewer than `K` base units). Same value on every network.
+    pub pool_release_blocks: u64,
 }
+
+/// [`ChainParams::pool_release_blocks`] for every shipped network: 2,880 blocks (~1 day).
+pub const POOL_RELEASE_BLOCKS: u64 = 2_880;
 
 /// Mainnet chain id (`0xBBC00001`).
 pub const MAINNET_CHAIN_ID: u32 = 0xBBC0_0001;
@@ -196,6 +203,7 @@ impl ChainParams {
             min_base_fee: 1_000_000_000,
             base_fee_change_denominator: 8,
             gas_elasticity: 2,
+            pool_release_blocks: POOL_RELEASE_BLOCKS,
         }
     }
 
@@ -254,6 +262,7 @@ mod tests {
             ChainParams::regtest(),
         ] {
             assert_eq!(p.tail_emission, 0);
+            assert_eq!(p.pool_release_blocks, 2_880);
         }
         assert_eq!(TAIL_0_1_BBC.tail_per_block(), 100_000_000_000_000_000);
     }

@@ -7,10 +7,19 @@
 //!
 //! Invariant (tested): for every applied tx,
 //! `total_native_before == total_native_after + burned`.
+//!
+//! `burned` is a Phase-1 placeholder: the base fee is debited here and not yet credited
+//! anywhere. T4 replaces it with the per-tx split (`bbc_consensus::coinbase::BlockFees`):
+//! miner half to the keyless miner pool, vault half to the holder vault (SPEC §4.8).
+//!
+//! The miner pool address (`bbc_consensus::miner_pool::miner_pool_address`) is keyless and
+//! reserved: a transaction may not be sent from it, transfer to it, or name it as the
+//! block's miner, so only the consensus release can move pool funds (R-FE-M2).
 
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
 use bbc_consensus::fees::effective_tip;
+use bbc_consensus::miner_pool::is_reserved_address;
 use bbc_crypto::sig::SigScheme;
 use bbc_state::StateWrite;
 use bbc_types::encode::Canonical;
@@ -113,6 +122,10 @@ pub enum TxError {
     /// Action not supported yet.
     #[error("unsupported action")]
     Unsupported,
+    /// Sender, recipient or block miner is a protocol-reserved keyless address (the miner
+    /// pool). Only the consensus release may move those funds.
+    #[error("reserved protocol address")]
+    ReservedAddress,
 }
 
 /// Gas charged before execution.
@@ -139,6 +152,14 @@ pub fn apply_tx<S: StateWrite>(
         return Err(TxError::TooLarge);
     }
     let body = &tx.body;
+    if is_reserved_address(&body.sender) || is_reserved_address(&env.miner) {
+        return Err(TxError::ReservedAddress);
+    }
+    if let Action::Transfer { to, .. } = &body.action
+        && is_reserved_address(to)
+    {
+        return Err(TxError::ReservedAddress);
+    }
     if body.chain_id != env.chain_id {
         return Err(TxError::WrongChain);
     }
@@ -346,6 +367,57 @@ mod tests {
         assert_eq!(s.account(&env().miner).balance, Amount(r.tip));
         assert_eq!(s.account(&a.addr).nonce, 1);
         assert!(s.account(&a.addr).auth_key.is_some());
+    }
+
+    #[test]
+    fn miner_pool_address_is_unusable_by_transactions() {
+        use bbc_consensus::miner_pool::miner_pool_address;
+        let pool = miner_pool_address();
+        let a = user(1);
+        // Transfer into the pool.
+        let mut s = funded(&a);
+        let before = s.state_root();
+        let t = tx(
+            &a,
+            0,
+            Action::Transfer {
+                to: pool,
+                amount: Amount(1),
+            },
+            true,
+        );
+        assert_eq!(apply_tx(&mut s, &env(), &t), Err(TxError::ReservedAddress));
+        assert_eq!(s.state_root(), before);
+        // Pool named as the block's miner (would route tips into it).
+        let mut e = env();
+        e.miner = pool;
+        let ok = tx(
+            &a,
+            0,
+            Action::Transfer {
+                to: Address([9; 32]),
+                amount: Amount(1),
+            },
+            true,
+        );
+        assert_eq!(apply_tx(&mut s, &e, &ok), Err(TxError::ReservedAddress));
+        // A tx claiming the pool as sender, even with a funded pool and a (wrong) key.
+        let mut s2 = MemoryState::default();
+        s2.set_account(
+            pool,
+            Account {
+                balance: Amount(10u128.pow(20)),
+                ..Default::default()
+            },
+        );
+        let snapshot = s2.state_root();
+        let mut forged = ok.clone();
+        forged.body.sender = pool;
+        assert_eq!(
+            apply_tx(&mut s2, &env(), &forged),
+            Err(TxError::ReservedAddress)
+        );
+        assert_eq!(s2.state_root(), snapshot);
     }
 
     #[test]

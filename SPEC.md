@@ -403,8 +403,8 @@ miner-influenced, so contracts must not use them for randomness or tight deadlin
 * *Decentralized pool with low minimum payout (§9.3).* A small miner gets frequent small
   payouts instead of waiting months for a solo block.
 * *Hard cap (D1, decided).* Every BBC that will ever exist is mined under one published
-  schedule. Long-run security comes from fees (§4.8: miners keep half of every base fee
-  plus all tips), not perpetual issuance.
+  schedule. Long-run security comes from fees (§4.8: miners collectively earn half of
+  every base fee, smoothed over ~1 day, plus all tips), not perpetual issuance.
 
 **Premine argument (D2, decided: none).** The reasoning, kept for the record:
 * A premine is the clearest sign of insider advantage.
@@ -421,7 +421,8 @@ fund those costs off-chain (grants, sponsors) and keep the launch clean.
 **Why no tail, and what replaces it.** The original case for a tail (Monero precedent) was
 that with a hard cap *and burned base fees* the security budget would shrink to tips. The
 owner decided both: hard cap (D1) and **no burn** (§4.8). Nothing is burned, so the
-long-run budget is subsidy (falling to zero) + 50% of base fees + 100% of tips. Supply
+long-run budget is subsidy (falling to zero) + 50% of base fees (paid out through the
+miner pool, §4.8) + 100% of tips. Supply
 changes only by subsidy, never by fees (unit- and property-tested). The residual risk is
 a fee-poor chain after the halvings run down; that is monitored on testnet and is the
 main input if D1 is ever revisited (a hard fork).
@@ -429,24 +430,60 @@ main input if D1 is ever revisited (a hard fork).
 ### 4.8 Fee market
 * EIP-1559 style. `base_fee` is in the header and computed exactly from the parent
   (±12.5% per block around a 50% gas target, with a floor of `min_base_fee`).
-* **Nothing is burned (owner decision, 2026-12-06).** Of each transaction's base fee
-  (`gas_used × base_fee`), **50% goes to the block's miner** (rounded down) and **50% to
-  the holder staking vault** (the remainder, so the two halves sum to the base fee
-  exactly). **100% of tips go to the miner.** Constants `BASE_FEE_MINER_NUM/DEN = 1/2`,
-  `split_base_fee` in `bbc-consensus::fees`.
-* **Coinbase settlement** (`bbc-consensus::coinbase`): the coinbase may claim at most
-  `subsidy + miner_half(base_fees) + tips`; fees are claimed first, then subsidy. Any
-  unclaimed fee goes to the vault; unclaimed subsidy is never minted (forgone). At most
-  1,024 coinbase outputs, each ≥ 0.0001 BBC. Invariants (tested): miner half + vault half
-  = base fee; outputs + vault inflow = minted + base fees + tips; minted ≤ subsidy; total
-  supply changes only by subsidy.
-* **Incentive note:** paying base fees to miners reintroduces a small block-stuffing
-  incentive that a full burn removes: a miner can fill its own block with its own
-  transactions and recover 50% of the base fee it pays. It still loses the other 50%
-  (to the vault) on every unit of gas, so stuffing is never free, and each stuffed block
-  raises the next base fee by up to 12.5% (the EIP-1559 elasticity bound of 2x target),
-  so sustained manipulation of the base fee costs the miner more each block. Bounded,
-  monitored on testnet, not eliminated.
+* **Nothing is burned (owner decision, 2026-12-06).** Each transaction's base fee
+  (`gas_used × base_fee`) is split **per transaction**: the **miner half** is
+  `floor(fee_i / 2)` (rounded down) and the **vault half** is the remainder, so the two
+  halves sum to the base fee exactly. The vault half goes to the holder staking vault
+  (§4.8.1). **100% of tips go to the block's miner.** Constants
+  `BASE_FEE_MINER_NUM/DEN = 1/2`, `split_base_fee` in `bbc-consensus::fees`, per-tx
+  accumulation in `bbc-consensus::coinbase::BlockFees`.
+* **Miner smoothing pool (R-FE-M2, owner decision 2026-12-06).** The miner half does
+  **not** go to the miner of the block that collected it. It goes into a protocol **miner
+  pool** at the keyless address `H("BBC/v1/miner-pool")` (`bbc-consensus::miner_pool`),
+  and every block pays its miner a release from that pool:
+  * `release = floor(pool_before / K)` with `K = pool_release_blocks = 2,880` (~1 day,
+    same on every network); if `pool_before < K` base units the **whole pool** is released.
+    The pool math itself therefore drains to zero when no new fees arrive.
+  * **INFO (dust residue, review of 5af7a67):** the coinbase dust floor is 0.0001 BBC. If
+    the subsidy is zero (past about 260 M blocks) and fees are tiny, a release below that
+    floor cannot be claimed. The pool then idles at roughly `K × dust` = 0.288 BBC and is
+    released once fees lift it. Funds are not lost. Pinned by
+    `stranded_pool_floor_when_subsidy_is_zero`. No action.
+  * `pool_before` is the pool balance in the **parent** block's post-state. The release
+    is computed once per height (consecutive-height guard in `MinerPool::settle`), and
+    the block's own miner half is credited **after** the release is computed:
+    `pool_after = pool_before − released + miner_half`. A block's base fee is therefore
+    never paid back to its own miner in that block.
+  * Exponential drip, O(1) state: mean delay `K` blocks, ~63% paid within one day, >99%
+    within five. Honest miners earn the same total over time, just evenly. On a fresh
+    chain the pool starts empty, so the first ~day pays almost no base-fee revenue (the
+    slow start makes this irrelevant).
+  * **Keyless.** No public key hashes to the pool address (different domain tag from
+    `BBC/v1/address`). The runtime rejects a transaction whose sender, transfer recipient
+    or block miner is the pool address, and the coinbase may not pay it, so nothing but
+    the consensus release can move pool funds. No admin key, no RPC. The pool balance is
+    consensus state (part of the state root from T4), so it follows reorgs automatically.
+* **Coinbase settlement** (`bbc-consensus::coinbase`, `MinerPool::settle`): the coinbase
+  may claim at most `subsidy + release + tips`. Claim order is tips, then release, then
+  subsidy. Unclaimed tips go to the vault, an unclaimed release stays in the pool, and
+  unclaimed subsidy is never minted (forgone). At most 1,024 coinbase outputs, each
+  ≥ 0.0001 BBC, none to a reserved address. Invariants (tested, including proptests over
+  random block streams): miner half + vault half = base fee, per tx; per block
+  `outputs + vault inflow + pool_after = minted + base fees + tips + pool_before`; over the
+  chain `pool + Σ vault inflow + Σ fees paid to miners = Σ fees in`; `release ≤
+  pool_before`; `Σ released ≤ Σ miner halves`; minted ≤ subsidy, so total supply changes
+  only by subsidy and never exceeds the cap; the release does not depend on the block's
+  own fees; reorgs restore the fork point's pool state.
+* **Incentive note:** with the miner half paid out immediately, a miner could fill its own
+  block with its own transactions and recover 50% of the base fee it pays (plus its vault
+  share). Smoothing cuts that to its hashrate share `h` of the miner half, because the
+  stuffed fee is released to whoever mines the next ~2,880 blocks. It also removes the
+  fee-sniping incentive to reorg a single fee-rich block. The residual incentives are
+  quantified in §4.8.2.
+* **Runtime gap (for T4):** `bbc-runtime` still debits the base fee in `apply_tx` without
+  crediting it anywhere (Phase-1 placeholder) and credits tips to `env.miner` directly.
+  T4 must route both through `BlockFees` + `MinerPool::settle` and the vault before
+  testnet, and only then set `fee_split_live` to `true`.
 
 #### 4.8.1 Holder staking vault (native module; state machine is T4)
 * Protocol-native module with **no admin key and no owner**; parameters change only by
@@ -472,12 +509,89 @@ main input if D1 is ever revisited (a hard fork).
   `claim`, `on_block`) and the accumulator math (`VaultAcc`, `pending`) are fixed in Wave
   1; T4 implements the state machine, storage and the `Stake`/`Unstake`/`Claim` actions.
 * Invariant for T4: Σ claims + Σ pending + carry ≤ Σ vault inflows, at every block.
-* **Runtime gap (for T4):** `bbc-runtime` still burns the base fee in `apply_tx`; it must
-  route it through the settlement above before testnet.
 * Because the next base fee is deterministic, `bbc_estimateFee` returns the **exact**
   minimum for the next block. Bots never guess.
 * Single-dimensional gas in v1, with bytes priced through per-byte gas. Separate
   "blob/bytes" pricing is a later option.
+
+#### 4.8.2 Block-stuffing simulation (R-FE-M2 condition 3)
+`crates/bbc-consensus/tests/fee_stuffing_sim.rs` drives the real consensus code
+(`next_base_fee`, per-tx `BlockFees`, `MinerPool::settle`) for a miner with hashrate share
+`h` that also owns a share `s` of the effective vault stake and stuffs its own blocks with
+zero-tip transactions up to `fill × gas_limit`. Organic demand is iso-elastic,
+`d(B) = target · (B*/B)^ε` (zero above `16 B*`); ε < 1 means a higher base fee raises what
+organic users pay, which is what makes stuffing pay. Δ is the change in the miner's
+payoff (base-fee revenue + `s` × vault inflow − stuffing spend, with expected future
+releases `h · pool_end` counted in the smoothed regime) versus not stuffing, in % of its
+honest payoff, at the best `fill` in {0.55, 0.6, 0.8, 1.0}; 14,400 warm-up + 40,000
+measured blocks, same block winners in every run. Full table:
+`cargo test --release -p bbc-consensus --test fee_stuffing_sim -- --ignored --nocapture`.
+
+| h | s | ε | Immediate (old rule) Δ | Smoothed (R-FE-M2) Δ |
+|---|---|---|---|---|
+| 0.10 | 0.00 | 0.25 / 0.5 / 1.0 | −8.2% / −10.3% / −11.3% | −17.4% / −19.1% / −20.0% |
+| 0.10 | 0.25 | 0.25 / 0.5 / 1.0 | **+3.8%** / −1.3% / −2.4% | −2.1% / −4.2% / −5.3% |
+| 0.10 | 0.50 | 0.25 / 0.5 / 1.0 | **+26.5%** / **+0.6%** / −1.0% | **+2.1%** / −1.5% / −2.6% |
+| 0.25 | 0.00 | 0.25 / 0.5 / 1.0 | −4.6% / −10.8% / −13.8% | −14.9% / −20.1% / −22.6% |
+| 0.25 | 0.25 | 0.25 / 0.5 / 1.0 | **+20.0%** / −1.9% / −5.2% | −0.7% / −7.0% / −10.0% |
+| 0.25 | 0.50 | 0.25 / 0.5 / 1.0 | **+111.9%** / **+3.6%** / −2.3% | **+11.7%** / −2.5% / −5.6% |
+| 0.40 | 0.00 | 0.25 / 0.5 / 1.0 | **+1.0%** / −12.0% / −17.9% | −11.4% / −22.0% / −26.7% |
+| 0.40 | 0.25 | 0.25 / 0.5 / 1.0 | **+25.9%** / −1.7% / −8.3% | **+4.5%** / −8.4% / −14.3% |
+| 0.40 | 0.50 | 0.25 / 0.5 / 1.0 | **+167.3%** / **+5.4%** / −4.0% | **+23.5%** / −2.2% / −8.5% |
+
+Pure self-dealing (ε = 1, no base-fee uplift): the miner recovers ≈ `(1 + s)/2` of each
+unit it stuffs under the old rule and ≈ `(h + s)/2` with smoothing (test
+`recovery_matches_closed_form`), so stuffing is a loss in both regimes at ε = 1, and a
+much bigger one with smoothing.
+
+**Reading.** Smoothing lowers the stuffing payoff in every cell (CI asserts this on a
+smaller grid; the extended grid in `tests/adversarial/tests/fee_stuffing_extra.rs` held it
+too: smoothed Δ ≤ immediate Δ + 0.5 pt across 64 cells × 3 seeds).
+
+"Pure self-dealing is always a loss" for a miner with no vault stake (`s = 0`) holds
+**only for ε ≥ 0.25** (every `s = 0` cell in the table above is negative, −11% to −27%
+smoothed). It does **not** hold at lower elasticity (R-FM-M1):
+
+* **ε = 0.1, s = 0:** stuffing still pays at `h ≥ 0.25` under smoothing, roughly +2% at
+  `h = 0.25` and +33% at `h = 0.40` (up to +70% at `h = 0.5`). With ±20% demand noise it
+  is about +2.6% and +34.5%. The immediate rule is much worse (about +120% at `h = 0.4`).
+  Smoothing cuts the gain by 2–4×, not to zero.
+* **ε = 0 (price-insensitive demand):** a very large gain under both rules, because
+  stuffing ratchets the base fee up and nothing pulls it down until the model's 16×B*
+  cutoff. Demand noise does not fix it. This is the degenerate edge, but it shows the
+  attack works whenever demand barely reacts to price.
+
+The remaining profitable region at ε ≥ 0.25 is **base-fee manipulation**, not
+self-dealing recovery: when organic demand is very inelastic (ε = 0.25) and the miner
+also holds a large share of the effective vault stake (`s ≥ 0.25` with `h ≥ 0.4`, or
+`s = 0.5`), pushing the base fee up extracts more from organic users than stuffing
+costs, and the miner gets that back through its pool *and* vault shares. At ε ≤ 0.1 the
+same manipulation pays even at `s = 0` (from organic users alone). No fee split that pays
+base fees to parties the miner can also be removes this entirely (only a burn does, which
+the owner rejected, D6).
+
+The ±12.5%/block base-fee change bound (the EIP-1559 step; denominators 8/16/32) does
+**not** help: a sweep of those denominators left the gain unchanged, because the gain
+comes from the new equilibrium, not the ramp speed. Do not rely on it as a mitigation.
+The vault warm-up and unbonding still bound just-in-time staking.
+
+**Testnet go/no-go and monitoring (R-FM-M1).** Measured demand elasticity ε is a go/no-go
+metric on testnet. If measured ε comes out below about 0.25, the economics must be
+revisited before mainnet. Monitor, with alert thresholds:
+
+* the share of effective vault stake held by the top 1, 5 and 10 addresses (alert if one
+  entity has more than 25%);
+* correlation of top miners with top stakers;
+* base fee vs utilisation (sustained base fee growth with blocks mostly above target from
+  one miner);
+* the per-miner share of full blocks.
+
+Candidate non-burn mitigations if monitoring shows trouble (design for later, not now): a
+per-address cap on effective vault stake, or sub-linear weight; the "both halves through
+the pool, no holder vault" variant (it removes the `s` column but not the ε ≤ 0.1
+miner-only case); a longer release window. The lawyer-friendly variant (both halves
+through the pool, no holder vault, §11) would cap recovery at `h` and make the `s` column
+irrelevant; this pool mechanism already implements that half of it.
 
 ### 4.9 Block limits (starting values)
 Block gas limit 30 M (fixed in v1, not miner-voted, so miners cannot ratchet it up). Max
@@ -493,7 +607,9 @@ hashpower. Mitigations, from cheap to costly:
 1. Confirmation guidance by value (§4.6).
 2. Reorg monitoring and public alerts.
 3. Hard-coded release checkpoints.
-4. Security budget from fees: no burn, miners keep 50% of base fees and all tips (§4.8).
+4. Security budget from fees: no burn, miners earn 50% of base fees (smoothed over ~1 day
+   through the miner pool, which also removes the incentive to reorg a fee-rich block)
+   and all tips (§4.8).
    (Tail emission was considered and **rejected**, D1.)
 
 **Launch window (review spec item 1).** The 30-day slow start (§4.7) lowers miner revenue
@@ -954,7 +1070,7 @@ jurisdictions.
 |---|---|---|
 | D1 | Hard cap 21 M vs tail emission | **Decided 2026-12-06: hard cap, no tail emission** (§4.7) |
 | D2 | Premine / dev fund (for example, to pay for audits) | **Decided: none** (fair launch, §4.7) |
-| D6 | Fee model | **Decided 2026-12-06: nothing burned; base fee 50% miner / 50% holder staking vault; tips 100% miner** (§4.8). Securities question flagged (§11) |
+| D6 | Fee model | **Decided 2026-12-06: nothing burned; base fee 50% miner / 50% holder staking vault; tips 100% miner** (§4.8). **Miner half smoothed over ~2,880 blocks through a keyless protocol miner pool (R-FE-M2, decided 2026-12-06)**. Securities question flagged (§11) |
 | D7 | BBC-specific ProgPoW parameters (§4.1.1) | **Open:** proposal `PROGPOW_BBC_PROPOSED`; confirm after GPU benchmarks and review |
 | D3 | Pure PoW vs adding a finality/checkpoint layer later | Pure PoW + release checkpoints + monitoring at launch; revisit after testnet |
 | D4 | Add an EVM-compatible island (revm) later for Solidity tooling | Not in v1; reconsider after the WASM ecosystem exists |
@@ -977,7 +1093,8 @@ testnet by the tracks and do not need the owner.
 | Slow start | 86,400 blocks | 86,400 | 0 |
 | Gas limit / block bytes | 30 M / 2 MiB | same | same |
 | Base fee change / elasticity | 1/8 / 2 | same | same |
-| Base fee split | 50% miner / 50% vault, no burn | same | same |
+| Base fee split | 50% miner pool / 50% vault, per tx, no burn | same | same |
+| Miner pool release `K` | 2,880 blocks (`floor(pool/K)`, all if `pool < K`) | same | same |
 | Tips | 100% miner | same | same |
 | Tail emission | none (hard cap, D1) | same | same |
 | ProgPoW params | `PROGPOW_BBC_PROPOSED` (§4.1.1, under review) | same | n/a |

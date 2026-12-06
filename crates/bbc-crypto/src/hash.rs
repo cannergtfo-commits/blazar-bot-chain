@@ -58,6 +58,10 @@ pub mod tags {
     pub const CONTRACT_ADDRESS: &str = "BBC/v1/contract-address";
     /// Key-rotation proof-of-possession message (signed by the NEW key).
     pub const KEY_ROTATION: &str = "BBC/v1/key-rotation";
+    /// Keyless protocol miner pool account (R-FE-M2): `H(MINER_POOL)` with no parts. No
+    /// public key hashes to it (different tag from [`ADDRESS`]), and the runtime refuses it
+    /// as a sender or recipient, so only the consensus release moves its funds.
+    pub const MINER_POOL: &str = "BBC/v1/miner-pool";
 }
 
 /// `SHA3-256(len(tag) || tag || part_0 || part_1 || ...)`.
