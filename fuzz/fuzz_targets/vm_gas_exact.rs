@@ -5,7 +5,10 @@
 //! memory.grow, sub-calls into a reverting / successful callee) and checks:
 //! * determinism: identical result, gas and state on two runs;
 //! * exactness: limit G* (gas used with ample gas) succeeds and uses exactly G*;
-//!   any limit below G* is OutOfGas, consumes the whole limit, and leaves no state.
+//!   without sub-calls any limit below G* is OutOfGas, consumes the whole limit, and
+//!   leaves no state; with sub-calls (allowance = min(requested, remaining)) a lower
+//!   limit may legitimately change a sub-call's outcome, but usage never exceeds the
+//!   limit and stays deterministic.
 
 use arbitrary::{Arbitrary, Unstructured};
 use bbc_types::{Address, Amount};
@@ -86,17 +89,36 @@ fn program(ops: &[Op]) -> Vec<u8> {
 fn exec(code: &[u8], gas: u64) -> (Result<Vec<u8>, VmError>, u64, MemoryHost) {
     let mut h = MemoryHost::new();
     h.deploy(CALLEE, callee());
-    let ctx = CallContext { caller: Address([1; 32]), contract: ME, value: Amount(0), height: 1, timestamp: 1, depth: 0 };
+    let ctx = CallContext {
+        caller: Address([1; 32]),
+        contract: ME,
+        value: Amount(0),
+        height: 1,
+        timestamp: 1,
+        depth: 0,
+    };
     let mut g = GasMeter::new(gas);
     let r = vm()
-        .call(&CallRequest { code, entry: "run", args: b"" }, &ctx, &mut h, &mut g, &VmLimits::default())
+        .call(
+            &CallRequest {
+                code,
+                entry: "run",
+                args: b"",
+            },
+            &ctx,
+            &mut h,
+            &mut g,
+            &VmLimits::default(),
+        )
         .map(|o| o.output);
     (r, g.used(), h)
 }
 
 fuzz_target!(|data: &[u8]| {
     let mut u = Unstructured::new(data);
-    let Ok(ops) = Vec::<Op>::arbitrary(&mut u) else { return };
+    let Ok(ops) = Vec::<Op>::arbitrary(&mut u) else {
+        return;
+    };
     if ops.is_empty() || ops.len() > 48 {
         return;
     }
@@ -104,7 +126,11 @@ fuzz_target!(|data: &[u8]| {
     let code = program(&ops);
     let (r1, g1, h1) = exec(&code, AMPLE);
     let (r1b, g1b, h1b) = exec(&code, AMPLE);
-    assert_eq!((&r1, g1, &h1.storage, &h1.events), (&r1b, g1b, &h1b.storage, &h1b.events), "nondeterministic");
+    assert_eq!(
+        (&r1, g1, &h1.storage, &h1.events),
+        (&r1b, g1b, &h1b.storage, &h1b.events),
+        "nondeterministic"
+    );
     assert!(g1 <= AMPLE);
     if r1.is_err() {
         return;
@@ -115,7 +141,31 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(h2.storage, h1.storage);
     let lim = g1.saturating_sub(1 + cut % g1.max(1));
     let (r3, g3, h3) = exec(&code, lim);
-    assert_eq!(r3, Err(VmError::OutOfGas), "limit {lim} < G* {g1}");
-    assert_eq!(g3, lim);
-    assert!(h3.storage.is_empty() && h3.events.is_empty(), "state left after OutOfGas");
+    assert!(g3 <= lim, "used {g3} > limit {lim}");
+    let has_subcall = ops
+        .iter()
+        .any(|o| matches!(o, Op::CallOk(_) | Op::CallRevert(_)));
+    if has_subcall {
+        // A sub-call's allowance is min(requested, remaining), so a smaller limit can make a
+        // sub-call fail (status code) while the parent still succeeds. Still deterministic:
+        let (r3b, g3b, _) = exec(&code, lim);
+        assert_eq!((&r3, g3), (&r3b, g3b));
+        if r3.is_err() {
+            assert_eq!(r3, Err(VmError::OutOfGas));
+            assert_eq!(g3, lim);
+        }
+    } else {
+        assert_eq!(
+            r3,
+            Err(VmError::OutOfGas),
+            "limit {lim} < G* {g1}; used {g3}; ops {ops:?}"
+        );
+        assert_eq!(g3, lim);
+    }
+    if r3.is_err() {
+        assert!(
+            h3.storage.is_empty() && h3.events.is_empty(),
+            "state left after OutOfGas"
+        );
+    }
 });

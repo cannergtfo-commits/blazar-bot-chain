@@ -13,14 +13,31 @@ use proptest::prelude::*;
 const ME: Address = Address([0xAA; 32]);
 
 fn ctx() -> CallContext {
-    CallContext { caller: Address([0x11; 32]), contract: ME, value: Amount(0), height: 7, timestamp: 1_700_000_000, depth: 0 }
+    CallContext {
+        caller: Address([0x11; 32]),
+        contract: ME,
+        value: Amount(0),
+        height: 7,
+        timestamp: 1_700_000_000,
+        depth: 0,
+    }
 }
 
 fn run(host: &mut MemoryHost, code: &[u8], gas: u64) -> (Result<Vec<u8>, VmError>, u64) {
     let vm = WasmiVm::new(VmLimits::default()).expect("vm");
     let mut g = GasMeter::new(gas);
     let r = vm
-        .call(&CallRequest { code, entry: "run", args: b"" }, &ctx(), host, &mut g, &VmLimits::default())
+        .call(
+            &CallRequest {
+                code,
+                entry: "run",
+                args: b"",
+            },
+            &ctx(),
+            host,
+            &mut g,
+            &VmLimits::default(),
+        )
         .map(|o| o.output);
     (r, g.used())
 }
@@ -83,11 +100,19 @@ fn program(ops: &[Op]) -> Vec<u8> {
                 }
             }
             Op::InputLen => body.push_str("(drop (call $ilen))"),
-            Op::Hash(n) => body.push_str(&format!("(call $hash (i32.const 0) (i32.const {n}) (i32.const 8192))")),
-            Op::Write(n) => body.push_str(&format!("(call $sw (i32.const 0) (i32.const 4) (i32.const 16) (i32.const {n}))")),
-            Op::Read => body.push_str("(drop (call $sr (i32.const 0) (i32.const 4) (i32.const 9000) (i32.const 4096)))"),
+            Op::Hash(n) => body.push_str(&format!(
+                "(call $hash (i32.const 0) (i32.const {n}) (i32.const 8192))"
+            )),
+            Op::Write(n) => body.push_str(&format!(
+                "(call $sw (i32.const 0) (i32.const 4) (i32.const 16) (i32.const {n}))"
+            )),
+            Op::Read => body.push_str(
+                "(drop (call $sr (i32.const 0) (i32.const 4) (i32.const 9000) (i32.const 4096)))",
+            ),
             Op::Remove => body.push_str("(call $rm (i32.const 0) (i32.const 4))"),
-            Op::Emit(n) => body.push_str(&format!("(call $emit (i32.const 0) (i32.const 0) (i32.const {n}))")),
+            Op::Emit(n) => body.push_str(&format!(
+                "(call $emit (i32.const 0) (i32.const 0) (i32.const {n}))"
+            )),
             Op::Grow(n) => body.push_str(&format!("(drop (memory.grow (i32.const {n})))")),
         }
     }
@@ -153,11 +178,18 @@ fn mem_module(initial: u32, touch: bool) -> Vec<u8> {
   (func (export "leaf"))
   (data (i32.const 64) "run"))"#
     );
-    with_custom(wat::parse_str(&src).expect("wat"), "bbc.reentrancy", b"allow")
+    with_custom(
+        wat::parse_str(&src).expect("wat"),
+        "bbc.reentrancy",
+        b"allow",
+    )
 }
 
 fn single_frame(initial: u32) -> Vec<u8> {
-    wat::parse_str(format!(r#"(module (memory (export "memory") {initial} 256) (func (export "run")))"#)).expect("wat")
+    wat::parse_str(format!(
+        r#"(module (memory (export "memory") {initial} 256) (func (export "run")))"#
+    ))
+    .expect("wat")
 }
 
 /// GAP R-B1-M1: a frame's initial linear memory is allocated without gas. Declaring
@@ -170,13 +202,25 @@ fn initial_memory_is_paid_like_memory_grow() {
     let grow = wat::parse_str(r#"(module (memory (export "memory") 1 256) (func (export "run") (drop (memory.grow (i32.const 255)))))"#).expect("wat");
     let (_, g_grow) = run(&mut MemoryHost::new(), &grow, 30_000_000);
     println!("gas: initial=1 {g1}, initial=256 {g256}, grow 255 pages {g_grow}");
-    assert!(g256 - g1 >= g_grow - g1, "16 MiB initial memory cost only {} more gas", g256 - g1);
+    assert!(
+        g256 - g1 >= g_grow - g1,
+        "16 MiB initial memory cost only {} more gas",
+        g256 - g1
+    );
 }
 
 fn rss_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse().unwrap_or(0)))
+        .and_then(|s| {
+            s.lines().find(|l| l.starts_with("VmHWM:")).map(|l| {
+                l.split_whitespace()
+                    .nth(1)
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap_or(0)
+            })
+        })
         .unwrap_or(0)
 }
 
@@ -202,7 +246,16 @@ fn nested_memory_pressure_probe() {
 /// Guards the property above against vacuity: a program using every op kind succeeds.
 #[test]
 fn every_op_kind_executes() {
-    let ops = [Op::Arith(5), Op::InputLen, Op::Hash(100), Op::Write(64), Op::Read, Op::Emit(10), Op::Remove, Op::Grow(1)];
+    let ops = [
+        Op::Arith(5),
+        Op::InputLen,
+        Op::Hash(100),
+        Op::Write(64),
+        Op::Read,
+        Op::Emit(10),
+        Op::Remove,
+        Op::Grow(1),
+    ];
     let (r, used) = run(&mut MemoryHost::new(), &program(&ops), 30_000_000);
     assert!(r.is_ok(), "{r:?}");
     assert!(used > 20_000);
