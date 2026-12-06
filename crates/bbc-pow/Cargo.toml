@@ -11,6 +11,8 @@ publish.workspace = true
 bbc-crypto.workspace = true
 bbc-types.workspace = true
 thiserror.workspace = true
+sha3.workspace = true
+keccak.workspace = true
 
 [lints]
 workspace = true

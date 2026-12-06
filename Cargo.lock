@@ -89,6 +89,8 @@ version = "0.0.1"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
+ "keccak",
+ "sha3",
  "thiserror",
 ]
 

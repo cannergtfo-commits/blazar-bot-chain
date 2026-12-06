@@ -2,14 +2,18 @@
 //!
 //! Proof-of-work verification and the search interface used by miners.
 //!
-//! * [`ProgPow094`]: the mainnet/testnet algorithm (ProgPoW 0.9.4, EIP-1057 lineage,
-//!   same core as Ravencoin's KawPow). **Stub in Phase 1**: verification returns
-//!   `NotImplemented` so no network can accidentally run without real PoW. Track T2
-//!   implements it from the spec and validates against published test vectors.
+//! * [`ProgPow094`]: the mainnet/testnet algorithm, ProgPoW 0.9.4 (ifdefelse/ProgPOW
+//!   reference spec; EIP-1057 lineage). Light verification only ([`progpow`] +
+//!   [`ethash`]). The core is unmodified 0.9.4 and passes the published 0.9.4 test
+//!   vectors; BBC changes only the epoch length (15,000) and the epoch seed
+//!   (`BBC/v1/progpow-epoch-seed`), pinned by our own vectors.
 //! * [`DevSha3`]: trivial SHA3-256 work for unit tests and local regtest only.
 //!   [`verifier_for`] refuses it on any other network.
 
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
+
+pub mod ethash;
+pub mod progpow;
 
 use bbc_crypto::hash::{Hash32, tagged_hash};
 use bbc_types::params::{ChainParams, PowKind};
@@ -27,9 +31,22 @@ pub enum PowError {
     /// PoW kind not allowed on this network.
     #[error("pow kind not allowed on this network")]
     NotAllowed,
-    /// Algorithm not implemented yet (Phase-1 stub).
+    /// Algorithm not implemented (kept for API stability; no shipped algorithm returns it).
     #[error("pow algorithm not implemented")]
     NotImplemented,
+    /// Height is beyond the highest supported ProgPoW epoch.
+    #[error("height beyond supported pow epochs")]
+    EpochTooHigh,
+}
+
+impl From<progpow::ProgPowError> for PowError {
+    fn from(e: progpow::ProgPowError) -> Self {
+        match e {
+            progpow::ProgPowError::EpochTooHigh | progpow::ProgPowError::BadEpoch => {
+                PowError::EpochTooHigh
+            }
+        }
+    }
 }
 
 /// Result of evaluating one nonce.
@@ -106,13 +123,21 @@ pub mod progpow_params {
     pub const EPOCH_SEED_TAG: &str = "BBC/v1/progpow-epoch-seed";
 }
 
-/// ProgPoW 0.9.4. Phase-1 stub: always `NotImplemented`.
+/// ProgPoW 0.9.4 with BBC's epoch length and epoch seed ([`progpow::BBC`]).
+///
+/// `value` is the final hash read as a big-endian 256-bit integer; `mix_hash` is the
+/// ProgPoW mix digest. The first call for an epoch builds a ~16 MiB light cache (cached
+/// for later calls, shared process-wide).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProgPow094;
 
 impl PowAlgorithm for ProgPow094 {
-    fn evaluate(&self, _pre: &Hash32, _height: u64, _nonce: u64) -> Result<PowOutput, PowError> {
-        Err(PowError::NotImplemented)
+    fn evaluate(&self, pre: &Hash32, height: u64, nonce: u64) -> Result<PowOutput, PowError> {
+        let r = progpow::evaluate(&progpow::BBC, height, pre.as_bytes(), nonce)?;
+        Ok(PowOutput {
+            value: U256::from_be_bytes(r.final_hash),
+            mix_hash: Hash32(r.mix_hash),
+        })
     }
 }
 
@@ -189,10 +214,42 @@ mod tests {
     }
 
     #[test]
-    fn progpow_stub_fails_closed() {
-        assert_eq!(
-            ProgPow094.verify(&header(U256::MAX)),
-            Err(PowError::NotImplemented)
-        );
+    fn progpow_rejects_wrong_mix_and_far_epochs() {
+        // Any target: a zero mix hash is (overwhelmingly) wrong.
+        assert_eq!(ProgPow094.verify(&header(U256::MAX)), Err(PowError::BadMix));
+        let mut h = header(U256::MAX);
+        h.height = (u64::from(progpow::MAX_EPOCH) + 1) * progpow_params::EPOCH_LENGTH;
+        assert_eq!(ProgPow094.verify(&h), Err(PowError::EpochTooHigh));
+        h.height = u64::MAX;
+        assert_eq!(ProgPow094.verify(&h), Err(PowError::EpochTooHigh));
+    }
+
+    #[test]
+    fn progpow_mines_and_verifies_at_easy_target() {
+        let mut h = header(U256::MAX >> 4);
+        let (nonce, out) = search(&ProgPow094, &h, 0, 1_000).unwrap().unwrap();
+        h.nonce = nonce;
+        h.mix_hash = out.mix_hash;
+        assert_eq!(ProgPow094.verify(&h), Ok(out.value));
+        // Changing any pre-image field invalidates the proof.
+        let mut x = h.clone();
+        x.timestamp = 1;
+        assert!(ProgPow094.verify(&x).is_err());
+        let mut x = h.clone();
+        x.nonce ^= 1;
+        assert!(ProgPow094.verify(&x).is_err());
+        // Correct mix but value above target -> InsufficientWork (target is in the
+        // pre-image, so find a losing nonce for the same header instead).
+        let pre = h.pow_preimage_hash();
+        let losing = (0u64..)
+            .find_map(|n| {
+                let o = ProgPow094.evaluate(&pre, h.height, n).unwrap();
+                (o.value > h.target).then_some((n, o))
+            })
+            .unwrap();
+        let mut x = h.clone();
+        x.nonce = losing.0;
+        x.mix_hash = losing.1.mix_hash;
+        assert_eq!(ProgPow094.verify(&x), Err(PowError::InsufficientWork));
     }
 }
