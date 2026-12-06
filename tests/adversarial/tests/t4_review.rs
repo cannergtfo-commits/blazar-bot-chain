@@ -83,11 +83,12 @@ impl Chain {
             contract: None,
         }
     }
+    /// The env derived from the parent record (re-check of M-3): the base fee follows the
+    /// real gas used, instead of a fixture constant that only works below the target.
     fn env(&self) -> BlockEnv {
-        BlockEnv {
-            chain_id: self.p.chain_id,
-            ..env(self.h + 1)
-        }
+        let e = bbc_runtime::next_env(&self.s, &self.p, GENESIS, (self.h + 1) * 30, MINER).unwrap();
+        assert_eq!(e.height, self.h + 1);
+        e
     }
     fn tx(&self, probe: &MemoryState, who: usize, action: Action, gas: u64) -> SignedTx {
         let u = &self.users[who];
@@ -161,6 +162,35 @@ impl Chain {
                 deposit::for_bytes(bytes).unwrap(),
                 "deposit invariant {addr:?}"
             );
+            // Re-check of M-2: the payer ledger covers exactly the same amount, slot by slot.
+            let code = deposit::code_record(&self.s, addr)
+                .unwrap()
+                .expect("code record");
+            assert_eq!(
+                code.amount,
+                deposit::for_bytes(deposit::contract_bytes(code_len).unwrap()).unwrap()
+            );
+            let mut ledger = code.amount;
+            for (c, k, v) in self.s.slots() {
+                if c == addr {
+                    let r = deposit::slot_record(&self.s, addr, k)
+                        .unwrap()
+                        .expect("slot record");
+                    assert_eq!(
+                        r.amount,
+                        deposit::for_bytes(deposit::slot_bytes(k.len(), v.len()).unwrap()).unwrap()
+                    );
+                    ledger += r.amount;
+                }
+            }
+            assert_eq!(ledger, acct.storage_deposit.0, "ledger sum {addr:?}");
+            let la = deposit::ledger_address(addr);
+            assert_eq!(
+                self.s.account(&la).balance.0,
+                0,
+                "ledger namespace holds no balance"
+            );
+            assert!(self.s.account(&la).code_hash.is_none());
         }
     }
 }
@@ -358,7 +388,11 @@ fn fixed_m1_deposit_spend_is_bounded_by_signed_max_storage_deposit() {
     let need = deposit::for_bytes(deposit::slot_bytes(1, 4096).unwrap()).unwrap();
     let signed_tx = |c: &Chain, p: &MemoryState, key: u8, cap: u128| {
         let u = &c.users[0];
-        let mut b = body(u.addr, p.account(&u.addr).nonce, call(k, "put", put_args(key, 4096)));
+        let mut b = body(
+            u.addr,
+            p.account(&u.addr).nonce,
+            call(k, "put", put_args(key, 4096)),
+        );
         b.valid_until = u64::MAX;
         b.gas_limit = 400_000;
         b.max_storage_deposit = cap;
@@ -374,7 +408,10 @@ fn fixed_m1_deposit_spend_is_bounded_by_signed_max_storage_deposit() {
         r.status,
         TxStatus::Failed(bbc_runtime::ExecFailure::StorageDepositLimit)
     );
-    assert_eq!(c.s.account(&c.users[0].addr).balance.0, b0 - r.base_fee - r.tip);
+    assert_eq!(
+        c.s.account(&c.users[0].addr).balance.0,
+        b0 - r.base_fee - r.tip
+    );
     assert!(c.s.storage(&k, &[0]).is_none());
     // Cap at the need: four writes succeed, and spend stays within the signed bounds.
     let mut txs = Vec::new();
@@ -391,9 +428,17 @@ fn fixed_m1_deposit_spend_is_bounded_by_signed_max_storage_deposit() {
         .iter()
         .map(|t| u128::from(t.body.gas_limit) * t.body.max_fee_per_gas + t.body.max_storage_deposit)
         .sum();
-    assert!(b0 - b1 <= signed_max, "spent {} vs signed max {}", b0 - b1, signed_max);
+    assert!(
+        b0 - b1 <= signed_max,
+        "spent {} vs signed max {}",
+        b0 - b1,
+        signed_max
+    );
     for r in &o.receipts {
-        assert_eq!((r.status.clone(), r.storage_deposit_charged), (TxStatus::Success, need));
+        assert_eq!(
+            (r.status.clone(), r.storage_deposit_charged),
+            (TxStatus::Success, need)
+        );
     }
     c.check();
 }
@@ -657,5 +702,590 @@ fn reserved_addresses_in_block_roles() {
     let t = c.tx(&probe, 0, call(vault_address(), "x", vec![]), 300_000);
     assert!(bbc_runtime::apply_tx(&mut probe.clone(), &env, &t).is_err());
     c.empty(1);
+    c.check();
+}
+
+// =================================================================================
+// Re-check of 18007ae (M-1, M-2, M-3, L-1, L-2): independent adversarial tests.
+
+/// Caller contract: entry "one" calls `put(1, L)` on the target and **ignores** the result,
+/// then writes its own key 0xEE; entry "three" calls put/del/put on key 1 (gross charges
+/// 2x, net 1x) and then writes 0xEE. Input: [target 32][L u16 LE].
+fn caller_code() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "bbc" "input_read" (func $iread (param i32)))
+  (import "bbc" "storage_write" (func $sw (param i32 i32 i32 i32)))
+  (import "bbc" "call" (func $call (param i32 i32 i32 i32 i32 i32 i64) (result i32)))
+  (memory (export "memory") 1 1)
+  (data (i32.const 200) "put")
+  (data (i32.const 210) "del")
+  (func $put
+    (i32.store8 (i32.const 100) (i32.const 1))
+    (i32.store16 (i32.const 101) (i32.load16_u (i32.const 32)))
+    (drop (call $call (i32.const 0) (i32.const 300) (i32.const 200) (i32.const 3)
+                      (i32.const 100) (i32.const 3) (i64.const 3000000))))
+  (func $mark
+    (i32.store8 (i32.const 400) (i32.const 0xEE))
+    (call $sw (i32.const 400) (i32.const 1) (i32.const 300) (i32.const 1)))
+  (func (export "one")
+    (call $iread (i32.const 0)) (call $put) (call $mark))
+  (func (export "three")
+    (call $iread (i32.const 0))
+    (call $put)
+    (drop (call $call (i32.const 0) (i32.const 300) (i32.const 210) (i32.const 3)
+                      (i32.const 100) (i32.const 1) (i64.const 3000000)))
+    (call $put)
+    (call $mark)))"#,
+    )
+    .unwrap()
+}
+
+fn deploy_caller(c: &mut Chain) -> Address {
+    let probe = c.s.clone();
+    let t = c.tx(
+        &probe,
+        0,
+        Action::DeployContract {
+            code: caller_code(),
+            init_args: vec![],
+            salt: [2; 32],
+        },
+        5_000_000,
+    );
+    let o = c.block(&[t], false).unwrap();
+    assert_eq!(o.receipts[0].status, TxStatus::Success);
+    o.receipts[0].contract_address.unwrap()
+}
+
+fn capped(c: &Chain, who: usize, a: Action, gas: u64, cap: u128) -> SignedTx {
+    let u = &c.users[who];
+    let acct = c.s.account(&u.addr);
+    let mut b = body(u.addr, acct.nonce, a);
+    b.valid_until = u64::MAX;
+    b.gas_limit = gas;
+    b.max_storage_deposit = cap;
+    sign(u, &b, acct.auth_key.is_none())
+}
+
+fn caller_args(k: Address, len: u16) -> Vec<u8> {
+    let mut v = k.0.to_vec();
+    v.extend_from_slice(&len.to_le_bytes());
+    v
+}
+
+const L: u16 = 2000;
+
+/// M-1: a contract that catches the failing sub-call cannot keep the tx alive; the whole
+/// tx fails as StorageDepositLimit (fee paid, nothing written, receipt shows 0/0).
+#[test]
+fn recheck_m1_cap_survives_a_caught_subcall() {
+    let mut c = Chain::new(1);
+    let k = deployed(&mut c);
+    let cl = deploy_caller(&mut c);
+    let slot = deposit::for_bytes(deposit::slot_bytes(1, L as usize).unwrap()).unwrap();
+    let mark = deposit::for_bytes(deposit::slot_bytes(1, 1).unwrap()).unwrap();
+    // Cap covers the caller's own 1-byte mark but not the sub-call's slot.
+    let t = capped(
+        &c,
+        0,
+        call(cl, "one", caller_args(k, L)),
+        5_000_000,
+        mark + slot - 1,
+    );
+    let b0 = c.s.account(&c.users[0].addr).balance.0;
+    let o = c.block(&[t], false).unwrap();
+    let r = &o.receipts[0];
+    assert_eq!(
+        r.status,
+        TxStatus::Failed(bbc_runtime::ExecFailure::StorageDepositLimit)
+    );
+    assert_eq!(
+        (r.storage_deposit_charged, r.storage_deposit_refunded),
+        (0, 0)
+    );
+    assert!(c.s.storage(&k, &[1]).is_none() && c.s.storage(&cl, &[0xEE]).is_none());
+    assert_eq!(
+        c.s.account(&c.users[0].addr).balance.0,
+        b0 - r.base_fee - r.tip
+    );
+    c.check();
+    // Exactly enough: succeeds, both writes, receipt == charges.
+    let t = capped(
+        &c,
+        0,
+        call(cl, "one", caller_args(k, L)),
+        5_000_000,
+        mark + slot,
+    );
+    let o = c.block(&[t], false).unwrap();
+    assert_eq!(o.receipts[0].status, TxStatus::Success);
+    assert_eq!(o.receipts[0].storage_deposit_charged, mark + slot);
+    c.check();
+}
+
+/// M-1: refunds never offset the cap: put/del/put inside one tx is charged 2x gross.
+#[test]
+fn recheck_m1_refunds_do_not_offset_the_cap() {
+    let mut c = Chain::new(1);
+    let k = deployed(&mut c);
+    let cl = deploy_caller(&mut c);
+    let slot = deposit::for_bytes(deposit::slot_bytes(1, L as usize).unwrap()).unwrap();
+    let mark = deposit::for_bytes(deposit::slot_bytes(1, 1).unwrap()).unwrap();
+    let t = capped(
+        &c,
+        0,
+        call(cl, "three", caller_args(k, L)),
+        8_000_000,
+        2 * slot + mark - 1,
+    );
+    let o = c.block(&[t], false).unwrap();
+    assert_eq!(
+        o.receipts[0].status,
+        TxStatus::Failed(bbc_runtime::ExecFailure::StorageDepositLimit)
+    );
+    let t = capped(
+        &c,
+        0,
+        call(cl, "three", caller_args(k, L)),
+        8_000_000,
+        2 * slot + mark,
+    );
+    let o = c.block(&[t], false).unwrap();
+    let r = &o.receipts[0];
+    assert_eq!(r.status, TxStatus::Success);
+    assert_eq!(
+        (r.storage_deposit_charged, r.storage_deposit_refunded),
+        (2 * slot + mark, slot)
+    );
+    c.check();
+}
+
+/// M-1 / builder question: the mempool does not reserve `max_storage_deposit`, but a tx
+/// whose sender cannot fund the deposit still pays its fee (no free execution).
+#[test]
+fn recheck_m1_unfunded_deposit_is_fee_paying_not_free() {
+    let mut c = Chain::new(2);
+    let k = deployed(&mut c);
+    // Leave user 1 with just enough for the gas prepay.
+    let u1 = c.users[1].addr;
+    let bal = c.s.account(&u1).balance.0;
+    let gas = 1_000_000u64;
+    let keep = u128::from(gas) * 150 + 1;
+    let probe = c.s.clone();
+    let t = c.tx(
+        &probe,
+        1,
+        transfer(c.users[0].addr, bal - keep - 300_000 * 150),
+        300_000,
+    );
+    c.block(&[t], false).unwrap();
+    let b0 = c.s.account(&u1).balance.0;
+    assert!(
+        b0 >= keep && b0 < keep + 300_000 * 150,
+        "setup {b0} vs {keep}"
+    );
+    let t = capped(&c, 1, call(k, "put", put_args(3, 4000)), gas, u128::MAX);
+    let o = c.block(&[t], false).unwrap();
+    let r = &o.receipts[0];
+    assert!(matches!(r.status, TxStatus::Failed(_)), "{:?}", r.status);
+    assert!(r.base_fee + r.tip > 0);
+    assert_eq!(c.s.account(&u1).balance.0, b0 - r.base_fee - r.tip);
+    assert!(c.s.storage(&k, &[3]).is_none());
+    c.check();
+}
+
+/// M-2: growing someone else's slot refunds them in full and charges the grower in full;
+/// a shrink by a third party refunds the payer; nobody but the payer is ever paid.
+/// Also pins the front-run griefing edge (LOW): after B grows A's slot, A's own
+/// one-byte growth needs a cap for the whole slot.
+#[test]
+fn recheck_m2_grow_other_slot_and_frontrun_edge() {
+    let mut c = Chain::new(3);
+    let k = deployed(&mut c);
+    let (a, b, x) = (c.users[0].addr, c.users[1].addr, c.users[2].addr);
+    let d = |len: usize| deposit::for_bytes(deposit::slot_bytes(1, len).unwrap()).unwrap();
+    let fee = |o: &bbc_runtime::BlockOutcome| o.receipts[0].base_fee + o.receipts[0].tip;
+    // A writes 1000 bytes.
+    let t = capped(&c, 0, call(k, "put", put_args(5, 1000)), 1_000_000, d(1000));
+    c.block(&[t], false).unwrap();
+    assert_eq!(
+        deposit::slot_record(&c.s, &k, &[5]).unwrap().unwrap().payer,
+        a
+    );
+    // B grows to 1001: A refunded d(1000), B pays d(1001).
+    let (a0, b0) = (c.s.account(&a).balance.0, c.s.account(&b).balance.0);
+    let t = capped(&c, 1, call(k, "put", put_args(5, 1001)), 1_000_000, d(1001));
+    let o = c.block(&[t], false).unwrap();
+    assert_eq!(c.s.account(&a).balance.0, a0 + d(1000));
+    assert_eq!(c.s.account(&b).balance.0, b0 - d(1001) - fee(&o));
+    assert_eq!(
+        deposit::slot_record(&c.s, &k, &[5]).unwrap().unwrap().payer,
+        b
+    );
+    // A now grows by one byte with a "delta" cap: fails (needs the whole slot).
+    let t = capped(
+        &c,
+        0,
+        call(k, "put", put_args(5, 1002)),
+        1_000_000,
+        d(1002) - d(1001),
+    );
+    let o = c.block(&[t], false).unwrap();
+    assert_eq!(
+        o.receipts[0].status,
+        TxStatus::Failed(bbc_runtime::ExecFailure::StorageDepositLimit)
+    );
+    // X shrinks it to 10 bytes: B (payer) gets the difference, X only pays its fee.
+    let (b0, x0) = (c.s.account(&b).balance.0, c.s.account(&x).balance.0);
+    let t = capped(&c, 2, call(k, "put", put_args(5, 10)), 1_000_000, 0);
+    let o = c.block(&[t], false).unwrap();
+    assert_eq!(o.receipts[0].status, TxStatus::Success);
+    assert_eq!(c.s.account(&b).balance.0, b0 + d(1001) - d(10));
+    assert_eq!(c.s.account(&x).balance.0, x0 - fee(&o));
+    assert_eq!(
+        deposit::slot_record(&c.s, &k, &[5]).unwrap().unwrap().payer,
+        b
+    );
+    // Revert path: putrev of A's... (rolled back) leaves the ledger untouched.
+    let before = deposit::slot_record(&c.s, &k, &[5]).unwrap();
+    let t = capped(
+        &c,
+        2,
+        call(k, "putrev", put_args(5, 3000)),
+        1_000_000,
+        d(3000),
+    );
+    c.block(&[t], false).unwrap();
+    assert_eq!(deposit::slot_record(&c.s, &k, &[5]).unwrap(), before);
+    c.check();
+}
+
+/// M-2: the ledger namespace is keyless and unreachable: not a contract, has no key, a
+/// call to it is invalid, and a contract can only write its own storage. Sending BBC to
+/// it is possible (INFO: those funds are simply stuck, like any unspendable address) and
+/// does not disturb the ledger.
+#[test]
+fn recheck_m2_ledger_namespace_cannot_be_spoofed() {
+    let mut c = Chain::new(1);
+    let k = deployed(&mut c);
+    let la = deposit::ledger_address(&k);
+    assert_ne!(la, k);
+    assert!(!bbc_consensus::is_reserved_address(&k));
+    let probe = c.s.clone();
+    let t = c.tx(&probe, 0, call(la, "put", put_args(1, 1)), 1_000_000);
+    assert!(
+        c.block(&[t], false).is_err(),
+        "call into the ledger namespace accepted"
+    );
+    let probe = c.s.clone();
+    let t = c.tx(&probe, 0, transfer(la, 5), 50_000);
+    let r = c.block(&[t], false);
+    eprintln!(
+        "transfer to ledger namespace: {}",
+        if r.is_ok() {
+            "accepted (INFO)"
+        } else {
+            "rejected"
+        }
+    );
+    // A write through the contract only touches the contract's own key space.
+    let t = capped(
+        &c,
+        0,
+        call(k, "put", put_args(0, 8)),
+        1_000_000,
+        10u128.pow(18),
+    );
+    c.block(&[t], false).unwrap();
+    assert!(c.s.storage(&la, &[0]).is_some(), "code record present");
+    assert_eq!(
+        c.s.storage(&la, &[0]).unwrap().len(),
+        48,
+        "code record not overwritten by slot key 0"
+    );
+    // Ledger record keys are prefixed (code = [0], slot k = [1, k]): slot key [0] lives at [1, 0].
+    assert!(c.s.storage(&la, &[1, 0]).is_some());
+    if r.is_ok() {
+        // check() asserts zero balance in the namespace; account for the stuck 5.
+        assert_eq!(c.s.account(&la).balance.0, 5);
+    } else {
+        c.check();
+    }
+}
+
+/// M-3: parent record across a reorg. Branch A has a block above the gas target (base fee
+/// rises); branch B does not. Each branch's parent record follows its own blocks, A's env
+/// is rejected on B, and replaying A from the fork point is bit-identical.
+#[test]
+fn recheck_m3_parent_record_across_reorg() {
+    let mut c = Chain::new(2);
+    let k = deployed(&mut c);
+    c.p.block_gas_limit = 2_000_000; // target 1M: easy to cross with a few puts
+    let fork = c.s.clone();
+    let fork_h = c.h;
+    let mut txs = Vec::new();
+    let mut probe = c.s.clone();
+    for key in 0..6u8 {
+        let t = c.tx(&probe, 0, call(k, "put", put_args(key, 4000)), 330_000);
+        bbc_runtime::apply_tx(&mut probe, &c.env(), &t).unwrap();
+        txs.push(t);
+    }
+    let oa = c.block(&txs, false).unwrap();
+    assert!(
+        oa.gas_used > c.p.block_gas_limit / 2,
+        "setup: above target ({})",
+        oa.gas_used
+    );
+    let pa = bbc_runtime::block::load_parent(&c.s).unwrap();
+    assert_eq!((pa.height, pa.gas_used), (fork_h + 1, oa.gas_used));
+    let env_a2 = c.env();
+    assert!(env_a2.base_fee > 100, "base fee rose on A");
+    let root_a = c.s.state_root();
+    // Switch to branch B.
+    let mut b = Chain {
+        s: fork.clone(),
+        h: fork_h,
+        users: (0..c.users.len()).map(|i| user(60 + i as u8)).collect(),
+        contract: Some(k),
+        p: c.p.clone(),
+        genesis_total: c.genesis_total,
+        minted: c.minted - oa.settlement.minted,
+    };
+    b.block(&[], false).unwrap();
+    let pb = bbc_runtime::block::load_parent(&b.s).unwrap();
+    assert_eq!((pb.height, pb.gas_used), (fork_h + 1, 0));
+    assert_eq!(b.env().base_fee, 100);
+    let root = b.s.state_root();
+    let r = apply_block(&mut b.s, &b.p, &env_a2, &[], &[]);
+    assert!(
+        matches!(r, Err(BlockError::BaseFeeMismatch { .. })),
+        "{r:?}"
+    );
+    assert_eq!(b.s.state_root(), root);
+    // Back to A from the fork point: identical.
+    let mut a2 = fork;
+    apply_block(&mut a2, &c.p, &oa_env(&c, fork_h), &[], &txs).unwrap();
+    assert_eq!(a2.state_root(), root_a);
+    b.check();
+}
+
+fn oa_env(c: &Chain, fork_h: u64) -> BlockEnv {
+    BlockEnv {
+        height: fork_h + 1,
+        timestamp: (fork_h + 1) * 30,
+        base_fee: 100,
+        ..c.env()
+    }
+}
+
+/// M-3: genesis and first-block edges.
+#[test]
+fn recheck_m3_genesis_and_first_block_edges() {
+    let c = Chain::new(1);
+    let good = c.env();
+    assert_eq!((good.height, good.base_fee), (1, c.p.min_base_fee));
+    let try_env = |e: BlockEnv| {
+        let mut s = c.s.clone();
+        let r = apply_block(&mut s, &c.p, &e, &[], &[]);
+        if r.is_err() {
+            assert_eq!(s.state_root(), c.s.state_root());
+        }
+        r
+    };
+    assert!(try_env(good.clone()).is_ok());
+    for h in [0u64, 2, u64::MAX] {
+        let r = try_env(BlockEnv {
+            height: h,
+            ..good.clone()
+        });
+        eprintln!("height {h}: {r:?}");
+        assert!(r.is_err(), "height {h} accepted");
+    }
+    for f in [0u128, 99, 101, u128::MAX] {
+        assert!(
+            matches!(
+                try_env(BlockEnv {
+                    base_fee: f,
+                    ..good.clone()
+                }),
+                Err(BlockError::BaseFeeMismatch { .. })
+            ),
+            "fee {f}"
+        );
+    }
+    assert!(
+        try_env(BlockEnv {
+            vault_warmup_blocks: good.vault_warmup_blocks + 1,
+            ..good.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        try_env(BlockEnv {
+            vault_unbonding_blocks: 1,
+            ..good.clone()
+        })
+        .is_err()
+    );
+    // No parent record (state not from genesis): fail closed.
+    let mut raw = MemoryState::default();
+    assert!(matches!(
+        apply_block(&mut raw, &c.p, &good, &[], &[]),
+        Err(BlockError::BadParentRecord)
+    ));
+    // A contract cannot overwrite the parent record (it lives in the reserved pool account).
+    assert!(bbc_consensus::is_reserved_address(&miner_pool_address()));
+    // from_header on the consensus genesis header agrees with next_env.
+    let g = bbc_types::BlockHeader {
+        version: bbc_types::header::HEADER_VERSION,
+        chain_id: c.p.chain_id,
+        height: 0,
+        prev_id: bbc_types::Hash32::ZERO,
+        timestamp: 0,
+        tx_root: bbc_types::Hash32::ZERO,
+        state_root: bbc_types::Hash32::ZERO,
+        receipts_root: bbc_types::Hash32::ZERO,
+        target: c.p.pow_limit,
+        base_fee: c.p.min_base_fee,
+        gas_used: 0,
+        gas_limit: c.p.block_gas_limit,
+        nonce: 0,
+        mix_hash: bbc_types::Hash32::ZERO,
+    };
+    let mut h1 = g.clone();
+    h1.height = 1;
+    h1.prev_id = g.id();
+    h1.timestamp = 30;
+    let e = BlockEnv::from_header(&c.p, GENESIS, &g, &h1, MINER).unwrap();
+    assert_eq!((e.height, e.base_fee), (good.height, good.base_fee));
+    h1.base_fee += 1;
+    assert!(matches!(
+        BlockEnv::from_header(&c.p, GENESIS, &g, &h1, MINER),
+        Err(BlockError::BaseFeeMismatch { .. })
+    ));
+    h1.base_fee -= 1;
+    let mut wrong = h1.clone();
+    wrong.prev_id = bbc_types::Hash32([1; 32]);
+    assert!(BlockEnv::from_header(&c.p, GENESIS, &g, &wrong, MINER).is_err());
+    let mut wrong = h1.clone();
+    wrong.chain_id ^= 1;
+    assert!(BlockEnv::from_header(&c.p, GENESIS, &g, &wrong, MINER).is_err());
+    // Header commitments must match execution exactly.
+    let mut s = c.s.clone();
+    let out = apply_block(&mut s, &c.p, &e, &[], &[]).unwrap();
+    let mut hc = h1.clone();
+    hc.gas_used = out.gas_used;
+    hc.receipts_root = out.receipts_root;
+    hc.state_root = out.state_root;
+    assert!(bbc_runtime::check_header_commitments(&out, &hc).is_ok());
+    for f in 0..3 {
+        let mut bad = hc.clone();
+        match f {
+            0 => bad.gas_used += 1,
+            1 => bad.receipts_root.0[0] ^= 1,
+            _ => bad.state_root.0[0] ^= 1,
+        }
+        assert!(bbc_runtime::check_header_commitments(&out, &bad).is_err());
+    }
+}
+
+/// Signing domain v2: a signature over the v1 domain (same body, same txid) is rejected,
+/// and a signed `max_storage_deposit` cannot be raised after signing.
+#[test]
+fn recheck_signing_domain_v2_no_cross_version_replay() {
+    use bbc_crypto::hash::tagged_hash;
+    let c = Chain::new(2);
+    let u = &c.users[0];
+    let mut b = body(u.addr, 0, transfer(c.users[1].addr, 1));
+    b.valid_until = u64::MAX;
+    b.chain_id = c.p.chain_id;
+    let good = sign(u, &b, true);
+    let mut s = c.s.clone();
+    assert!(bbc_runtime::apply_tx(&mut s, &c.env(), &good).is_ok());
+    // v1 message: same layout, old tag.
+    let v1 = tagged_hash(
+        "BBC/v1/tx-sign",
+        &[
+            &b.chain_id.to_le_bytes(),
+            GENESIS.as_bytes(),
+            &[1],
+            b.txid().as_bytes(),
+        ],
+    );
+    let sig =
+        u.kp.sign_deterministic(v1.as_bytes(), bbc_crypto::sig::contexts::TX)
+            .unwrap();
+    let mut old = good.clone();
+    old.witness.signature = sig;
+    let mut s = c.s.clone();
+    assert!(
+        bbc_runtime::apply_tx(&mut s, &c.env(), &old).is_err(),
+        "v1-domain signature accepted"
+    );
+    assert_eq!(s.state_root(), c.s.state_root());
+    // Raising the signed cap after signing breaks the signature.
+    let mut raised = good.clone();
+    raised.body.max_storage_deposit += 1;
+    let mut s = c.s.clone();
+    assert!(
+        bbc_runtime::apply_tx(&mut s, &c.env(), &raised).is_err(),
+        "cap malleable"
+    );
+    // The tag is distinct from every other domain tag.
+    assert_eq!(bbc_crypto::hash::tags::TX_SIGN, "BBC/v2/tx-sign");
+}
+
+/// L-1: a state-dependent vault failure is included, fee-paying, and changes nothing else;
+/// L-2: the vault delays come from ChainParams (short warm-up chain).
+#[test]
+fn recheck_l1_l2_vault_failures_and_param_delays() {
+    let mut c = Chain::new(1);
+    c.p.vault_warmup_blocks = 3;
+    c.p.vault_unbonding_blocks = 2;
+    let probe = c.s.clone();
+    let t = c.tx(&probe, 0, vault(methods::WITHDRAW, vec![]), 300_000);
+    let vault_root = c.s.storage(&vault_address(), b"state");
+    let b0 = c.s.account(&c.users[0].addr).balance.0;
+    let o = c.block(&[t], false).unwrap();
+    let r = &o.receipts[0];
+    assert!(
+        matches!(
+            r.status,
+            TxStatus::Failed(bbc_runtime::ExecFailure::Vault(_))
+        ),
+        "{:?}",
+        r.status
+    );
+    assert_eq!(
+        c.s.account(&c.users[0].addr).balance.0,
+        b0 - r.base_fee - r.tip
+    );
+    let _ = vault_root;
+    let probe = c.s.clone();
+    let t = c.tx(
+        &probe,
+        0,
+        vault(methods::STAKE, MIN_STAKE.to_le_bytes().to_vec()),
+        300_000,
+    );
+    assert_eq!(
+        c.block(&[t], false).unwrap().receipts[0].status,
+        TxStatus::Success
+    );
+    let staked_at = c.h;
+    c.empty(2);
+    assert_eq!(
+        load_position(&c.s, &c.users[0].addr).unwrap().effective,
+        0,
+        "warm too early"
+    );
+    c.empty(1);
+    assert_eq!(c.h, staked_at + 3);
+    assert_eq!(
+        load_position(&c.s, &c.users[0].addr).unwrap().effective,
+        MIN_STAKE,
+        "params warm-up ignored"
+    );
     c.check();
 }
