@@ -113,7 +113,7 @@ competitive with GPUs. GPU numbers will be published in
 
 ## 7. Safety notes
 
-* The miner never handles keys. If anything asks you for a seed phrase to "mine", it is a
+* The miner never handles keys. If anything asks you for your wallet recovery words to "mine", it is a
   scam.
 * Download/build only from the project repository; the GPU code loads vendor drivers
   from your system and downloads nothing.
