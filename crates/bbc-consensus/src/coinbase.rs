@@ -142,6 +142,10 @@ pub enum CoinbaseError {
         /// Height that was supplied.
         got: u64,
     },
+    /// A stored miner-pool record failed validation (wrong length, or
+    /// `balance != total_in - total_released`). Fail closed (T4-4).
+    #[error("invalid stored miner-pool state")]
+    BadState,
     /// Impossible parameters (`pool_release_blocks == 0`).
     #[error("bad chain parameters")]
     BadParams,
@@ -167,7 +171,10 @@ pub fn max_coinbase(
 /// the miner-pool balance of the **parent** state; prefer
 /// [`crate::miner_pool::MinerPool::settle`], which also enforces the consecutive-height
 /// guard and returns the child pool state.
-pub fn settle_coinbase(
+///
+/// Crate-private (T4-5, head of security review of 5af7a67): it bypasses the
+/// consecutive-height guard, so the runtime can only settle through `MinerPool::settle`.
+pub(crate) fn settle_coinbase(
     params: &ChainParams,
     height: u64,
     outputs: &[(Address, u128)],

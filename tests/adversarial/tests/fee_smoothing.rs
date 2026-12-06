@@ -1,7 +1,7 @@
 //! Security review of 5af7a67 (R-FE-M2 miner smoothing pool): settlement, keyless address
 //! and dust properties that the builder's own tests do not pin.
 
-use bbc_consensus::coinbase::{BlockFees, COINBASE_DUST_FLOOR, CoinbaseError, max_coinbase, settle_coinbase};
+use bbc_consensus::coinbase::{BlockFees, COINBASE_DUST_FLOOR, CoinbaseError, CoinbaseSettlement, max_coinbase};
 use bbc_consensus::emission::block_reward;
 use bbc_consensus::miner_pool::{MinerPool, is_reserved_address, miner_pool_address, pool_release};
 use bbc_crypto::hash::{tagged_hash, tags};
@@ -12,6 +12,18 @@ use proptest::prelude::*;
 
 fn miner(i: u8) -> Address {
     Address([i; 32])
+}
+
+/// `settle_coinbase` is crate-private since T4-5. Settle through the public, guarded path:
+/// a validated parent state at `h - 1` holding `pool` (restore checks the identity).
+fn settle_coinbase(
+    p: &ChainParams,
+    h: u64,
+    outs: &[(Address, u128)],
+    f: &BlockFees,
+    pool: u128,
+) -> Result<CoinbaseSettlement, CoinbaseError> {
+    MinerPool::restore(pool, h - 1, pool, 0)?.settle(p, h, outs, f).map(|(s, _)| s)
 }
 
 /// Every domain tag in the tree: distinct, and the length-prefixed preimages are distinct,
@@ -30,6 +42,11 @@ fn miner_pool_tag_is_unique_among_domain_tags() {
         tags::CONTRACT_ADDRESS,
         tags::KEY_ROTATION,
         tags::MINER_POOL,
+        tags::VAULT,
+        tags::STATE_ACCOUNT,
+        tags::STATE_STORAGE,
+        tags::STATE_CODE,
+        tags::RECEIPT,
         "BBC/v1/contract-code",
         "BBC/v1/progpow-epoch-seed",
         "BBC/v1/contract-hash",

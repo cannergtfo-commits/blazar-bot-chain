@@ -62,6 +62,18 @@ pub mod tags {
     /// public key hashes to it (different tag from [`ADDRESS`]), and the runtime refuses it
     /// as a sender or recipient, so only the consensus release moves its funds.
     pub const MINER_POOL: &str = "BBC/v1/miner-pool";
+    /// Keyless holder-staking vault account (T4-3): `H(VAULT)` with no parts. Its own tag,
+    /// distinct from [`MINER_POOL`] and [`ADDRESS`], so no public key hashes to it and it
+    /// never equals the pool. Only the vault native module moves its funds.
+    pub const VAULT: &str = "BBC/v1/vault";
+    /// State-root leaf for an account record (T4 placeholder commitment).
+    pub const STATE_ACCOUNT: &str = "BBC/v1/state-account";
+    /// State-root leaf for a contract storage slot.
+    pub const STATE_STORAGE: &str = "BBC/v1/state-storage";
+    /// State-root leaf for a stored contract code blob (keyed by code hash).
+    pub const STATE_CODE: &str = "BBC/v1/state-code";
+    /// Receipt leaf for the block receipts root.
+    pub const RECEIPT: &str = "BBC/v1/receipt";
 }
 
 /// `SHA3-256(len(tag) || tag || part_0 || part_1 || ...)`.

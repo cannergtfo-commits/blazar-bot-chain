@@ -163,7 +163,22 @@ pub struct ChainParams {
     /// block pays its miner `floor(pool / K)` of the protocol miner pool (all of it when
     /// the pool holds fewer than `K` base units). Same value on every network.
     pub pool_release_blocks: u64,
+    /// Holder-vault warm-up: blocks before a new stake earns (same on every network,
+    /// head of security review of fedaba3). Must equal `bbc_consensus::vault::WARMUP_BLOCKS`.
+    pub vault_warmup_blocks: u64,
+    /// Holder-vault unbonding delay in blocks (same on every network). Must equal
+    /// `bbc_consensus::vault::UNBONDING_BLOCKS`.
+    pub vault_unbonding_blocks: u64,
 }
+
+/// [`ChainParams::vault_warmup_blocks`] for every shipped network: 2,880 (~1 day).
+pub const VAULT_WARMUP_BLOCKS: u64 = 2_880;
+/// [`ChainParams::vault_unbonding_blocks`] for every shipped network: 20,160 (~7 days).
+pub const VAULT_UNBONDING_BLOCKS: u64 = 20_160;
+
+/// A [`ChainParams`] value that consensus code must refuse to run with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadParams(pub &'static str);
 
 /// [`ChainParams::pool_release_blocks`] for every shipped network: 2,880 blocks (~1 day).
 pub const POOL_RELEASE_BLOCKS: u64 = 2_880;
@@ -204,7 +219,28 @@ impl ChainParams {
             base_fee_change_denominator: 8,
             gas_elasticity: 2,
             pool_release_blocks: POOL_RELEASE_BLOCKS,
+            vault_warmup_blocks: VAULT_WARMUP_BLOCKS,
+            vault_unbonding_blocks: VAULT_UNBONDING_BLOCKS,
         }
+    }
+
+    /// Reject parameters that would make consensus math degenerate (fail closed before
+    /// any block is processed): zero pool window, zero gas limit or elasticity, zero
+    /// base-fee denominator, zero vault delays.
+    pub fn validate(&self) -> Result<(), BadParams> {
+        if self.pool_release_blocks == 0 {
+            return Err(BadParams("pool_release_blocks must be > 0"));
+        }
+        if self.block_gas_limit == 0 || self.gas_elasticity == 0 {
+            return Err(BadParams("gas limit and elasticity must be > 0"));
+        }
+        if self.base_fee_change_denominator == 0 {
+            return Err(BadParams("base_fee_change_denominator must be > 0"));
+        }
+        if self.vault_warmup_blocks == 0 || self.vault_unbonding_blocks == 0 {
+            return Err(BadParams("vault delays must be > 0"));
+        }
+        Ok(())
     }
 
     /// Mainnet (NOT LAUNCHED; values are proposals).
@@ -263,7 +299,20 @@ mod tests {
         ] {
             assert_eq!(p.tail_emission, 0);
             assert_eq!(p.pool_release_blocks, 2_880);
+            assert_eq!(p.vault_warmup_blocks, 2_880);
+            assert_eq!(p.vault_unbonding_blocks, 20_160);
+            assert_eq!(p.validate(), Ok(()));
         }
         assert_eq!(TAIL_0_1_BBC.tail_per_block(), 100_000_000_000_000_000);
+    }
+
+    #[test]
+    fn degenerate_params_are_rejected() {
+        let mut p = ChainParams::regtest();
+        p.pool_release_blocks = 0;
+        assert!(p.validate().is_err());
+        let mut p = ChainParams::regtest();
+        p.vault_unbonding_blocks = 0;
+        assert!(p.validate().is_err());
     }
 }

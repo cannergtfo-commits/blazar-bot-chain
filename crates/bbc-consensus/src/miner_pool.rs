@@ -13,6 +13,9 @@
 //! * `pool_after = pool_before - released + miner_half`. An unclaimed release stays in the
 //!   pool. Exponential drip: mean delay `K` blocks, ~63% paid within `K`, >99% within `5K`.
 //!
+//! [`MinerPool::settle`] is the **only** public settlement entry point (T4-5): the raw
+//! `settle_coinbase` is crate-private, so no caller can skip the height guard.
+//!
 //! The pool lives at the **keyless** address [`miner_pool_address`]
 //! (`H("BBC/v1/miner-pool")`, a different domain tag from account addresses, so no public
 //! key hashes to it). The runtime refuses it as a transaction sender or recipient and the
@@ -33,9 +36,17 @@ pub fn miner_pool_address() -> Address {
     Address(tagged_hash(tags::MINER_POOL, &[]).0)
 }
 
-/// Protocol-reserved addresses that no transaction or coinbase output may use.
+/// Every protocol-reserved keyless address: the miner pool and the holder vault (T4-3).
+pub fn reserved_addresses() -> [Address; 2] {
+    [miner_pool_address(), crate::vault::vault_address()]
+}
+
+/// Protocol-reserved addresses that no transaction, coinbase output, contract transfer,
+/// call value, native-module payout, genesis allocation or derived contract address may
+/// use: the miner pool and the holder vault. Only consensus (the pool release and the
+/// vault module) moves their funds.
 pub fn is_reserved_address(a: &Address) -> bool {
-    *a == miner_pool_address()
+    reserved_addresses().contains(a)
 }
 
 /// Release owed to the miner of a block whose parent state holds `pool_before`:
@@ -92,6 +103,78 @@ impl MinerPool {
     /// Release the child block at `self.height() + 1` may claim (for block templates).
     pub fn next_release(&self, params: &ChainParams) -> Option<u128> {
         pool_release(self.balance, params.pool_release_blocks)
+    }
+
+    /// Encoded size of [`MinerPool::to_bytes`].
+    pub const ENCODED_LEN: usize = 56;
+
+    /// Restore a stored pool state (T4-4). Validates the bookkeeping identity
+    /// `balance == total_in - total_released` (so `total_released <= total_in`); a
+    /// corrupted or hand-edited record fails closed with [`CoinbaseError::BadState`].
+    /// The runtime additionally checks `balance` against the pool account in the state.
+    pub fn restore(
+        balance: u128,
+        height: u64,
+        total_in: u128,
+        total_released: u128,
+    ) -> Result<MinerPool, CoinbaseError> {
+        if total_in.checked_sub(total_released) != Some(balance) {
+            return Err(CoinbaseError::BadState);
+        }
+        Ok(MinerPool {
+            balance,
+            height,
+            total_in,
+            total_released,
+        })
+    }
+
+    /// Canonical encoding stored in the state (inside the state root):
+    /// `balance u128 LE ‖ height u64 LE ‖ total_in u128 LE ‖ total_released u128 LE`.
+    pub fn to_bytes(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        let parts: [&[u8]; 4] = [
+            &self.balance.to_le_bytes(),
+            &self.height.to_le_bytes(),
+            &self.total_in.to_le_bytes(),
+            &self.total_released.to_le_bytes(),
+        ];
+        let mut i = 0usize;
+        for p in parts {
+            for b in p {
+                if let Some(slot) = out.get_mut(i) {
+                    *slot = *b;
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        out
+    }
+
+    /// Decode and validate ([`MinerPool::restore`]) a stored record. Wrong length or a
+    /// broken identity is [`CoinbaseError::BadState`].
+    pub fn from_bytes(b: &[u8]) -> Result<MinerPool, CoinbaseError> {
+        if b.len() != Self::ENCODED_LEN {
+            return Err(CoinbaseError::BadState);
+        }
+        let u128_at = |o: usize| -> Result<u128, CoinbaseError> {
+            let s = b
+                .get(o..o.saturating_add(16))
+                .ok_or(CoinbaseError::BadState)?;
+            let a: [u8; 16] = s.try_into().map_err(|_| CoinbaseError::BadState)?;
+            Ok(u128::from_le_bytes(a))
+        };
+        let h: [u8; 8] = b
+            .get(16..24)
+            .ok_or(CoinbaseError::BadState)?
+            .try_into()
+            .map_err(|_| CoinbaseError::BadState)?;
+        MinerPool::restore(
+            u128_at(0)?,
+            u64::from_le_bytes(h),
+            u128_at(24)?,
+            u128_at(40)?,
+        )
     }
 
     /// Settle the child block at `height` on top of this (parent) state: validates the
@@ -153,6 +236,71 @@ mod tests {
         // Different domain tag from account addresses: not of the form H(ADDRESS, ..).
         assert_ne!(tags::MINER_POOL, tags::ADDRESS);
         assert_eq!(a, miner_pool_address(), "deterministic");
+    }
+
+    #[test]
+    fn vault_address_is_keyless_reserved_and_distinct() {
+        let v = crate::vault::vault_address();
+        assert!(is_reserved_address(&v));
+        assert_ne!(v, miner_pool_address());
+        assert_ne!(tags::VAULT, tags::MINER_POOL);
+        assert_ne!(tags::VAULT, tags::ADDRESS);
+        for pk in [&b""[..], tags::VAULT.as_bytes(), &[0u8; 1952]] {
+            assert_ne!(
+                bbc_crypto::address::Address::from_public_key(
+                    bbc_crypto::sig::SigScheme::MlDsa65,
+                    pk
+                ),
+                v
+            );
+        }
+    }
+
+    #[test]
+    fn restore_validates_and_round_trips() {
+        let p = ChainParams::regtest();
+        let mut st = MinerPool::GENESIS;
+        for h in 1..50u64 {
+            let f = BlockFees::from_txs([(u128::from(h) * 1_000_003, 0)]).unwrap();
+            let rel = st.next_release(&p).unwrap();
+            let outs = if block_reward(&p, h) + rel >= COINBASE_DUST_FLOOR {
+                vec![(miner(), block_reward(&p, h) + rel)]
+            } else {
+                vec![]
+            };
+            st = st.settle(&p, h, &outs, &f).unwrap().1;
+            let back = MinerPool::from_bytes(&st.to_bytes()).unwrap();
+            assert_eq!(back, st);
+            assert_eq!(
+                MinerPool::restore(
+                    st.balance(),
+                    st.height(),
+                    st.total_in(),
+                    st.total_released()
+                ),
+                Ok(st)
+            );
+        }
+        // Broken identity, released > in, wrong length: all fail closed.
+        assert_eq!(
+            MinerPool::restore(1, 5, 10, 10),
+            Err(CoinbaseError::BadState)
+        );
+        assert_eq!(
+            MinerPool::restore(0, 5, 10, 11),
+            Err(CoinbaseError::BadState)
+        );
+        assert_eq!(
+            MinerPool::from_bytes(&[0u8; 55]),
+            Err(CoinbaseError::BadState)
+        );
+        let mut b = st.to_bytes();
+        b[0] ^= 1;
+        assert_eq!(MinerPool::from_bytes(&b), Err(CoinbaseError::BadState));
+        assert_eq!(
+            MinerPool::from_bytes(&MinerPool::GENESIS.to_bytes()),
+            Ok(MinerPool::GENESIS)
+        );
     }
 
     #[test]

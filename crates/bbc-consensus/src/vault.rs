@@ -19,7 +19,16 @@
 //! The state machine (accounts, warm-up and unbonding queues, persistence) is track T4's.
 //! This module gives T4 the exact arithmetic, so the payout bound is proved once here.
 
-use bbc_types::U256;
+use bbc_crypto::hash::{tagged_hash, tags};
+use bbc_types::{Address, U256};
+
+/// Keyless address of the holder-staking vault: `H("BBC/v1/vault")` (T4-3). Its own tag,
+/// distinct from the miner pool's and from account addresses, so no public key hashes to
+/// it. It holds all staked principal, unbonding funds and undistributed rewards; only the
+/// vault native module moves them.
+pub fn vault_address() -> Address {
+    Address(tagged_hash(tags::VAULT, &[]).0)
+}
 
 /// Fixed-point scale of the accumulator: 10^30.
 ///
@@ -43,6 +52,9 @@ pub const UNBONDING_BLOCKS: u64 = 20_160;
 /// staked (at launch, or after everyone unbonded) would go in one lump to whoever became
 /// effective first. Fresh inflow is still distributed immediately.
 pub const CARRY_DRIP_BLOCKS: u64 = 2_880;
+const _: () = assert!(WARMUP_BLOCKS == bbc_types::params::VAULT_WARMUP_BLOCKS);
+const _: () = assert!(UNBONDING_BLOCKS == bbc_types::params::VAULT_UNBONDING_BLOCKS);
+
 /// Minimum stake per position (0.01 BBC) so positions cannot be dust-griefed.
 pub const MIN_STAKE: u128 = 10_000_000_000_000_000;
 
