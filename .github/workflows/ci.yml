@@ -20,6 +20,7 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+          targets: wasm32v1-none
       - run: |
           source scripts/tool-versions.sh
           cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
