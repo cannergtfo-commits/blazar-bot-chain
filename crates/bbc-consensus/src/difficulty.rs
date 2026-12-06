@@ -52,12 +52,31 @@ fn compute(
     half_life: u64,
     pow_limit: U256,
 ) -> Option<U256> {
-    if spacing == 0 || half_life == 0 || anchor.target.is_zero() {
-        return None;
-    }
     let time_diff = i128::from(parent_time).checked_sub(i128::from(anchor.parent_time))?;
     let height_diff = i128::from(parent_height).checked_sub(i128::from(anchor.height))?;
-    if height_diff < 0 {
+    asert_raw(
+        anchor.target,
+        time_diff,
+        height_diff,
+        spacing,
+        half_life,
+        pow_limit,
+    )
+}
+
+/// The aserti3-2d core on raw differences (BCH reference semantics), exposed so the BCH
+/// test vectors (which use signed times and heights near `i64::MAX`) can be checked
+/// directly. `time_diff` = parent time - anchor parent time; `height_diff` = parent height
+/// - anchor height (must be >= 0). `None` on invalid parameters or overflow.
+pub fn asert_raw(
+    anchor_target: U256,
+    time_diff: i128,
+    height_diff: i128,
+    spacing: u64,
+    half_life: u64,
+    pow_limit: U256,
+) -> Option<U256> {
+    if spacing == 0 || half_life == 0 || anchor_target.is_zero() || height_diff < 0 {
         return None;
     }
     let ideal = i128::from(spacing).checked_mul(height_diff.checked_add(1)?)?;
@@ -78,7 +97,7 @@ fn compute(
         .checked_add(1u128 << 47)?;
     let factor = 65_536u128.checked_add(poly >> 48)?;
 
-    let mut t = U512::from(anchor.target).checked_mul(U512::from(factor))?;
+    let mut t = U512::from(anchor_target).checked_mul(U512::from(factor))?;
     let net_shift = shifts.checked_sub(16)?;
     if net_shift <= 0 {
         let s = usize::try_from(net_shift.checked_neg()?).ok()?;
@@ -184,7 +203,64 @@ mod tests {
         assert_eq!(work_from_target(U256::MAX), U256::from(1u8));
     }
 
+    #[test]
+    fn asert_timewarp_holding_timestamps_back_only_hardens() {
+        // A majority keeps every timestamp at MTP+1 (as slow as the rules allow) while
+        // mining at the real 30 s pace: difficulty rises, it never falls.
+        let a = anchor();
+        let mut times: Vec<u64> = vec![1_000_000];
+        for h in 1u64..500 {
+            let mut w: Vec<u64> = times.iter().rev().take(11).copied().collect();
+            w.sort_unstable();
+            let mtp = w[w.len() / 2];
+            times.push(mtp + 1);
+            let t = next_target(&a, h, mtp + 1, T, HL, limit());
+            assert!(t <= a.target, "height {h}");
+        }
+    }
+
+    #[test]
+    fn asert_timewarp_forward_drift_bounded() {
+        // Timestamps pushed the full 120 s into the future on every block cannot lower
+        // difficulty by more than 2^(120/7200) (one-time, not cumulative): the schedule is
+        // absolute, so the lead does not compound.
+        let a = anchor();
+        for h in [1u64, 100, 10_000, 1_000_000] {
+            let honest = 1_000_000 + h * T;
+            let t = next_target(&a, h, honest + 120, T, HL, limit());
+            // 2^(120/7200) < 1.0117
+            assert!(t <= a.target + a.target / U256::from(85u8), "height {h}");
+        }
+    }
+
     proptest::proptest! {
+        // Later parent timestamp => easier (or equal) target; never the reverse.
+        #[test]
+        fn monotone_in_time(h in 0u64..5_000_000, t1 in 0u64..1u64 << 40, d in 0u64..1u64 << 20) {
+            let a = anchor();
+            let x = next_target(&a, h, t1, T, HL, limit());
+            let y = next_target(&a, h, t1 + d, T, HL, limit());
+            proptest::prop_assert!(x <= y);
+        }
+
+        // More blocks by the same time => harder (or equal) target.
+        #[test]
+        fn monotone_in_height(h in 0u64..5_000_000, dh in 0u64..10_000, t in 0u64..1u64 << 40) {
+            let a = anchor();
+            let x = next_target(&a, h, t, T, HL, limit());
+            let y = next_target(&a, h + dh, t, T, HL, limit());
+            proptest::prop_assert!(y <= x);
+        }
+
+        // Range holds for any anchor target and any pow limit.
+        #[test]
+        fn in_range_any_anchor(bits in 1usize..255, h in 0u64..u64::MAX, t in 0u64..u64::MAX, lim in 1usize..255) {
+            let limit = U256::MAX >> lim;
+            let a = AsertAnchor { height: 0, parent_time: 0, target: (U256::from(1u8) << bits).min(limit) };
+            let v = next_target(&a, h, t, T, HL, limit);
+            proptest::prop_assert!(v >= U256::from(1u8) && v <= limit);
+        }
+
         #[test]
         fn never_panics_and_in_range(h in 0u64..10_000_000, t in 0u64..u64::MAX) {
             let v = next_target(&anchor(), h, t, T, HL, limit());

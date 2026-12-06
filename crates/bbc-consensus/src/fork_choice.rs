@@ -36,5 +36,21 @@ mod tests {
         };
         assert!(should_reorg(&a, &b)); // fewer blocks but more work wins
         assert!(!should_reorg(&a, &a));
+        // A deeper fork with exactly equal work does not switch.
+        let deeper = TipInfo {
+            cumulative_work: U256::from(10u8),
+            height: 50,
+        };
+        assert!(!should_reorg(&a, &deeper));
+    }
+
+    proptest::proptest! {
+        // Height never matters, only strictly greater work.
+        #[test]
+        fn only_strictly_more_work_switches(w1 in 0u64.., w2 in 0u64.., h1 in 0u64.., h2 in 0u64..) {
+            let cur = TipInfo { cumulative_work: U256::from(w1), height: h1 };
+            let cand = TipInfo { cumulative_work: U256::from(w2), height: h2 };
+            proptest::prop_assert_eq!(should_reorg(&cur, &cand), w2 > w1);
+        }
     }
 }

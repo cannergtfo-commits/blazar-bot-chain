@@ -38,6 +38,46 @@ fn compute(params: &ChainParams, base: u128, used: u64) -> Option<u128> {
     }
 }
 
+/// Share of every base fee paid to the block's miner, as a fraction `NUM/DEN`. The rest
+/// goes to the native holder-staking vault. **Nothing is burned** (owner decision,
+/// 2026-12-06; SPEC.md §4.8).
+pub const BASE_FEE_MINER_NUM: u128 = 1;
+/// Denominator of [`BASE_FEE_MINER_NUM`].
+pub const BASE_FEE_MINER_DEN: u128 = 2;
+
+/// How a block's total base fee is divided. `miner + vault == total` always.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseFeeSplit {
+    /// Miner share, rounded **down**.
+    pub miner: u128,
+    /// Vault share: exactly the remainder, so no unit is ever lost or created.
+    pub vault: u128,
+}
+
+/// Split a block's summed base fee (`Σ gas_used_i * base_fee`). The miner half is rounded
+/// down and the vault takes the remainder, so `miner + vault == total` with no rounding leak.
+pub fn split_base_fee(total: u128) -> BaseFeeSplit {
+    // total * 1 / 2 cannot overflow; generic NUM/DEN uses a 256-bit-safe path.
+    let miner = mul_div_floor(total, BASE_FEE_MINER_NUM, BASE_FEE_MINER_DEN);
+    BaseFeeSplit {
+        miner,
+        vault: total.saturating_sub(miner),
+    }
+}
+
+/// `floor(a * num / den)` for `num <= den`, without overflow: `a = q*den + r`, so
+/// `a*num/den = q*num + r*num/den` and `r*num < den*num` fits whenever `den*num` fits.
+fn mul_div_floor(a: u128, num: u128, den: u128) -> u128 {
+    if den == 0 || num > den {
+        return 0;
+    }
+    let (Some(q), Some(r)) = (a.checked_div(den), a.checked_rem(den)) else {
+        return 0;
+    };
+    let frac = r.saturating_mul(num).checked_div(den).unwrap_or(0);
+    q.saturating_mul(num).saturating_add(frac)
+}
+
 /// Effective tip per gas the miner receives, or `None` if `max_fee < base_fee`.
 pub fn effective_tip(base_fee: u128, max_fee: u128, max_tip: u128) -> Option<u128> {
     max_fee.checked_sub(base_fee).map(|room| room.min(max_tip))
@@ -55,6 +95,27 @@ mod tests {
         assert_eq!(next_base_fee(&p, b, p.block_gas_limit), b + b / 8);
         assert_eq!(next_base_fee(&p, b, 0), b - b / 8);
         assert_eq!(next_base_fee(&p, p.min_base_fee, 0), p.min_base_fee);
+    }
+
+    #[test]
+    fn split_examples() {
+        assert_eq!(split_base_fee(0), BaseFeeSplit { miner: 0, vault: 0 });
+        assert_eq!(split_base_fee(1), BaseFeeSplit { miner: 0, vault: 1 });
+        assert_eq!(split_base_fee(7), BaseFeeSplit { miner: 3, vault: 4 });
+        let m = split_base_fee(u128::MAX);
+        assert_eq!(m.miner, u128::MAX / 2);
+        assert_eq!(m.miner + m.vault, u128::MAX);
+    }
+
+    proptest::proptest! {
+        // Miner half + vault half == base fee exactly; miner never gets more than half.
+        #[test]
+        fn split_is_exact_and_rounds_miner_down(t in proptest::num::u128::ANY) {
+            let s = split_base_fee(t);
+            proptest::prop_assert_eq!(s.miner.checked_add(s.vault), Some(t));
+            proptest::prop_assert!(s.miner <= s.vault);
+            proptest::prop_assert!(s.vault - s.miner <= 1);
+        }
     }
 
     #[test]

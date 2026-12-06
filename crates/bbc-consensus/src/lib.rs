@@ -6,13 +6,17 @@
 
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
+pub mod chain;
+pub mod coinbase;
 pub mod difficulty;
 pub mod emission;
 pub mod fees;
 pub mod fork_choice;
 pub mod validate;
+pub mod vault;
 
-pub use difficulty::{AsertAnchor, next_target};
+pub use coinbase::{BlockFees, CoinbaseSettlement, settle_coinbase};
+pub use difficulty::{AsertAnchor, asert_raw, next_target, work_from_target};
 pub use emission::block_reward;
-pub use fees::next_base_fee;
+pub use fees::{BaseFeeSplit, next_base_fee, split_base_fee};
 pub use validate::{HeaderError, validate_header};

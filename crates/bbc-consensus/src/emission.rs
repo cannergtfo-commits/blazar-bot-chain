@@ -1,5 +1,9 @@
 //! BBC emission schedule.
 //!
+//! Supply policy is **decided: hard cap, no tail emission** (owner decision D1,
+//! `bbc_types::params::EMISSION_POLICY`). The tail branch below exists only for the
+//! documented, disabled alternative and is covered by tests so it cannot rot silently.
+//!
 //! `reward(h) = max(initial_reward >> floor((h - 1) / halving_interval), tail_emission)` for
 //! `h >= 1`, scaled by `h / slow_start_blocks` while `h < slow_start_blocks`; genesis
 //! (h = 0) mints nothing (no premine). With the proposed parameters (2.5 BBC,
@@ -51,11 +55,23 @@ pub fn total_issued(params: &ChainParams, height: u64) -> Option<u128> {
         let era = start.checked_sub(1)?.checked_div(interval)?;
         let era_end = era.checked_add(1)?.saturating_mul(interval).min(height);
         let blocks = u128::from(era_end.checked_sub(start)?.checked_add(1)?);
-        total = total.checked_add(block_reward(params, start).checked_mul(blocks)?)?;
-        if block_reward(params, start) == 0 {
+        let r = block_reward(params, start);
+        if r == 0 {
             break;
         }
-        start = era_end.checked_add(1)?;
+        let halved_below_tail = params.tail_emission > 0
+            && (era >= 128 || (params.initial_reward >> era) <= params.tail_emission);
+        if halved_below_tail {
+            // Every later block pays exactly the tail: close the sum in one step.
+            let rest = u128::from(height.checked_sub(start)?.checked_add(1)?);
+            total = total.checked_add(r.checked_mul(rest)?)?;
+            break;
+        }
+        total = total.checked_add(r.checked_mul(blocks)?)?;
+        start = match era_end.checked_add(1) {
+            Some(s) => s,
+            None => break,
+        };
     }
     Some(total)
 }
@@ -118,9 +134,59 @@ mod tests {
     }
 
     #[test]
-    fn tail_emission_floor() {
+    fn tail_emission_floor_disabled_alternative() {
         let mut p = ChainParams::mainnet();
-        p.tail_emission = BASE_UNITS_PER_BBC / 10;
+        p.tail_emission = bbc_types::params::TAIL_0_1_BBC.tail_per_block();
         assert_eq!(block_reward(&p, 4_200_000 * 10), BASE_UNITS_PER_BBC / 10);
+        // total_issued terminates and is exact with a tail (closed form, no 10^12 loop).
+        let h = 4_200_000u64 * 6 + 12_345;
+        let t = total_issued(&p, h).unwrap();
+        let t_prev = total_issued(&p, h - 1).unwrap();
+        assert_eq!(t - t_prev, block_reward(&p, h));
+        assert!(total_issued(&p, u64::MAX).is_some());
+    }
+
+    #[test]
+    fn decided_policy_hard_cap_issuance() {
+        let p = ChainParams::mainnet();
+        assert_eq!(p.tail_emission, 0);
+        let total = total_issued(&p, u64::MAX).unwrap();
+        assert!(total <= bbc_types::params::SUPPLY_CAP);
+        // After era 127 nothing is ever minted again.
+        assert_eq!(block_reward(&p, 4_200_000 * 200), 0);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+        // After the slow start the subsidy never increases, and never exceeds 2.5 BBC.
+        #[test]
+        fn reward_non_increasing_after_slow_start(h in 86_400u64..u64::MAX - 1) {
+            let p = ChainParams::mainnet();
+            proptest::prop_assert!(block_reward(&p, h + 1) <= block_reward(&p, h));
+            proptest::prop_assert!(block_reward(&p, h) <= p.initial_reward);
+        }
+
+        // Issued supply is monotone in height and always under the hard cap.
+        #[test]
+        fn issued_monotone_and_capped(a in 0u64..u64::MAX, b in 0u64..u64::MAX) {
+            let p = ChainParams::mainnet();
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let tl = total_issued(&p, lo).unwrap();
+            let th = total_issued(&p, hi).unwrap();
+            proptest::prop_assert!(tl <= th);
+            proptest::prop_assert!(th <= bbc_types::params::SUPPLY_CAP);
+        }
+
+        // Closed form equals the block-by-block sum on small random schedules.
+        #[test]
+        fn closed_form_matches_blockwise(slow in 0u64..40, interval in 1u64..60, tail in 0u128..3, h in 0u64..600) {
+            let mut p = ChainParams::mainnet();
+            p.slow_start_blocks = slow;
+            p.halving_interval = interval;
+            p.initial_reward = 1_000;
+            p.tail_emission = tail;
+            let sum: u128 = (1..=h).map(|i| block_reward(&p, i)).sum();
+            proptest::prop_assert_eq!(total_issued(&p, h).unwrap(), sum);
+        }
     }
 }

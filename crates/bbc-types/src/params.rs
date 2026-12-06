@@ -13,6 +13,41 @@ pub enum PowKind {
     DevSha3,
 }
 
+/// Supply policy (owner decision D1, **decided 2026-12-06: hard cap, no tail emission**).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmissionPolicy {
+    /// Halvings run to zero; supply converges under 21,000,000 BBC. The decided policy.
+    HardCap,
+    /// Perpetual floor reward per block once halvings fall below it. Not used: kept only so
+    /// the mechanism stays tested and documented. Enabling it would be a hard fork and a
+    /// reversal of decision D1.
+    Tail {
+        /// Floor reward per block, base units.
+        per_block: u128,
+    },
+}
+
+impl EmissionPolicy {
+    /// Floor reward implied by the policy (0 for a hard cap).
+    pub const fn tail_per_block(self) -> u128 {
+        match self {
+            EmissionPolicy::HardCap => 0,
+            EmissionPolicy::Tail { per_block } => per_block,
+        }
+    }
+}
+
+/// The disabled tail-emission alternative (0.1 BBC per block), documented for reference.
+pub const TAIL_0_1_BBC: EmissionPolicy = EmissionPolicy::Tail {
+    per_block: BASE_UNITS_PER_BBC / 10,
+};
+
+/// The chain's supply policy. **Decided: hard cap** (SPEC.md §4.7, §12 D1).
+pub const EMISSION_POLICY: EmissionPolicy = EmissionPolicy::HardCap;
+
+/// Hard ceiling on total subsidy, enforced by tests and by `bbc-consensus` supply checks.
+pub const SUPPLY_CAP: u128 = 21_000_000 * BASE_UNITS_PER_BBC;
+
 /// Consensus parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainParams {
@@ -42,6 +77,7 @@ pub struct ChainParams {
     /// first few miners (before most gamers have the app) cannot capture a big share.
     pub slow_start_blocks: u64,
     /// Perpetual minimum reward per block once halvings fall below it (0 = hard cap).
+    /// Always `EMISSION_POLICY.tail_per_block()` for the shipped networks.
     pub tail_emission: u128,
     /// Block gas limit.
     pub block_gas_limit: u64,
@@ -83,7 +119,7 @@ impl ChainParams {
             initial_reward: INITIAL_REWARD,
             halving_interval: 4_200_000,
             slow_start_blocks: 86_400, // ~30 days at 30 s
-            tail_emission: 0,
+            tail_emission: EMISSION_POLICY.tail_per_block(),
             block_gas_limit: 30_000_000,
             max_block_bytes: 2 * 1024 * 1024,
             min_base_fee: 1_000_000_000,
@@ -136,5 +172,18 @@ mod tests {
         assert_eq!(ChainParams::testnet().pow, PowKind::ProgPow094);
         assert_eq!(ChainParams::regtest().pow, PowKind::DevSha3);
         assert_eq!(INITIAL_REWARD, 2_500_000_000_000_000_000);
+    }
+
+    #[test]
+    fn supply_policy_is_hard_cap() {
+        assert_eq!(EMISSION_POLICY, EmissionPolicy::HardCap);
+        for p in [
+            ChainParams::mainnet(),
+            ChainParams::testnet(),
+            ChainParams::regtest(),
+        ] {
+            assert_eq!(p.tail_emission, 0);
+        }
+        assert_eq!(TAIL_0_1_BBC.tail_per_block(), 100_000_000_000_000_000);
     }
 }

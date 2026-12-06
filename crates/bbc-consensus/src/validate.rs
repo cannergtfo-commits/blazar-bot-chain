@@ -40,6 +40,9 @@ pub enum HeaderError {
     /// Gas accounting invalid.
     #[error("bad gas fields")]
     Gas,
+    /// Caller passed an ancestor-timestamp window of the wrong shape (fail closed).
+    #[error("bad median-time-past context")]
+    MtpContext,
     /// Proof of work failed.
     #[error("pow: {0}")]
     Pow(#[from] PowError),
@@ -54,8 +57,17 @@ pub fn median_time_past(recent: &[u64]) -> Option<u64> {
 
 /// Validate `header` as the child of `parent`.
 ///
-/// * `recent_times`: timestamps of up to `mtp_window` most recent ancestors (incl. parent).
+/// * `recent_times`: timestamps of the `min(mtp_window, parent.height + 1)` most recent
+///   ancestors, oldest first, **ending with the parent's**. Any other shape is rejected
+///   (a short or empty window would weaken the median-time-past rule).
 /// * `now`: local adjusted time (seconds); only used for the future-drift rule.
+///
+/// Timestamp rules (SPEC §4.5): `timestamp > MTP(recent_times)` and
+/// `timestamp <= now + max_future_drift`. With ASERT's absolute schedule these bound
+/// timestamp games: running ahead of real time is capped at the drift (≤ 120 s, i.e. at
+/// most a 2^(120/7200) ≈ 1.16% easier target), and holding timestamps back only makes
+/// the next target *harder*. There is no window boundary, so the classic timewarp does
+/// not exist; `asert_timewarp_*` tests check both directions.
 pub fn validate_header(
     params: &ChainParams,
     anchor: &AsertAnchor,
@@ -77,7 +89,16 @@ pub fn validate_header(
     if header.prev_id != parent.id() {
         return Err(HeaderError::Parent);
     }
-    let mtp = median_time_past(recent_times).unwrap_or(parent.timestamp);
+    let want_len = usize::try_from(parent.height.saturating_add(1))
+        .unwrap_or(usize::MAX)
+        .min(params.mtp_window);
+    if params.mtp_window == 0
+        || recent_times.len() != want_len
+        || recent_times.last() != Some(&parent.timestamp)
+    {
+        return Err(HeaderError::MtpContext);
+    }
+    let mtp = median_time_past(recent_times).ok_or(HeaderError::MtpContext)?;
     if header.timestamp <= mtp {
         return Err(HeaderError::TimeTooOld);
     }
@@ -185,6 +206,23 @@ mod tests {
         let mut x = h.clone();
         x.mix_hash = Hash32([0; 32]);
         assert!(matches!(ok(&x), Err(HeaderError::Pow(_))));
+    }
+
+    #[test]
+    fn mtp_context_must_be_exact() {
+        let p = ChainParams::regtest();
+        let g = genesis(&p);
+        let a = AsertAnchor {
+            height: 0,
+            parent_time: g.timestamp - 30,
+            target: g.target,
+        };
+        let h = child(&p, &a, &g);
+        let v = |rt: &[u64]| validate_header(&p, &a, &g, &h, rt, h.timestamp, &DevSha3);
+        assert_eq!(v(&[]), Err(HeaderError::MtpContext));
+        assert_eq!(v(&[g.timestamp - 1]), Err(HeaderError::MtpContext));
+        assert_eq!(v(&[1, g.timestamp]), Err(HeaderError::MtpContext));
+        assert_eq!(v(&[g.timestamp]), Ok(()));
     }
 
     #[test]
