@@ -14,3 +14,4 @@ keys/
 /data
 /regtest-data
 .DS_Store
+/bench-results/

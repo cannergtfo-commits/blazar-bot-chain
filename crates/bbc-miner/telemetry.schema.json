@@ -69,10 +69,10 @@
     {
       "type": "object",
       "additionalProperties": false,
-      "required": ["v", "ts_ms", "event", "algo", "backend", "threads", "height", "params", "setup_seconds", "hashes", "seconds", "hashrate"],
+      "required": ["v", "ts_ms", "event", "algo", "backend", "threads", "height", "params", "setup_seconds", "hashes", "seconds", "hashrate", "device"],
       "properties": {
         "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "bench" },
-        "algo": { "enum": ["progpow-0.9.4-bbc", "dev-sha3"] }, "backend": { "enum": ["cpu", "cuda", "opencl"] },
+        "algo": { "enum": ["progpow-0.9.4-bbc", "dev-sha3"] }, "backend": { "enum": ["cpu", "cuda", "opencl"] }, "device": { "type": "string" },
         "threads": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 0 }, "params": { "type": "string" },
         "setup_seconds": { "type": "number", "minimum": 0 }, "hashes": { "type": "integer", "minimum": 0 },
         "seconds": { "type": "number", "minimum": 0 }, "hashrate": { "type": "number", "minimum": 0 }

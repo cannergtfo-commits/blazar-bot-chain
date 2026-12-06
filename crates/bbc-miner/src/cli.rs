@@ -257,6 +257,13 @@ enum Engine {
 }
 
 impl Engine {
+    fn device(&self) -> String {
+        match self {
+            Engine::Cpu(_) => "cpu".into(),
+            Engine::Gpu { dev, .. } => dev.name(),
+        }
+    }
+
     fn threads(&self) -> u64 {
         match self {
             Engine::Cpu(m) => u64::try_from(m.threads()).unwrap_or(1),
@@ -552,6 +559,7 @@ fn bench(args: &[String], out: Out) -> Result<i32, MinerError> {
     out.emit(&Event::Bench {
         algo: algo_name(&params).into(),
         backend: backend_name(backend).into(),
+        device: eng.device(),
         threads: eng.threads(),
         height,
         params: if algo == "dev" { "dev".into() } else { label },

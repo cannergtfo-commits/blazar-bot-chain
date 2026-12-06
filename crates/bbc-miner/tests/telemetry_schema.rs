@@ -73,6 +73,7 @@ fn all_events() -> Vec<Event> {
         Event::Bench {
             algo: "dev-sha3".into(),
             backend: "cpu".into(),
+            device: "cpu".into(),
             threads: 1,
             height: 0,
             params: "dev".into(),

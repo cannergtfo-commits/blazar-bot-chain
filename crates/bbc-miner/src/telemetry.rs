@@ -108,6 +108,8 @@ pub enum Event {
         algo: String,
         /// Backend.
         backend: String,
+        /// Device description (GPU name, or `cpu` for the CPU backend).
+        device: String,
         /// Threads.
         threads: u64,
         /// Height (epoch/period selection).
@@ -241,6 +243,7 @@ fn human(e: &Event) -> String {
         Event::Bench {
             algo,
             backend,
+            device,
             threads,
             params,
             setup_seconds,
@@ -249,7 +252,7 @@ fn human(e: &Event) -> String {
             hashrate,
             ..
         } => format!(
-            "{algo} [{params}] {backend} x{threads}: {hashes} hashes in {seconds:.2}s = {hashrate:.1} H/s (setup {setup_seconds:.2}s)"
+            "{algo} [{params}] {backend} ({device}) x{threads}: {hashes} hashes in {seconds:.2}s = {hashrate:.1} H/s (setup {setup_seconds:.2}s)"
         ),
         Event::Check(c) => format!(
             "[{}] {}: {}",
