@@ -17,4 +17,5 @@
 //! [`ProgPowParams`]: bbc_pow::progpow::ProgPowParams
 
 pub mod emulate;
+pub mod host;
 pub mod kernel;

@@ -162,9 +162,15 @@ dependencies = [
 name = "bbc-miner"
 version = "0.0.1"
 dependencies = [
+ "axum",
  "bbc-crypto",
+ "bbc-miner-gpu",
  "bbc-pow",
+ "bbc-rpc",
  "bbc-types",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

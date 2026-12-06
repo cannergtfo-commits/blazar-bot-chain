@@ -1,0 +1,314 @@
+//! Minimal JSON-RPC 2.0 client for solo mining against your own node
+//! (`bbc_getWork` / `bbc_submitWork`, docs/MINING-RPC.md).
+//!
+//! Plain HTTP/1.1 over `std::net`, one request per connection, bounded response size and
+//! timeouts. No TLS yet: getwork is meant for a node on the same machine or LAN. Anyone on
+//! the path of a remote plain-HTTP link could swap the template (and with it the payout),
+//! so public hosts are refused unless the operator passes `--allow-remote`. Stratum over
+//! TLS for pools is a later T6/T11 item.
+
+use crate::MinerError;
+use crate::job::{Job, Solution, hex32};
+use bbc_crypto::Hash32;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Largest response body accepted (work templates are a few hundred bytes).
+pub const MAX_RESPONSE: usize = 256 * 1024;
+
+/// Parsed `http://host:port/path` endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    /// Host as written (sent in the `Host` header).
+    pub host: String,
+    /// Port.
+    pub port: u16,
+    /// Request path.
+    pub path: String,
+    /// Resolved addresses (all passed the host policy).
+    pub addrs: Vec<SocketAddr>,
+}
+
+/// Whether `ip` is loopback, private (RFC 1918 / ULA) or link-local.
+pub fn is_local(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments().first().copied().unwrap_or(0);
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00 // unique local
+                || (seg0 & 0xffc0) == 0xfe80 // link local
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_private())
+        }
+    }
+}
+
+/// Parse and resolve `url`. Only `http://` is supported; public addresses need
+/// `allow_remote`.
+pub fn parse_url(url: &str, allow_remote: bool) -> Result<Endpoint, MinerError> {
+    if url.len() > 2048 {
+        return Err(MinerError::Config("rpc url too long".into()));
+    }
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        MinerError::Config("rpc url must start with http:// (TLS is not supported yet)".into())
+    })?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (rest.get(..i).unwrap_or(""), rest.get(i..).unwrap_or("/")),
+        None => (rest, "/rpc"),
+    };
+    if authority.contains('@') {
+        return Err(MinerError::Config(
+            "credentials in the rpc url are not supported".into(),
+        ));
+    }
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        let (h, p) = r
+            .split_once(']')
+            .ok_or_else(|| MinerError::Config("bad IPv6 host".into()))?;
+        (h.to_string(), p.strip_prefix(':').unwrap_or(""))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p),
+            None => (authority.to_string(), ""),
+        }
+    };
+    if host.is_empty() {
+        return Err(MinerError::Config("rpc url has no host".into()));
+    }
+    let port: u16 = if port.is_empty() {
+        80
+    } else {
+        port.parse()
+            .map_err(|_| MinerError::Config("bad port in rpc url".into()))?
+    };
+    if path.chars().any(|c| c.is_ascii_control() || c == ' ') {
+        return Err(MinerError::Config("bad path in rpc url".into()));
+    }
+    let addrs: Vec<SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| MinerError::Transport(format!("cannot resolve {host}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(MinerError::Transport(format!("{host} resolved to nothing")));
+    }
+    if !allow_remote && addrs.iter().any(|a| !is_local(&a.ip())) {
+        return Err(MinerError::Config(format!(
+            "{host} is not a local or private address; getwork is plain HTTP, so mine against \
+             your own node, or pass --allow-remote if you accept that risk"
+        )));
+    }
+    let host_header = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    Ok(Endpoint {
+        host: host_header,
+        port,
+        path: path.to_string(),
+        addrs,
+    })
+}
+
+/// Blocking JSON-RPC client.
+#[derive(Debug)]
+pub struct RpcClient {
+    ep: Endpoint,
+    timeout: Duration,
+    next_id: AtomicU64,
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_chunked(mut b: &[u8]) -> Result<Vec<u8>, MinerError> {
+    let bad = || MinerError::Transport("bad chunked encoding".into());
+    let mut out = Vec::new();
+    loop {
+        let eol = find(b, b"\r\n").ok_or_else(bad)?;
+        let line = core::str::from_utf8(b.get(..eol).ok_or_else(bad)?).map_err(|_| bad())?;
+        let size_txt = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_txt, 16).map_err(|_| bad())?;
+        let start = eol.checked_add(2).ok_or_else(bad)?;
+        if size == 0 {
+            return Ok(out);
+        }
+        let end = start.checked_add(size).ok_or_else(bad)?;
+        out.extend_from_slice(b.get(start..end).ok_or_else(bad)?);
+        if out.len() > MAX_RESPONSE {
+            return Err(MinerError::Transport("response too large".into()));
+        }
+        b = b
+            .get(end.checked_add(2).ok_or_else(bad)?..)
+            .ok_or_else(bad)?;
+    }
+}
+
+impl RpcClient {
+    /// Client for `ep` with a per-request `timeout`.
+    pub fn new(ep: Endpoint, timeout: Duration) -> Self {
+        Self {
+            ep,
+            timeout,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// The endpoint.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.ep
+    }
+
+    fn post(&self, body: &[u8]) -> Result<Vec<u8>, MinerError> {
+        let mut last = MinerError::Transport("no address".into());
+        for addr in &self.ep.addrs {
+            match self.post_to(addr, body) {
+                Ok(b) => return Ok(b),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn post_to(&self, addr: &SocketAddr, body: &[u8]) -> Result<Vec<u8>, MinerError> {
+        let t = |e: std::io::Error| MinerError::Transport(format!("{addr}: {e}"));
+        let mut s = TcpStream::connect_timeout(addr, self.timeout).map_err(t)?;
+        s.set_read_timeout(Some(self.timeout)).map_err(t)?;
+        s.set_write_timeout(Some(self.timeout)).map_err(t)?;
+        let head = format!(
+            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nUser-Agent: bbc-miner/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.ep.path,
+            self.ep.host,
+            self.ep.port,
+            env!("CARGO_PKG_VERSION"),
+            body.len()
+        );
+        s.write_all(head.as_bytes()).map_err(t)?;
+        s.write_all(body).map_err(t)?;
+        let mut raw = Vec::new();
+        s.take(u64::try_from(MAX_RESPONSE.saturating_add(16 * 1024)).unwrap_or(u64::MAX))
+            .read_to_end(&mut raw)
+            .map_err(t)?;
+        let split = find(&raw, b"\r\n\r\n")
+            .ok_or_else(|| MinerError::Transport("malformed HTTP response".into()))?;
+        let head = core::str::from_utf8(raw.get(..split).unwrap_or(&[]))
+            .map_err(|_| MinerError::Transport("non-UTF-8 HTTP headers".into()))?
+            .to_ascii_lowercase();
+        let body = raw.get(split.saturating_add(4)..).unwrap_or(&[]);
+        if !head.starts_with("http/1.") {
+            return Err(MinerError::Transport("not an HTTP/1.x response".into()));
+        }
+        let body = if head.contains("transfer-encoding: chunked") {
+            decode_chunked(body)?
+        } else {
+            body.to_vec()
+        };
+        if body.len() > MAX_RESPONSE {
+            return Err(MinerError::Transport("response too large".into()));
+        }
+        Ok(body)
+    }
+
+    /// Call `method` with named `params`; returns `result` or the node's error.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, MinerError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let body = serde_json::to_vec(&req).map_err(|e| MinerError::Transport(e.to_string()))?;
+        let resp = self.post(&body)?;
+        let v: Value = serde_json::from_slice(&resp)
+            .map_err(|_| MinerError::Transport("response is not JSON".into()))?;
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            return Err(MinerError::Rpc {
+                code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
+                message: e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(200)
+                    .collect(),
+            });
+        }
+        if v.get("id").and_then(Value::as_u64) != Some(id) {
+            return Err(MinerError::Transport("response id mismatch".into()));
+        }
+        v.get("result")
+            .cloned()
+            .ok_or_else(|| MinerError::Transport("response has no result".into()))
+    }
+
+    /// `bbc_getWork` for `payout` (bech32m string).
+    pub fn get_work(&self, payout: &str, network: &str) -> Result<Job, MinerError> {
+        let r = self.call("bbc_getWork", json!({ "address": payout }))?;
+        Job::from_work(&r, network)
+    }
+
+    /// `bbc_submitWork`; returns the node's status string (`accepted`, `stale`,
+    /// `invalid`). The nonce is sent as a decimal string so JSON clients without 64-bit
+    /// integers do not round it.
+    pub fn submit_work(&self, template: &Hash32, sol: &Solution) -> Result<String, MinerError> {
+        let r = self.call(
+            "bbc_submitWork",
+            json!({
+                "template": hex32(&template.0),
+                "nonce": sol.nonce.to_string(),
+                "mix": hex32(&sol.mix.0),
+            }),
+        )?;
+        let st = r
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MinerError::BadWork("submit result has no status".into()))?;
+        match st {
+            "accepted" | "stale" | "invalid" => Ok(st.to_string()),
+            _ => Err(MinerError::BadWork("unknown submit status".into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_policy() {
+        let e = parse_url("http://127.0.0.1:8645/rpc", false).unwrap();
+        assert_eq!(
+            (e.port, e.path.as_str(), e.host.as_str()),
+            (8645, "/rpc", "127.0.0.1")
+        );
+        let e = parse_url("http://[::1]:9/x", false).unwrap();
+        assert_eq!((e.host.as_str(), e.port), ("[::1]", 9));
+        assert_eq!(parse_url("http://localhost", false).unwrap().path, "/rpc");
+        assert!(parse_url("http://192.168.1.20:8645/rpc", false).is_ok());
+        assert!(matches!(
+            parse_url("http://8.8.8.8:8645/rpc", false),
+            Err(MinerError::Config(_))
+        ));
+        assert!(parse_url("http://8.8.8.8:8645/rpc", true).is_ok());
+        for bad in [
+            "https://127.0.0.1/rpc",
+            "ftp://x",
+            "http://u:p@127.0.0.1/",
+            "http://:80/",
+            "http://127.0.0.1:99999/",
+            "http://127.0.0.1/a b",
+        ] {
+            assert!(parse_url(bad, false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn chunked_decoding() {
+        assert_eq!(
+            decode_chunked(b"3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n").unwrap(),
+            b"abcde"
+        );
+        assert!(decode_chunked(b"5\r\nab").is_err());
+        assert!(decode_chunked(b"zz\r\n").is_err());
+    }
+}

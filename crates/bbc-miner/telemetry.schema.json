@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/cannergtfo-commits/blazar-bot-chain/crates/bbc-miner/telemetry.schema.json",
+  "title": "bbc-miner telemetry line (v1)",
+  "description": "One JSON object per line on stdout when bbc-miner runs with --json. Nonces are decimal strings (exact for 64-bit values). Hashes and targets are lowercase hex.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "version", "backend", "threads", "network", "algo", "payout", "rpc"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "start" },
+        "version": { "type": "string" }, "backend": { "enum": ["cpu", "cuda", "opencl"] },
+        "threads": { "type": "integer", "minimum": 1 }, "network": { "enum": ["testnet", "regtest"] },
+        "algo": { "enum": ["progpow-0.9.4-bbc", "dev-sha3"] }, "payout": { "type": "string" }, "rpc": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "template", "height", "epoch", "period", "target"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "job" },
+        "template": { "type": "string", "minLength": 64, "maxLength": 64 }, "height": { "type": "integer", "minimum": 0 },
+        "epoch": { "type": ["integer", "null"], "minimum": 0 }, "period": { "type": ["integer", "null"], "minimum": 0 },
+        "target": { "type": "string", "minLength": 64, "maxLength": 64 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "hashes", "seconds", "hashrate"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "hashrate" },
+        "hashes": { "type": "integer", "minimum": 0 }, "seconds": { "type": "number", "minimum": 0 }, "hashrate": { "type": "number", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "template", "height", "nonce", "mix"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "found" },
+        "template": { "type": "string", "minLength": 64, "maxLength": 64 }, "height": { "type": "integer", "minimum": 0 },
+        "nonce": { "type": "string", "minLength": 1, "maxLength": 20 }, "mix": { "type": "string", "minLength": 64, "maxLength": 64 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "template", "nonce", "status"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "submit" },
+        "template": { "type": "string", "minLength": 64, "maxLength": 64 }, "nonce": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "status": { "enum": ["accepted", "stale", "invalid"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "kind", "message", "retry_ms", "fatal", "exit_code"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "error" },
+        "kind": { "enum": ["usage", "config", "transport", "rpc", "bad_work", "pow", "backend", "internal"] },
+        "message": { "type": "string", "maxLength": 1024 }, "retry_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "fatal": { "type": "boolean" }, "exit_code": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "algo", "backend", "threads", "height", "params", "setup_seconds", "hashes", "seconds", "hashrate"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "bench" },
+        "algo": { "enum": ["progpow-0.9.4-bbc", "dev-sha3"] }, "backend": { "enum": ["cpu", "cuda", "opencl"] },
+        "threads": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 0 }, "params": { "type": "string" },
+        "setup_seconds": { "type": "number", "minimum": 0 }, "hashes": { "type": "integer", "minimum": 0 },
+        "seconds": { "type": "number", "minimum": 0 }, "hashrate": { "type": "number", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "name", "ok", "detail"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "check" },
+        "name": { "type": "string" }, "ok": { "type": "boolean" }, "detail": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "command", "ok", "passed", "failed"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "summary" },
+        "command": { "enum": ["selftest", "kernel-check"] }, "ok": { "type": "boolean" },
+        "passed": { "type": "integer", "minimum": 0 }, "failed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts_ms", "event", "reason", "hashes", "found", "accepted"],
+      "properties": {
+        "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "stop" },
+        "reason": { "enum": ["max_blocks", "max_seconds", "signal", "fatal"] },
+        "hashes": { "type": "integer", "minimum": 0 }, "found": { "type": "integer", "minimum": 0 }, "accepted": { "type": "integer", "minimum": 0 }
+      }
+    }
+  ]
+}
