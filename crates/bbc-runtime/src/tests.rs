@@ -1868,6 +1868,12 @@ fn contracts_cannot_reach_the_vault_or_unknown_modules() {
 
 // ------------------------------------------------------------------ session keys (wave 3)
 
+fn scope_item_cap(coll: &[u8; 32], cap: u128) -> Vec<u8> {
+    let mut v = vec![5];
+    v.extend(coll);
+    v.extend(cap.to_le_bytes());
+    v
+}
 fn scope_recipient(a: &Address) -> Vec<u8> {
     let mut v = vec![3];
     v.extend(a.0);
@@ -2273,6 +2279,7 @@ fn session_nft_counterparties_must_be_allowlisted_and_revoked_ids_stay_dead() {
             scope_module(modules::NFTS, nm::TRANSFER),
             scope_module(modules::NFTS, nm::OFFER),
             scope_recipient(&bob),
+            scope_item_cap(&[3; 32], 10),
         ],
     );
     let xfer = |to: Address| {

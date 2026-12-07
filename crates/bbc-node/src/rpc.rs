@@ -105,9 +105,44 @@ impl StateBackend for NodeBackend {
                 base_fee: g.base_fee.to_string(),
                 gas_used: g.gas_used,
                 tx_ids: Vec::new(),
+                header: Some(header_info(g)),
+                coinbase: None,
             });
         }
         let b = c.store().get_block(&id).ok_or(BackendError::NotFound)?;
+        let network = c.params().network;
+        let txids: Vec<Hash32> = b.txs.iter().map(|t| t.body.txid()).collect();
+        // Fee totals from the block's receipts (in memory; `None` if they are missing,
+        // which never happens for an active block).
+        let coinbase = c.block_receipts(&id, b.header.height, &txids).map(|rs| {
+            let sum = |f: fn(&bbc_runtime::Receipt) -> u128| {
+                rs.iter().fold(0u128, |a, r| a.saturating_add(f(r)))
+            };
+            let tips = sum(|r| r.tip);
+            let paid = b
+                .coinbase
+                .iter()
+                .fold(0u128, |a, o| a.saturating_add(o.amount));
+            let tips_paid = paid.min(tips);
+            CoinbaseInfo {
+                outputs: b
+                    .coinbase
+                    .iter()
+                    .map(|o| WorkOutput {
+                        address: o.address.encode(network),
+                        amount: o.amount.to_string(),
+                    })
+                    .collect(),
+                paid: paid.to_string(),
+                subsidy: bbc_consensus::emission::block_reward(c.params(), b.header.height)
+                    .to_string(),
+                tips: tips.to_string(),
+                tips_paid: tips_paid.to_string(),
+                paid_from_pool_and_subsidy: paid.saturating_sub(tips_paid).to_string(),
+                base_fee_to_miner_pool: sum(|r| r.base_fee_to_miner_pool).to_string(),
+                base_fee_to_vault: sum(|r| r.base_fee_to_vault).to_string(),
+            }
+        });
         Ok(BlockInfo {
             id: id.to_hex(),
             height: b.header.height,
@@ -115,7 +150,9 @@ impl StateBackend for NodeBackend {
             timestamp: b.header.timestamp,
             base_fee: b.header.base_fee.to_string(),
             gas_used: b.header.gas_used,
-            tx_ids: b.txs.iter().map(|t| t.body.txid().to_hex()).collect(),
+            tx_ids: txids.iter().map(Hash32::to_hex).collect(),
+            header: Some(header_info(&b.header)),
+            coinbase,
         })
     }
 
@@ -175,6 +212,7 @@ impl StateBackend for NodeBackend {
                 .enumerate()
                 .map(|(i, e)| EventInfo::from_event(i, e, network))
                 .collect(),
+            contract_address: loc.receipt.contract_address.map(|a| a.encode(network)),
         })
     }
 
@@ -279,6 +317,27 @@ impl StateBackend for NodeBackend {
 
     fn simulate(&self, tx: &SignedTx) -> Simulation {
         let mut c = lock(&self.node.chain);
+        // Review R2-4: the dry run holds the chain lock, so its gas is capped well below
+        // the block gas limit. The tx is signed, so it is refused rather than clamped.
+        let cap = self.node.cfg.rpc_simulate_gas_cap;
+        if tx.body.gas_limit > cap {
+            return Simulation {
+                ok: false,
+                txid: tx.body.txid().to_hex(),
+                gas_used: 0,
+                fees: TxFees::zero(c.params().network),
+                height: c.tip_header().height.saturating_add(1),
+                storage_deposit_needed: "0".to_string(),
+                error: Some(Rejection {
+                    reason: "GasAboveSimulateCap".to_string(),
+                    detail: Some(serde_json::json!({
+                        "gas_limit": tx.body.gas_limit,
+                        "rpc_simulate_gas_cap": cap,
+                    })),
+                }),
+                state_diff: Vec::new(),
+            };
+        }
         let (env, r, needed) = c.simulate(tx);
         let txid = tx.body.txid().to_hex();
         match r {
@@ -490,5 +549,28 @@ pub fn pool_rejection(e: &bbc_mempool::PoolError) -> Rejection {
     Rejection {
         reason: reason.into(),
         detail,
+    }
+}
+
+/// Every header field, the PoW pre-image hash and the canonical bytes (`id` is
+/// `tagged_hash("BBC/v1/header", raw)`).
+fn header_info(h: &bbc_types::BlockHeader) -> HeaderInfo {
+    HeaderInfo {
+        version: h.version,
+        chain_id: h.chain_id,
+        height: h.height,
+        prev_id: h.prev_id.to_hex(),
+        timestamp: h.timestamp,
+        tx_root: h.tx_root.to_hex(),
+        state_root: h.state_root.to_hex(),
+        receipts_root: h.receipts_root.to_hex(),
+        target: hex::encode(h.target.to_be_bytes::<32>()),
+        base_fee: h.base_fee.to_string(),
+        gas_used: h.gas_used,
+        gas_limit: h.gas_limit,
+        nonce: h.nonce,
+        mix_hash: h.mix_hash.to_hex(),
+        pow_preimage: h.pow_preimage_hash().to_hex(),
+        raw: hex::encode(h.to_canonical_bytes()),
     }
 }

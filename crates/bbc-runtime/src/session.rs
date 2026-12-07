@@ -23,7 +23,14 @@
 //!   account itself or an allowed `Recipient(addr)`; an open offer (taker 0) never is. Any
 //!   token amount the call moves out of, approves from, burns from or offers from the
 //!   account counts against a per-period `TokenCap(token, cap)` scope; without one the
-//!   token can't be touched.
+//!   token can't be touched. Token MINT counts against the same cap (review R2-2).
+//! * **Item amounts** (review R2-1): every item unit a call mints, transfers, burns or
+//!   offers from the account counts against a per-period `ItemCap(collection, cap)`
+//!   scope (all ids of the collection together); LOCK needs one too. Without it the
+//!   collection can't be touched.
+//! * **REVOKE kills the key, not what it did** (review R2-3): offers, approvals and locks
+//!   made through the session stay live; the account (or its wallet) cancels them with
+//!   CANCEL_OFFER / APPROVE 0 / waiting out or asking the locker to UNLOCK.
 //! * Record `G‖account‖id` in the module's reserved account; the account's storage
 //!   deposit pays for it. REVOKE replaces it with a one-byte tombstone (review W3-E,
 //!   refunding the rest), so a revoked id can never be granted again.
@@ -120,6 +127,10 @@ pub enum Scope {
     /// approve from, burn from or offer from the account per period (review W3-B). A
     /// session without a `TokenCap` for a token can't touch that token's balance.
     TokenCap([u8; 32], u128),
+    /// `5 ‖ collection[32] ‖ cap u128`: the item units (all ids of the collection) the
+    /// session may mint, transfer, burn or offer per period (review R2-1). A session
+    /// without an `ItemCap` for a collection can't touch its items.
+    ItemCap([u8; 32], u128),
 }
 
 impl Scope {
@@ -133,6 +144,7 @@ impl Scope {
             }
             3 => Scope::Recipient(Address(r.b32()?)),
             4 => Scope::TokenCap(r.b32()?, r.u128()?),
+            5 => Scope::ItemCap(r.b32()?, r.u128()?),
             _ => return None,
         })
     }
@@ -156,6 +168,11 @@ impl Scope {
                 v.extend_from_slice(id);
                 put_u128(v, *cap);
             }
+            Scope::ItemCap(coll, cap) => {
+                v.push(5);
+                v.extend_from_slice(coll);
+                put_u128(v, *cap);
+            }
         }
     }
     fn valid(&self) -> bool {
@@ -167,7 +184,7 @@ impl Scope {
                 (native::TOKENS..=native::AGENTS).contains(m)
                     && !FORBIDDEN_METHODS.contains(&(*m, *f))
             }
-            Scope::TokenCap(_, cap) => *cap > 0,
+            Scope::TokenCap(_, cap) | Scope::ItemCap(_, cap) => *cap > 0,
         }
     }
 }
@@ -185,15 +202,27 @@ pub struct Session {
     pub period_index: u64,
     pub spent: u128,
     pub scopes: Vec<Scope>,
-    /// Token amounts used this period, one per `TokenCap` scope (in scope order).
-    pub token_spent: Vec<u128>,
+    /// Amounts used this period, one per `TokenCap` / `ItemCap` scope (in scope order).
+    pub cap_spent: Vec<u128>,
 }
 
-fn token_caps(scopes: &[Scope]) -> usize {
-    scopes
-        .iter()
-        .filter(|s| matches!(s, Scope::TokenCap(..)))
-        .count()
+/// What a cap scope limits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapKey {
+    Token([u8; 32]),
+    Items([u8; 32]),
+}
+
+fn cap_of(s: &Scope) -> Option<(CapKey, u128)> {
+    match s {
+        Scope::TokenCap(t, c) => Some((CapKey::Token(*t), *c)),
+        Scope::ItemCap(k, c) => Some((CapKey::Items(*k), *c)),
+        _ => None,
+    }
+}
+
+fn cap_count(scopes: &[Scope]) -> usize {
+    scopes.iter().filter(|s| cap_of(s).is_some()).count()
 }
 
 impl Session {
@@ -212,7 +241,7 @@ impl Session {
         for s in &self.scopes {
             s.encode(&mut v);
         }
-        for t in &self.token_spent {
+        for t in &self.cap_spent {
             put_u128(&mut v, *t);
         }
         v
@@ -236,7 +265,7 @@ impl Session {
         for _ in 0..n {
             scopes.push(Scope::parse(&mut r)?);
         }
-        let token_spent = (0..token_caps(&scopes))
+        let cap_spent = (0..cap_count(&scopes))
             .map(|_| r.u128())
             .collect::<Option<Vec<_>>>()?;
         r.done().then_some(Session {
@@ -249,7 +278,7 @@ impl Session {
             period_index,
             spent,
             scopes,
-            token_spent,
+            cap_spent,
         })
     }
 }
@@ -334,13 +363,14 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
             let mut scopes: Vec<Scope> = Vec::with_capacity(n);
             for _ in 0..n {
                 let s = Scope::parse(&mut r).ok_or(bad.clone())?;
-                let dup_token = |x: &Scope| matches!((x, &s), (Scope::TokenCap(a, _), Scope::TokenCap(b, _)) if a == b);
+                let key = cap_of(&s).map(|(k, _)| k);
+                let dup_token = |x: &Scope| key.is_some() && cap_of(x).map(|(k, _)| k) == key;
                 if !s.valid() || scopes.contains(&s) || scopes.iter().any(dup_token) {
                     return Err(bad);
                 }
                 scopes.push(s);
             }
-            let token_spent = vec![0; token_caps(&scopes)];
+            let cap_spent = vec![0; cap_count(&scopes)];
             let key = PublicKey::from_wire(scheme, pk.clone()).map_err(|_| SessionError::BadKey)?;
             if !key.scheme().is_active() {
                 return Err(SessionError::BadKey);
@@ -357,7 +387,7 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
                     period_index: 0,
                     spent: 0,
                     scopes,
-                    token_spent,
+                    cap_spent,
                 },
             }))
         }
@@ -409,20 +439,30 @@ fn static_scope(a: &Action) -> Result<(), SessionError> {
 #[derive(Default)]
 struct Effects {
     parties: Vec<Address>,
-    tokens: Vec<([u8; 32], u128)>,
+    /// Amounts counted against cap scopes (an amount of 0 still needs the scope).
+    caps: Vec<(CapKey, u128)>,
 }
 
 fn effects(account: &Address, op: &native::Op) -> Effects {
     use native::nfts::{Asset, Op as N};
     use native::tokens::Op as T;
     let mut e = Effects::default();
+    let tok = |e: &mut Effects, id: &[u8; 32], amount: u128| {
+        e.caps.push((CapKey::Token(*id), amount));
+    };
+    let item = |e: &mut Effects, coll: &[u8; 32], amount: u128| {
+        e.caps.push((CapKey::Items(*coll), amount));
+    };
     match op {
         native::Op::Tokens(t) => match t {
-            T::Mint { to, .. } => e.parties.push(*to),
-            T::Burn { id, amount } => e.tokens.push((*id, *amount)),
+            T::Mint { id, to, amount } => {
+                e.parties.push(*to);
+                tok(&mut e, id, *amount);
+            }
+            T::Burn { id, amount } => tok(&mut e, id, *amount),
             T::Transfer { id, to, amount } => {
                 e.parties.push(*to);
-                e.tokens.push((*id, *amount));
+                tok(&mut e, id, *amount);
             }
             T::Approve {
                 id,
@@ -431,7 +471,7 @@ fn effects(account: &Address, op: &native::Op) -> Effects {
                 ..
             } => {
                 e.parties.push(*spender);
-                e.tokens.push((*id, *amount));
+                tok(&mut e, id, *amount);
             }
             T::TransferFrom {
                 id,
@@ -441,22 +481,38 @@ fn effects(account: &Address, op: &native::Op) -> Effects {
             } => {
                 e.parties.push(*to);
                 if owner == account {
-                    e.tokens.push((*id, *amount));
+                    tok(&mut e, id, *amount);
                 }
             }
             T::SetFrozen { account: who, .. } => e.parties.push(*who),
             T::Create { .. } | T::BalanceOf { .. } | T::Info { .. } | T::Allowance { .. } => {}
         },
         native::Op::Nfts(n) => match n {
-            N::Mint { to, .. } | N::MintTo { to, .. } | N::Transfer { to, .. } => {
-                e.parties.push(*to)
+            N::Mint { to, .. } => {
+                e.parties.push(*to);
+                item(&mut e, &native::nfts::collection_id(account, &[0; 32]), 1);
             }
-            N::Lock { locker, .. } => e.parties.push(*locker),
+            N::MintTo {
+                coll, to, amount, ..
+            }
+            | N::Transfer {
+                coll, to, amount, ..
+            } => {
+                e.parties.push(*to);
+                item(&mut e, coll, *amount);
+            }
+            N::Burn { coll, amount, .. } => item(&mut e, coll, *amount),
+            N::Lock { coll, locker, .. } => {
+                e.parties.push(*locker);
+                item(&mut e, coll, 0);
+            }
             N::Offer { give, taker, .. } => {
                 // An open offer (taker 0 = anyone) is never allowlisted.
                 e.parties.push(*taker);
-                if let Asset::Token { id, amount } = give {
-                    e.tokens.push((*id, *amount));
+                match give {
+                    Asset::Token { id, amount } => tok(&mut e, id, *amount),
+                    Asset::Item { coll, amount, .. } => item(&mut e, coll, *amount),
+                    _ => {}
                 }
             }
             _ => {}
@@ -490,8 +546,8 @@ fn in_scope(s: &Session, account: &Address, a: &Action) -> bool {
     }
 }
 
-/// Add the inner action's token outflows to the period's per-token usage.
-fn charge_tokens(n: &mut Session, account: &Address, a: &Action) -> Result<(), SessionError> {
+/// Add the inner action's capped amounts (tokens, items) to the period's usage.
+fn charge_caps(n: &mut Session, account: &Address, a: &Action) -> Result<(), SessionError> {
     let Action::Native {
         module,
         method,
@@ -501,19 +557,16 @@ fn charge_tokens(n: &mut Session, account: &Address, a: &Action) -> Result<(), S
         return Ok(());
     };
     let op = native::Op::parse(*module, *method, args).map_err(|_| SessionError::BadArgs)?;
-    for (id, amount) in effects(account, &op).tokens {
+    for (key, amount) in effects(account, &op).caps {
         let (slot, cap) = n
             .scopes
             .iter()
-            .filter_map(|s| match s {
-                Scope::TokenCap(t, c) => Some((t, *c)),
-                _ => None,
-            })
+            .filter_map(cap_of)
             .enumerate()
-            .find(|(_, (t, _))| **t == id)
+            .find(|(_, (k, _))| *k == key)
             .map(|(i, (_, c))| (i, c))
             .ok_or(SessionError::OutOfScope)?;
-        let used = n.token_spent.get_mut(slot).ok_or(SessionError::BadState)?;
+        let used = n.cap_spent.get_mut(slot).ok_or(SessionError::BadState)?;
         *used = used
             .checked_add(amount)
             .filter(|v| *v <= cap)
@@ -567,9 +620,9 @@ pub fn authorize(
     if idx != n.period_index {
         n.period_index = idx;
         n.spent = 0;
-        n.token_spent.iter_mut().for_each(|t| *t = 0);
+        n.cap_spent.iter_mut().for_each(|t| *t = 0);
     }
-    charge_tokens(&mut n, &account, inner)?;
+    charge_caps(&mut n, &account, inner)?;
     n.spent = n
         .spent
         .checked_add(spend)

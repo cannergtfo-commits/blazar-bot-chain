@@ -1,7 +1,7 @@
 //! Re-review d1a1606 (W3-B/W3-E fixes): session allowlist and caps across every native
 //! asset kind (tokens, items, offers, locks, mint, burn), period rollover, and what a
-//! revocation leaves behind. Defense-in-depth only. `finding_*` tests PASS while the
-//! documented gap exists; flip them when it is fixed.
+//! revocation leaves behind. Defense-in-depth only. The R2-1 / R2-2 findings are fixed
+//! (wave3-r2: `ItemCap` scopes, MINT counted against caps) and their tests flipped.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -53,6 +53,18 @@ fn scope_token_cap(id: &[u8; 32], cap: u128) -> Vec<u8> {
     v.extend(id);
     v.extend(cap.to_le_bytes());
     v
+}
+
+fn scope_item_cap(coll: &[u8; 32], cap: u128) -> Vec<u8> {
+    let mut v = vec![5];
+    v.extend(coll);
+    v.extend(cap.to_le_bytes());
+    v
+}
+
+/// The [`stack`] collection id (alice, salt 3), known before it exists.
+fn gear() -> [u8; 32] {
+    nfts::collection_id(&user(1).addr, &[3; 32])
 }
 
 /// The fixture token id ([`fx`] creates it as alice with salt 9).
@@ -319,6 +331,7 @@ fn session_item_counterparties_are_allowlisted() {
         scope_module(modules::NFTS, nfts::methods::OFFER),
         scope_module(modules::NFTS, nfts::methods::LOCK),
         scope_recipient(&BOB),
+        scope_item_cap(&gear(), 10),
     ];
     let mut f = fx(500, 50, u128::MAX, &scopes);
     let (tok, sid) = (f.tok, f.sid);
@@ -391,76 +404,101 @@ fn session_token_outflows_via_offer_and_burn_are_capped() {
     assert_eq!(e, TxError::Session(SessionError::OutOfScope));
 }
 
-/// GAP (LOW): items have no amount cap. A session with `NFTS.BURN` destroys a whole item
-/// stack (no counterparty, no cap), and `NFTS.TRANSFER` / item OFFERs move whole stacks to
-/// an allowlisted counterparty. `TokenCap` covers fungible tokens only.
+/// R2-1 fixed: item units are capped per period by an `ItemCap(collection, cap)` scope
+/// (all ids together) covering TRANSFER, BURN and OFFER; without one the collection is
+/// untouchable.
 #[test]
-fn finding_session_item_amounts_are_uncapped() {
-    let scopes = [
+fn session_item_amounts_are_capped() {
+    let burn = |amount: u128| {
+        let mut b = gear().to_vec();
+        b.extend(7u64.to_le_bytes());
+        b.extend(amount.to_le_bytes());
+        nft(nfts::methods::BURN, b)
+    };
+    let base = [
         scope_module(modules::NFTS, nfts::methods::BURN),
         scope_module(modules::NFTS, nfts::methods::TRANSFER),
+        scope_module(modules::NFTS, nfts::methods::OFFER),
         scope_recipient(&BOB),
     ];
-    let mut f = fx(500, 50, u128::MAX, &scopes);
-    let (tok, sid) = (f.tok, f.sid);
+    // No ItemCap: neither transfer nor burn (the old whole-stack drain) is possible.
+    let mut f = fx(500, 50, u128::MAX, &base);
     let coll = stack(&mut f);
-    ex_ok(&mut f, 2, &item_transfer(&coll, &BOB, 600));
-    let mut b = coll.to_vec();
-    b.extend(7u64.to_le_bytes());
-    b.extend(400u128.to_le_bytes());
-    ex_ok(&mut f, 2, &nft(nfts::methods::BURN, b));
-    assert_eq!(
-        item_balance(&f.s, &f.a.addr, &coll),
-        0,
-        "GAP: whole stack moved/burned"
-    );
-    assert_eq!(item_balance(&f.s, &BOB, &coll), 600);
+    for a in [item_transfer(&coll, &BOB, 600), burn(400)] {
+        let e = ex_rej(&mut f, 2, &a);
+        assert_eq!(e, TxError::Session(SessionError::OutOfScope));
+    }
+    assert_eq!(item_balance(&f.s, &f.a.addr, &coll), 1000);
+    // ItemCap 500 per period: transfer + burn + offer share it.
+    let mut scopes = base.to_vec();
+    scopes.push(scope_item_cap(&gear(), 500));
+    let mut f = fx(500, 50, u128::MAX, &scopes);
+    let coll = stack(&mut f);
+    let e = ex_rej(&mut f, 2, &item_transfer(&coll, &BOB, 600));
+    assert_eq!(e, TxError::Session(SessionError::CapExceeded));
+    ex_ok(&mut f, 2, &item_transfer(&coll, &BOB, 300));
+    let e = ex_rej(&mut f, 2, &burn(201));
+    assert_eq!(e, TxError::Session(SessionError::CapExceeded));
+    ex_ok(&mut f, 2, &burn(150));
+    let e = ex_rej(&mut f, 2, &offer(1, &give_item(&coll, 51), &BOB));
+    assert_eq!(e, TxError::Session(SessionError::CapExceeded));
+    ex_ok(&mut f, 99, &offer(1, &give_item(&coll, 50), &BOB));
+    let e = ex_rej(&mut f, 99, &burn(1));
+    assert_eq!(e, TxError::Session(SessionError::CapExceeded));
+    // Next period (h = 100): the cap resets.
+    ex_ok(&mut f, 100, &burn(1));
+    assert_eq!(item_balance(&f.s, &f.a.addr, &coll), 549);
+    assert_eq!(item_balance(&f.s, &BOB, &coll), 300);
 }
 
-/// GAP (LOW): `TOKENS.MINT` by a session of the issuer is not counted against any cap:
-/// it can mint up to `max_supply` to the account (always an allowed party) in one use.
+/// R2-2 fixed: `TOKENS.MINT` through a session counts against the token's `TokenCap`;
+/// without one the session can't mint.
 #[test]
-fn finding_session_token_mint_is_uncapped() {
+fn session_token_mint_needs_and_counts_against_token_cap() {
+    let id = tokens::token_id(&user(1).addr, &[4; 32]);
+    let create = || {
+        let mut c = vec![4u8; 32];
+        c.push(0);
+        c.extend(u128::MAX.to_le_bytes()); // max supply
+        c.extend(1u128.to_le_bytes()); // initial
+        c.push(tokens::FLAG_MINTABLE);
+        c.extend(0u64.to_le_bytes());
+        c.extend(0u128.to_le_bytes());
+        c.push(3);
+        c.extend(b"Inf");
+        c.push(3);
+        c.extend(b"INF");
+        native(modules::TOKENS, tokens::methods::CREATE, c)
+    };
+    let mint = |to: &Address, amount: u128| {
+        let mut m = id.to_vec();
+        m.extend(to.0);
+        m.extend(amount.to_le_bytes());
+        native(modules::TOKENS, tokens::methods::MINT, m)
+    };
+    let mint_scope = scope_module(modules::TOKENS, tokens::methods::MINT);
+    let mut f = fx(500, 50, u128::MAX, &[mint_scope.clone()]);
+    direct(&mut f, 1, create());
+    let me = f.a.addr;
+    let e = ex_rej(&mut f, 2, &mint(&me, u128::MAX - 1));
+    assert_eq!(e, TxError::Session(SessionError::OutOfScope));
     let mut f = fx(
         500,
         50,
         u128::MAX,
-        &[scope_module(modules::TOKENS, tokens::methods::MINT)],
+        &[mint_scope, scope_token_cap(&id, 100)],
     );
-    let (tok, sid) = (f.tok, f.sid);
-    let mut c = vec![4u8; 32];
-    c.push(0);
-    c.extend(u128::MAX.to_le_bytes()); // max supply
-    c.extend(1u128.to_le_bytes()); // initial
-    c.push(tokens::FLAG_MINTABLE);
-    c.extend(0u64.to_le_bytes());
-    c.extend(0u128.to_le_bytes());
-    c.push(3);
-    c.extend(b"Inf");
-    c.push(3);
-    c.extend(b"INF");
-    direct(
-        &mut f,
-        1,
-        native(modules::TOKENS, tokens::methods::CREATE, c),
-    );
-    let id = tokens::token_id(&f.a.addr, &[4; 32]);
-    let mut m = id.to_vec();
-    m.extend(f.a.addr.0);
-    m.extend((u128::MAX - 1).to_le_bytes());
-    ex_ok(
-        &mut f,
-        2,
-        &native(modules::TOKENS, tokens::methods::MINT, m),
-    );
-    assert_eq!(
-        token_balance(&f.s, &f.a.addr, &id),
-        u128::MAX,
-        "GAP: unbounded mint by a session key"
-    );
+    direct(&mut f, 1, create());
+    let e = ex_rej(&mut f, 2, &mint(&me, 101));
+    assert_eq!(e, TxError::Session(SessionError::CapExceeded));
+    ex_ok(&mut f, 2, &mint(&me, 100));
+    let e = ex_rej(&mut f, 2, &mint(&me, 1));
+    assert_eq!(e, TxError::Session(SessionError::CapExceeded));
+    assert_eq!(token_balance(&f.s, &me, &id), 101);
 }
 
-/// INFO: REVOKE kills the key, not what it already did. An item offer and a token
+/// INFO (R2-3, documented in session.rs and NATIVE-MODULES.md): REVOKE kills the key,
+/// not what it already did. An item offer and a token
 /// approval made through the session stay live after revocation.
 #[test]
 fn revoke_leaves_session_made_offers_and_approvals_live() {
@@ -469,6 +507,7 @@ fn revoke_leaves_session_made_offers_and_approvals_live() {
         scope_module(modules::TOKENS, tokens::methods::APPROVE),
         scope_recipient(&BOB),
         scope_token_cap(&gld(), 10),
+        scope_item_cap(&gear(), 10),
     ];
     let mut f = fx(500, 50, u128::MAX, &scopes);
     let (tok, sid) = (f.tok, f.sid);

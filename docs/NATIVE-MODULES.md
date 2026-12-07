@@ -100,4 +100,8 @@ details (scopes, caps, what is never in scope, failure semantics) are in the
   not used by any module and is not reserved: it is an ordinary address with no key, so BBC
   sent there is lost.
 * Session keys (module 6): native token and item methods also need `Recipient` scopes for
-  every counterparty and a `TokenCap` per token (DECISIONS W3-9a).
+  every counterparty, a `TokenCap` per token (MINT counts too) and an `ItemCap` per item
+  collection (DECISIONS W3-9a, W3-12).
+* REVOKE kills a session key, **not what it did**: offers, approvals and locks made
+  through it stay live. Cancel them with account-signed CANCEL_OFFER / APPROVE 0 /
+  UNLOCK (review R2-3).

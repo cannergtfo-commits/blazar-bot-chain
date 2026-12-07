@@ -217,7 +217,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_estimateFee",
         rest: "GET /v1/fees",
         kind: Kind::Read,
-        summary: "Exact next-block base fee plus suggested tips and the no-burn 50/50 miner/vault split of gas_limit × base fee; deterministic from the head header.",
+        summary: "Exact next-block base fee plus suggested tips, the no-burn 50/50 miner/vault split of gas_limit × base fee, and the exact gas of a plain transfer (first spend with the public key, and later); deterministic from the head header.",
         params: &[
             p(
                 "gas_limit",

@@ -160,6 +160,44 @@ overturn any of these before launch.
   tombstoned id is an included failed tx (`already exists`), so a reused salt can't revive
   EXECUTEs signed for the revoked key. Cost: one byte of deposit per revoked session.
 
+### W3-12 Item caps, capped mint, revoke semantics (review d1a1606 R2-1, R2-2, R2-3)
+* **Consensus-critical** amendment to W3-9a. New scope tag 5, `ItemCap(collection, cap)`:
+  per period, the item units (all ids of the collection together) a session call
+  mints (MINT counts 1 in the caller's default collection; MINT_TO its amount),
+  transfers, burns or offers. LOCK moves nothing but needs an `ItemCap` for the
+  collection too (conservative: a lock encumbers the item). A collection with no
+  `ItemCap` is untouchable through a session. One cap per collection; usage is stored
+  with the record (one u128 per `TokenCap`/`ItemCap`, scope order) and resets with the
+  BBC period. Violations make the tx invalid.
+* Token MINT through a session counts its amount against the token's `TokenCap` (R2-2);
+  without one the session can't mint.
+* Spec silent on what REVOKE undoes. Conservative choice (R2-3): REVOKE only kills the
+  key. Offers, approvals and locks already made through it stay live; cancelling them
+  needs ordinary account-signed txs (CANCEL_OFFER, APPROVE 0, UNLOCK by the locker or
+  expiry). Wallets should offer that next to REVOKE. Pinned by
+  `revoke_leaves_session_made_offers_and_approvals_live`.
+
+### W3-13 bbc_simulate gas cap (review d1a1606 R2-4)
+* `rpc_simulate_gas_cap` (default 5,000,000, range 100,000-30,000,000), same style as
+  `rpc_call_gas_cap`. The dry run holds the chain lock. The tx is signed, so its gas
+  can't be clamped: a tx with `gas_limit` above the cap is **refused**, not simulated
+  (`ok: false`, reason `GasAboveSimulateCap`, detail with both numbers). The same applies
+  to the simulation inside `bbc_estimateFee` (its `storage_deposit_needed` is then "0",
+  as for any failed simulation). Admission and block building are unaffected.
+
+### W3-14 RPC for indexers and wallets: full headers, coinbase, contract_address, transfer gas
+* Not consensus. `bbc_getBlock` adds `header` (every field, `pow_preimage`, canonical
+  `raw`; `id = tagged_hash("BBC/v1/header", raw)`) and `coinbase` (outputs, `paid`,
+  `subsidy`, `tips`, `tips_paid`, `paid_from_pool_and_subsidy`, base-fee halves).
+  Conservative: the pool-release vs new-subsidy split is **not** served, because it needs
+  the parent's miner-pool balance, which the node keeps only for the tip; nothing new is
+  stored. Genesis has `header` and no `coinbase`.
+* `bbc_getReceipt` adds `contract_address` (deploys; else `null`).
+* `bbc_estimateFee` always adds `transfer_gas_first_spend` / `transfer_gas`, the exact
+  intrinsic gas of an ML-DSA-65 transfer with / without the public key in the witness
+  (177,848 / 106,552 with today's constants). There was no 150,000 default in this repo;
+  `gas_limit` stays caller-supplied.
+
 ### W3-11 bbc_call gas cap (review W3-C)
 * `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,
   below the block gas limit that the API allows. The call still runs under the chain lock

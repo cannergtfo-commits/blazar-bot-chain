@@ -135,16 +135,29 @@ fuzz_target!(|data: &[u8]| {
     if r1.is_err() {
         return;
     }
-    let (r2, g2, h2) = exec(&code, g1);
-    assert!(r2.is_ok(), "exact gas {g1} failed: {r2:?}");
-    assert_eq!(g2, g1);
-    assert_eq!(h2.storage, h1.storage);
-    let lim = g1.saturating_sub(1 + cut % g1.max(1));
-    let (r3, g3, h3) = exec(&code, lim);
-    assert!(g3 <= lim, "used {g3} > limit {lim}");
     let has_subcall = ops
         .iter()
         .any(|o| matches!(o, Op::CallOk(_) | Op::CallRevert(_)));
+    let (r2, g2, h2) = exec(&code, g1);
+    if has_subcall {
+        // 63/64 rule (DECISIONS W3-3): at exactly G* the caller keeps 1/64 of what is left,
+        // so a sub-call can get less than in the ample run, run out of gas (status code)
+        // and the parent then succeeds with less gas used. Still deterministic and bounded.
+        let (r2b, g2b, _) = exec(&code, g1);
+        assert_eq!((&r2, g2), (&r2b, g2b));
+        assert!(g2 <= g1, "used {g2} > limit {g1}");
+        if r2.is_err() {
+            assert_eq!(r2, Err(VmError::OutOfGas));
+            assert_eq!(g2, g1);
+        }
+    } else {
+        assert!(r2.is_ok(), "exact gas {g1} failed: {r2:?}");
+        assert_eq!(g2, g1);
+        assert_eq!(h2.storage, h1.storage);
+    }
+    let lim = g1.saturating_sub(1 + cut % g1.max(1));
+    let (r3, g3, h3) = exec(&code, lim);
+    assert!(g3 <= lim, "used {g3} > limit {lim}");
     if has_subcall {
         // A sub-call's allowance is min(requested, remaining), so a smaller limit can make a
         // sub-call fail (status code) while the parent still succeeds. Still deterministic:
