@@ -110,6 +110,7 @@ pub fn rejection(e: &TxError) -> Rejection {
         TxError::BadEntry => ("BadEntry", None),
         TxError::Vault(v) => ("VaultRejected", Some(json!(v.to_string()))),
         TxError::Native(n) => ("NativeRejected", Some(json!(n.to_string()))),
+        TxError::Session(e) => ("SessionRejected", Some(json!(e.to_string()))),
         TxError::Internal => ("Internal", None),
     };
     Rejection {

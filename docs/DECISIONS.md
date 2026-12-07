@@ -113,3 +113,27 @@ overturn any of these before launch.
   ASCII ≤ 256 bytes; name 1-64 printable ASCII; revocation is terminal (a revoked profile
   stays visible as revoked and cannot be updated), so a stolen-key revocation cannot be
   silently undone and clients never see a revoked identity "come back".
+
+### W3-9 Session keys: carried as a native auth-module action, invalid on any auth failure
+* Spec: SPEC §6 / §6.1 item 4 (scoped, expiring, spend-limited, revocable delegated
+  ML-DSA keys; replay-protected; no scope escalation). Wire format and failure semantics
+  are not specified.
+* Chosen (**consensus-critical**): module 6 (`AUTH`), transactions only. GRANT/REVOKE are
+  signed by the account key; EXECUTE is `Action::Native{6, 3, session_id ‖ inner Action}`
+  signed by the session key with its own FIPS 204 context `BBC/v1/session-tx`, witness
+  with no public key. The `Witness` format is unchanged and the txid commits to the
+  session id. Replay protection is the account nonce (shared). Every session check
+  (record exists, scheme, signature, expiry, uses, scope, worst-case spend
+  `value + gas_limit·max_fee_per_gas + max_storage_deposit` within the period cap) runs
+  before any write: a failure makes the tx **invalid** (not included, no fee), and it is
+  never cached as a permanent reject. An included EXECUTE consumes one use and its
+  worst-case spend even if the inner action fails (the record is updated before the
+  execution checkpoint) — conservative: a key can never spend more than its cap.
+  **No escalation:** rotate, deploy, the vault, module 6 itself (so no nested EXECUTE or
+  self-REVOKE/GRANT), channel OPEN/JOIN, NFT ACCEPT_OFFER and NFT OFFER giving BBC are
+  never in scope and can't be granted. A grant using the account's own key, an already
+  expired grant, or a reused id is an included failed tx. Max 16 scopes; uses ≥ 1;
+  period ≥ 1 block; cap ≥ 1. Contracts can't reach module 6.
+* Residual: the cap is in base units of BBC only. Token amounts moved by an in-scope
+  token method aren't capped beyond the use count; restrict with `Module(1, method)`
+  scopes and short expiries.

@@ -84,3 +84,11 @@ is committed at OPEN/JOIN. On-chain WASM re-execution of a disputed move is defe
 ## Holdings
 `bbc_getTokenBalances` lists module 1 balances then module 2 holdings of an address
 (owner-first key ranges; cursor `<module>-<hex>`). Names/symbols are untrusted text.
+
+## Module 6: session keys (auth)
+Transactions only. GRANT (1) and REVOKE (2) are signed by the account key. EXECUTE (3) is
+`session_id[32] ‖ inner Action`, signed by the session key over the normal signing
+message with context `BBC/v1/session-tx`, with a witness that has no public key. The
+details (scopes, caps, what is never in scope, failure semantics) are in the
+`bbc_runtime::session` module docs and DECISIONS W3-9. RPC rejections show up as
+`SessionRejected`.

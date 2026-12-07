@@ -98,6 +98,8 @@ pub mod tags {
     pub const CHANNEL_STATE_MSG: &str = "BBC/v1/channel-state-msg";
     /// Participant key commitment in a channel: `H(CHANNEL_KEY, scheme ‖ public key)`.
     pub const CHANNEL_KEY: &str = "BBC/v1/channel-key";
+    /// Session key id: `H(SESSION_ID, account ‖ salt)` (native auth module 6).
+    pub const SESSION_ID: &str = "BBC/v1/session-id";
     /// Coinbase commitment `coinbase_id` (chain id, height, payout outputs): leaf 0 of
     /// the block `tx_root` (getwork v2 / R-T6-M3, adopted by T3; see `bbc_types::coinbase`).
     pub const COINBASE: &str = "BBC/v1/coinbase";

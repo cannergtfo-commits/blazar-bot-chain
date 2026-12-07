@@ -34,6 +34,7 @@ pub mod deposit;
 pub mod genesis;
 pub mod host;
 pub mod native;
+pub mod session;
 pub mod vault;
 
 use bbc_consensus::fees::{effective_tip, split_base_fee};
@@ -64,6 +65,9 @@ pub mod modules {
     /// Holder-staking vault ([`crate::vault`]). Transactions only; not callable from
     /// contracts.
     pub const VAULT: u32 = 5;
+    /// Native auth / session keys ([`crate::session`]). Transactions only; not callable
+    /// from contracts.
+    pub const AUTH: u32 = 6;
 }
 
 /// Gas schedule (Phase-1 proposal; tuned by benchmarks on the real backend).
@@ -228,6 +232,9 @@ pub enum TxError {
     /// method) or found its records inconsistent (fail closed).
     #[error("native module: {0}")]
     Native(native::NativeError),
+    /// A session-key transaction is not authorized (or a GRANT/REVOKE is malformed).
+    #[error("session key: {0}")]
+    Session(session::SessionError),
     /// The state is inconsistent (a protocol invariant failed); fail closed.
     #[error("internal state error")]
     Internal,
@@ -329,7 +336,20 @@ fn apply_tx_inner<S: StateWrite>(
     if is_reserved_address(&body.sender) || is_reserved_address(&env.miner) {
         return Err(TxError::ReservedAddress);
     }
-    match &body.action {
+    // Auth module (session keys): an EXECUTE runs its inner action under the session key.
+    let session_call = match &body.action {
+        Action::Native {
+            module: modules::AUTH,
+            method,
+            args,
+        } => Some(session::parse(*method, args).map_err(TxError::Session)?),
+        _ => None,
+    };
+    let action: &Action = match &session_call {
+        Some(session::Call::Execute(_, inner)) => inner,
+        _ => &body.action,
+    };
+    match action {
         Action::Transfer { to, .. } | Action::CallContract { contract: to, .. }
             if is_reserved_address(to) =>
         {
@@ -341,7 +361,7 @@ fn apply_tx_inner<S: StateWrite>(
         module: modules::VAULT,
         method,
         args,
-    } = &body.action
+    } = action
     {
         vault::check_static(*method, args)?;
     }
@@ -349,7 +369,7 @@ fn apply_tx_inner<S: StateWrite>(
         module: module @ (modules::TOKENS | modules::NFTS | modules::CHANNELS | modules::AGENTS),
         method,
         args,
-    } = &body.action
+    } = action
     {
         native::Op::parse(*module, *method, args).map_err(TxError::Native)?;
     }
@@ -368,21 +388,34 @@ fn apply_tx_inner<S: StateWrite>(
     }
 
     // --- authorization ---
+    // Session txs: the record is loaded here and checked (signature, expiry, uses, scope,
+    // worst-case spend) once the fee is known, before any write.
+    let mut session_rec = None;
     let scheme = SigScheme::from_id(tx.witness.scheme).map_err(AuthError::from)?;
-    match (&sender.auth_key, &tx.witness.public_key) {
-        (Some((s, pk)), None) => {
-            let stored = SigScheme::from_id(*s).map_err(AuthError::from)?;
-            tx.verify_with_key(env.chain_id, &env.genesis_id, stored, pk)?;
+    if let Some(session::Call::Execute(id, _)) = &session_call {
+        if sender.auth_key.is_none() {
+            return Err(TxError::Session(session::SessionError::BadWitness));
         }
-        (Some(_), Some(_)) => return Err(TxError::KeyMismatch),
-        (None, Some(pk)) => {
-            if Address::from_public_key(scheme, pk) != body.sender {
-                return Err(TxError::KeyMismatch);
+        let rec = session::load(j, &body.sender, id)
+            .map_err(TxError::Session)?
+            .ok_or(TxError::Session(session::SessionError::NotFound))?;
+        session_rec = Some((*id, rec));
+    } else {
+        match (&sender.auth_key, &tx.witness.public_key) {
+            (Some((s, pk)), None) => {
+                let stored = SigScheme::from_id(*s).map_err(AuthError::from)?;
+                tx.verify_with_key(env.chain_id, &env.genesis_id, stored, pk)?;
             }
-            tx.verify_with_key(env.chain_id, &env.genesis_id, scheme, pk)?;
-            sender.auth_key = Some((scheme.id(), pk.clone()));
+            (Some(_), Some(_)) => return Err(TxError::KeyMismatch),
+            (None, Some(pk)) => {
+                if Address::from_public_key(scheme, pk) != body.sender {
+                    return Err(TxError::KeyMismatch);
+                }
+                tx.verify_with_key(env.chain_id, &env.genesis_id, scheme, pk)?;
+                sender.auth_key = Some((scheme.id(), pk.clone()));
+            }
+            (None, None) => return Err(TxError::MissingKey),
         }
-        (None, None) => return Err(TxError::MissingKey),
     }
 
     // --- fees ---
@@ -403,7 +436,7 @@ fn apply_tx_inner<S: StateWrite>(
     let max_fee = u128::from(body.gas_limit)
         .checked_mul(body.max_fee_per_gas)
         .ok_or(TxError::Overflow)?;
-    let value = match &body.action {
+    let value = match action {
         Action::Transfer { amount, .. } | Action::CallContract { value: amount, .. } => *amount,
         _ => Amount::ZERO,
     };
@@ -411,13 +444,32 @@ fn apply_tx_inner<S: StateWrite>(
     if sender.balance.0 < needed {
         return Err(TxError::InsufficientFunds);
     }
+    let session_update = match &session_rec {
+        None => None,
+        Some((id, rec)) => {
+            let spend = needed
+                .checked_add(body.max_storage_deposit)
+                .ok_or(TxError::Overflow)?;
+            let updated = session::authorize(
+                rec,
+                tx,
+                env.chain_id,
+                &env.genesis_id,
+                env.height,
+                action,
+                spend,
+            )
+            .map_err(TxError::Session)?;
+            Some((*id, updated))
+        }
+    };
 
     // --- key rotation (authorized by the current key above + the new key's PoP) ---
     if let Action::RotateKey {
         scheme: new_s,
         public_key,
         pop,
-    } = &body.action
+    } = action
     {
         let (cur_s, cur_pk) = sender.auth_key.clone().ok_or(TxError::MissingKey)?;
         let current = PublicKey::from_wire(cur_s, cur_pk).map_err(AuthError::from)?;
@@ -440,15 +492,45 @@ fn apply_tx_inner<S: StateWrite>(
         .checked_sub(Amount(prepay))
         .ok_or(TxError::InsufficientFunds)?;
     j.set_account(body.sender, sender);
+    // An included session tx consumes its use and spend even if the action fails.
+    if let Some((id, rec)) = &session_update {
+        session::store_same_size(j, &body.sender, id, rec).map_err(|_| TxError::Internal)?;
+    }
 
     // --- execute the action ---
     let exec_limit = body.gas_limit.saturating_sub(intrinsic);
     let mut meter = GasMeter::new(exec_limit);
+    if session_update.is_some() {
+        meter
+            .charge(native::gas::writes(1))
+            .map_err(|_| TxError::GasLimitTooLow)?;
+    }
     let exec_mark = j.checkpoint();
     let mut deposits = deposit::DepositMeter::new(deposit_cap);
     let mut contract_address_out = None;
     let mut events = Vec::new();
-    let status = match &body.action {
+    let status = match action {
+        Action::Native {
+            module: modules::AUTH,
+            ..
+        } => {
+            let call = session_call.as_ref().ok_or(TxError::Internal)?;
+            meter
+                .charge(native::gas::writes(1))
+                .map_err(|_| TxError::GasLimitTooLow)?;
+            match session::exec(j, &mut deposits, &body.sender, env.height, call) {
+                Ok(_) => TxStatus::Success,
+                Err(_) if deposits.exceeded => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(ExecFailure::StorageDepositLimit)
+                }
+                Err(e) if e.is_state_dependent() => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(ExecFailure::Failed(format!("native 6: {e}")))
+                }
+                Err(e) => return Err(TxError::Native(e)),
+            }
+        }
         Action::Transfer { to, amount } => {
             debit(j, body.sender, amount.0)?;
             credit(j, *to, amount.0)?;
