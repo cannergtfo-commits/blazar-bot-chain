@@ -593,6 +593,9 @@ async fn estimate_covers_a_first_spend_transfer() {
     let first = est["transfer_gas_first_spend"].as_u64().unwrap();
     let later = est["transfer_gas"].as_u64().unwrap();
     assert!(first > 150_000 && first < 400_000, "{est}");
+    // Exact pins (review W3R3-f): a change to the signature scheme, witness encoding or
+    // intrinsic-gas constants must update `fees::transfer_gas` and these numbers together.
+    assert_eq!((first, later), (177_848, 106_552), "{est}");
     assert!(first - later >= 40_000 + 16 * 1952, "{est}");
     // user(1) is funded at genesis in `cfg` and has never spent.
     let with_gas = |g: u64| {
@@ -709,4 +712,13 @@ async fn block_serves_full_header_and_coinbase_and_receipt_serves_contract_addre
     // Events end to end: the transfer's receipt carries the token's Transfer event.
     assert_eq!(rc["events_available"], true);
     assert_eq!(rc["events"][0]["contract"], contract.encode(net), "{rc}");
+    // Review HT-a: `bbc_getAccount` serves a contract's code hash (null for a key account).
+    let want = bbc_vm::validate(TOKEN_WASM, &bbc_vm::VmLimits::default())
+        .unwrap()
+        .code_hash
+        .to_hex();
+    let acct = call(&a, "bbc_getAccount", json!([contract.encode(net)]))["result"].clone();
+    assert_eq!(acct["code_hash"], want, "{acct}");
+    let eoa = call(&a, "bbc_getAccount", json!([user(1).addr.encode(net)]))["result"].clone();
+    assert!(eoa["code_hash"].is_null(), "{eoa}");
 }

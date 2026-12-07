@@ -479,6 +479,7 @@ impl StateBackend for MockBackend {
             // The mock never pays a coinbase, so nothing is ever locked.
             locked: "0".into(),
             spendable: a.balance.0.to_string(),
+            code_hash: a.code_hash.as_ref().map(|h| h.to_hex()),
         }
     }
 
