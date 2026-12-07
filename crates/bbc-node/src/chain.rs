@@ -982,7 +982,7 @@ impl ChainManager {
     /// de-duplicated; bounded by [`MAX_READMIT_BACKLOG`].
     fn queue_readmit(&mut self, back: Vec<SignedTx>) {
         let mut all: Vec<SignedTx> = self.readmit.drain(..).chain(back).collect();
-        all.sort_by(|a, b| (a.body.sender, a.body.nonce).cmp(&(b.body.sender, b.body.nonce)));
+        all.sort_by_key(|t| (t.body.sender, t.body.nonce));
         all.dedup_by_key(|t| t.body.txid());
         if all.len() > MAX_READMIT_BACKLOG {
             tracing::info!(
