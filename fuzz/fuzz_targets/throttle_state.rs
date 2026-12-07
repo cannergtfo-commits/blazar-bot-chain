@@ -73,6 +73,22 @@ const MAX_BLOCK: f64 = bbc_types::block::MAX_BLOCK_BYTES as f64;
 const FRAME: f64 = bbc_p2p::codec::MAX_MESSAGE_BYTES as f64;
 
 fuzz_target!(|inp: In| {
+    // Fixed vectors (R5N-e): the oracle also uses the production `ip_key`, so these
+    // pin the intended mapping independently of a mirrored helper.
+    {
+        let p = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(canonical_ip(p("64:ff9b::198.51.100.7")), p("198.51.100.7"));
+        assert_eq!(canonical_ip(p("::198.51.100.7")), p("198.51.100.7"));
+        assert_eq!(canonical_ip(p("::ffff:198.51.100.7")), p("198.51.100.7"));
+        assert!(matches!(
+            canonical_ip(p("64:ff9b::127.0.0.1")),
+            IpAddr::V6(_)
+        ));
+        assert!(matches!(canonical_ip(p("::10.1.2.3")), IpAddr::V6(_)));
+        assert!(canonical_ip(p("::ffff:127.0.0.1")).is_loopback());
+        assert_eq!(ip_key(p("2001:db8:1:2::1")), ip_key(p("2001:db8:1:2::9")));
+        assert_ne!(ip_key(p("2001:db8:1:2::1")), ip_key(p("2001:db8:1:3::1")));
+    }
     let mps = f64::from(inp.msgs_per_sec.max(1));
     let bps = f64::from(inp.bytes_per_sec).max(1e4);
     let burst = (bps * 4.0)
@@ -113,21 +129,25 @@ fuzz_target!(|inp: In| {
                     IpAddr::from(*ip)
                 };
                 net.bans.ban(ip, None, now, Duration::from_secs(60));
-                assert!(net.bans.ip_banned(&ip, now));
                 let c = canonical_ip(ip);
-                assert!(net.bans.ip_banned(&c, now));
-                if let IpAddr::V4(v) = c {
-                    assert!(net.bans.ip_banned(&IpAddr::V6(v.to_ipv6_mapped()), now));
-                }
-                // IPv6 bans cover every address that shares the /64 key (R4N-c).
-                // Some addresses in the same raw /64 canonicalize to IPv4 (compat /
-                // NAT64), so only assert when `ip_key` still matches.
-                if let IpAddr::V6(v) = c {
-                    let mut sib = v.octets();
-                    sib[15] ^= 0xff;
-                    let sib = IpAddr::V6(sib.into());
-                    if ip_key(sib) == ip_key(ip) {
-                        assert!(net.bans.ip_banned(&sib, now));
+                if c.is_loopback() {
+                    assert!(!net.bans.ip_banned(&ip, now) && !net.bans.ip_banned(&c, now));
+                } else {
+                    assert!(net.bans.ip_banned(&ip, now));
+                    assert!(net.bans.ip_banned(&c, now));
+                    if let IpAddr::V4(v) = c {
+                        assert!(net.bans.ip_banned(&IpAddr::V6(v.to_ipv6_mapped()), now));
+                    }
+                    // IPv6 bans cover every address that shares the /64 key (R4N-c).
+                    // Some addresses in the same raw /64 canonicalize to IPv4 (compat /
+                    // NAT64), so only assert when `ip_key` still matches.
+                    if let IpAddr::V6(v) = c {
+                        let mut sib = v.octets();
+                        sib[15] ^= 0xff;
+                        let sib = IpAddr::V6(sib.into());
+                        if ip_key(sib) == ip_key(ip) {
+                            assert!(net.bans.ip_banned(&sib, now));
+                        }
                     }
                 }
             }

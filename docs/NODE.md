@@ -133,7 +133,17 @@ to a default.
   body, a consensus-invalid or checkpoint-violating header, malformed or oversize
   frames, non-connecting header runs. Gate refusals and a full verifier queue are not
   scored (an honest peer can trigger them). Bans are by IP + node id; loopback peers by
-  node id only.
+  node id only (`ip_banned` is never true for loopback, including `::1` even if another
+  address in `::/64` is banned: R5N-b). An IPv6 IP ban uses the same /64 key as a
+  cool-down, so it covers every address in that /64 for inbound and for auto-dial, for
+  `ban_secs` (R5N-d). Hosts that share a provider /64 with an offender (some VPS/LXC
+  setups; a typical residential or mobile customer has their own /64 or more) are refused
+  at this node until the ban expires. IPv4 bans never spill to neighbours. A manual
+  `connect` entry is still dialled: `auto_dial_ok` skips `connect` addresses, and the
+  manual path only withholds a dial for a node-id ban or cool-down, not for an IP /64 ban.
+  NAT64 (`64:ff9b::/96`) and IPv4-compatible forms map to IPv4 only when the embedded
+  address is global; loopback and private stay IPv6 (R5N-a). The per-IP pending-handshake
+  cap is keyed by the same `ip_key` (R5N-c).
 * **Eclipse basics.** addrman buckets keyed by a secret per-node seed and by source
   netgroup (/16 IPv4, /32 IPv6); outbound selection prefers new netgroups; inbound is
   capped per netgroup and evicts by a protected-set rule (longest connected, most
@@ -536,7 +546,10 @@ and receipts (review W3-A).
   in node-ops-r5 (HoS review of 079c3a6): R4N-c (IPv6 bans use the same /64 key as
   cool-downs, `bbc_p2p::policy::ip_key`), R4N-a (NAT64 `64:ff9b::/96` and IPv4-compatible
   `::a.b.c.d` canonicalize to the IPv4 host, also for netgroups), R4N-b (`ip_cooling` is
-  never true for loopback). Open (INFO): R4-a (the log escape also escapes valid marks,
+  never true for loopback). Fixed in node-ops-r6 (HoS review of 52a6a0c): R5N-a (NAT64 and
+  compat map to IPv4 only for global IPv4), R5N-b (loopback is never IP-banned), R5N-c
+  (pending-handshake per-IP cap keyed by `ip_key`), R5N-d (this /64 collateral is
+  documented above). Open (INFO): R4-a (the log escape also escapes valid marks,
   punctuation and emoji; safe, only unreadable), R4N-e (the IBD sync peer is not covered
   by the 1/s `GetHeaders` limit, by design), R4N-f (bbc-rpc / bbc-mcp loopback checks do
   not canonicalize; fail closed, loopback-only binds).

@@ -93,9 +93,11 @@ impl TokenBucket {
     }
 }
 
-/// The host an address really names: IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible
-/// (`::a.b.c.d`) and NAT64 well-known-prefix (`64:ff9b::a.b.c.d`) forms become the IPv4
-/// address, so every spelling of one host has one identity. `::` and `::1` stay IPv6.
+/// The host an address really names: IPv4-mapped (`::ffff:a.b.c.d`) always becomes the
+/// IPv4 address (`IpAddr::to_canonical`). IPv4-compatible (`::a.b.c.d`) and NAT64
+/// well-known-prefix (`64:ff9b::a.b.c.d`) forms become the IPv4 address only when it is
+/// global (R5N-a: loopback, private, link-local, unspecified and broadcast stay IPv6).
+/// `::` and `::1` stay IPv6.
 pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     let ip = ip.to_canonical();
     if let IpAddr::V6(v6) = ip {
@@ -106,10 +108,29 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
         if (nat64 || compat)
             && let [a, b, c, d] = *tail
         {
-            return IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d));
+            // RFC 6052 §3.1: the well-known prefix must not represent non-global IPv4
+            // (R5N-a). The same rule applies to the deprecated IPv4-compatible form.
+            // IPv4-mapped (`::ffff:a.b.c.d`) is already folded by `to_canonical` above,
+            // including loopback, because a dual-stack socket reports IPv4 peers that way.
+            let v4 = std::net::Ipv4Addr::new(a, b, c, d);
+            if is_global_v4(v4) {
+                return IpAddr::V4(v4);
+            }
         }
     }
     ip
+}
+
+/// IPv4 addresses we will treat as a real IPv4 host when they appear embedded in NAT64
+/// or IPv4-compatible IPv6. Loopback, unspecified, private, link-local and broadcast
+/// stay IPv6 (R5N-a). Documentation and benchmarking ranges still map (they are used
+/// as public test addresses in this tree).
+fn is_global_v4(v4: std::net::Ipv4Addr) -> bool {
+    !(v4.is_loopback()
+        || v4.is_unspecified()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast())
 }
 
 /// Key for per-host state (bans, cool-downs): the canonical IPv4 address, or the /64 of an
@@ -184,8 +205,12 @@ impl BanList {
         self.ids.remove(id).is_some()
     }
 
-    /// Is `ip` banned at `now`?
+    /// Is `ip` banned at `now`? Loopback is never IP-banned (R5N-b): those peers are
+    /// banned by node id, and a /64 key of `::/64` must not refuse `::1`.
     pub fn ip_banned(&self, ip: &IpAddr, now: Instant) -> bool {
+        if canonical_ip(*ip).is_loopback() {
+            return false;
+        }
         self.ips.get(&ip_key(*ip)).is_some_and(|t| *t > now)
     }
 
@@ -396,10 +421,22 @@ mod tests {
         assert_eq!(c("64:ff9b:1::1"), "64:ff9b:1::1".parse::<IpAddr>().unwrap());
         assert_eq!(c("2001:db8::1"), "2001:db8::1".parse::<IpAddr>().unwrap());
         assert!(c("::ffff:127.0.0.1").is_loopback());
+        // R5N-a: non-global IPv4 embedded in NAT64 / compat stays IPv6.
+        for s in [
+            "64:ff9b::127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::10.1.2.3",
+            "::192.168.0.1",
+            "64:ff9b::169.254.1.1",
+            "64:ff9b::255.255.255.255",
+        ] {
+            assert!(matches!(c(s), IpAddr::V6(_)), "{s}");
+        }
         let k = |s: &str| ip_key(s.parse().unwrap());
         assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
         assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
         assert_eq!(k("64:ff9b::c633:6407"), v4);
+        assert_ne!(k("64:ff9b::127.0.0.1"), k("127.0.0.1"));
     }
 
     #[test]
@@ -421,5 +458,17 @@ mod tests {
             Duration::from_secs(10),
         );
         assert!(b.ip_banned(&"198.51.100.8".parse().unwrap(), t0));
+        // R5N-b: a ban in ::/64 does not IP-ban ::1 or 127.0.0.1.
+        b.ban(
+            "::1:0:0:1".parse().unwrap(),
+            None,
+            t0,
+            Duration::from_secs(10),
+        );
+        assert!(b.ip_banned(&"::1:0:0:1".parse().unwrap(), t0));
+        assert!(!b.ip_banned(&"::1".parse().unwrap(), t0));
+        assert!(!b.ip_banned(&"127.0.0.1".parse().unwrap(), t0));
+        b.ban("::1".parse().unwrap(), None, t0, Duration::from_secs(10));
+        assert!(!b.ip_banned(&"::1".parse().unwrap(), t0));
     }
 }

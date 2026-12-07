@@ -173,7 +173,7 @@ fn mapped_native_cooldown_and_ban_matrix() {
 /// keyed exactly like its IPv4 address and no longer shares a /64 or a netgroup with
 /// others. `::` and `::1` stay IPv6.
 #[test]
-fn finding_compat_and_nat64_forms_share_one_cooldown_key() {
+fn compat_and_nat64_global_forms_are_the_ipv4_host() {
     let now = Instant::now();
     let mut n = NetState::new(&NodeConfig::default(), 1);
     n.cool_down(ip("::198.51.100.7"), id(1), now);
@@ -209,7 +209,7 @@ fn finding_compat_and_nat64_forms_share_one_cooldown_key() {
 /// OVERRUN_COOLDOWN. Only a local process can source such an address. Flip when
 /// `ip_cooling` short-circuits on loopback.
 #[test]
-fn finding_ipv6_loopback_cooled_by_a_sibling_in_its_64() {
+fn ipv6_loopback_is_not_cooled_by_a_sibling() {
     let now = Instant::now();
     let mut n = NetState::new(&NodeConfig::default(), 1);
     n.cool_down(ip("::1"), id(1), now);
@@ -233,7 +233,7 @@ fn finding_ipv6_loopback_cooled_by_a_sibling_in_its_64() {
 /// /64 (and a fresh node id is free), so a ban is a speed bump for IPv6 peers; the
 /// cool-down / netgroup caps remain the real bound. Flip if bans move to /64.
 #[test]
-fn finding_ipv6_bans_are_exact_while_cooldowns_are_per_64() {
+fn ipv6_bans_and_cooldowns_share_the_64_key() {
     let now = Instant::now();
     let mut n = NetState::new(&NodeConfig::default(), 1);
     n.bans.ban(

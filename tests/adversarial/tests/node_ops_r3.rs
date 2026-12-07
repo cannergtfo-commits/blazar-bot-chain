@@ -139,7 +139,7 @@ fn peer_score(a: &Node) -> u32 {
 /// FIXED (node-ops-r4, R1-a): `get_headers()` is limited to 1/s per peer outside IBD
 /// (deferred to the next tick) and headers replies outside IBD are charged bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_inv_spam_buys_unmetered_headers_bytes() {
+async fn inv_spam_does_not_buy_unmetered_headers_bytes() {
     let g = unix_now() - SPACING * 400;
     let a = Node::new({
         let mut c = base_cfg(111, g);
@@ -408,7 +408,7 @@ fn id(n: u8) -> bbc_p2p::handshake::NodeId {
 /// (`ip.is_loopback()`) is false for `::ffff:127.0.0.1`, so a local mapped peer counts.
 /// Fix: `ip.to_canonical()` first (mapped -> IPv4 exact), then /64 for real IPv6.
 #[test]
-fn finding_ipv4_mapped_addresses_share_one_cooldown_key() {
+fn ipv4_mapped_addresses_key_as_their_ipv4_host() {
     let mut n = NetState::new(&base_cfg(120, unix_now()), 9);
     let now = Instant::now();
     let a: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
@@ -428,7 +428,7 @@ fn finding_ipv4_mapped_addresses_share_one_cooldown_key() {
 /// addresses; one overrunning peer (127.0.0.1) cools down everyone else on IPv4
 /// (127.0.0.2 here), who is then refused at accept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_dual_stack_overrun_locks_out_other_ipv4_peers() {
+async fn dual_stack_overrun_does_not_lock_out_other_ipv4_peers() {
     let g = unix_now() - SPACING * 100;
     let mut c = base_cfg(121, g);
     c.p2p_bind = "[::]:0".parse().unwrap();
