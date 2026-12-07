@@ -238,6 +238,7 @@ name = "bbc-miner"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "bbc-consensus",
  "bbc-crypto",
  "bbc-miner-gpu",
  "bbc-pow",

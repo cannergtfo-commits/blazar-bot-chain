@@ -24,6 +24,7 @@ opencl = ["bbc-miner-gpu/opencl"]
 # No `signing`/`keystore` features: the miner never handles a private key (TRACKS T6).
 bbc-crypto.workspace = true
 bbc-types.workspace = true
+bbc-consensus.workspace = true
 bbc-pow.workspace = true
 bbc-miner-gpu = { path = "../bbc-miner-gpu" }
 serde.workspace = true

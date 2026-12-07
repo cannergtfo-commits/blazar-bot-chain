@@ -1,9 +1,12 @@
 //! Work templates (`bbc_getWork` results) and solutions.
 
 use crate::MinerError;
+use bbc_consensus::block_reward;
+use bbc_consensus::coinbase::COINBASE_DUST_FLOOR;
 use bbc_crypto::Hash32;
 use bbc_crypto::hash::merkle_root_from_first;
 use bbc_pow::{PowAlgorithm, PowOutput};
+use bbc_types::params::ChainParams;
 use bbc_types::{Address, BlockHeader, Network, U256};
 use serde_json::Value;
 
@@ -129,6 +132,17 @@ fn bad(m: &str) -> MinerError {
     MinerError::BadWork(m.into())
 }
 
+/// Official params for the network the miner is bound to. Used to decide whether
+/// an empty coinbase is a legitimate below-dust subsidy (testnet slow-start) or
+/// a node offering unpaid work at a height that should pay.
+fn official_params(network: &str) -> Option<ChainParams> {
+    match network {
+        "regtest" => Some(ChainParams::regtest()),
+        "testnet" => Some(ChainParams::testnet()),
+        _ => None,
+    }
+}
+
 fn u32_field(v: &Value, name: &str) -> Result<u32, MinerError> {
     u32::try_from(u64_field(v, name)?)
         .map_err(|_| MinerError::BadWork(format!("{name}: expected a u32")))
@@ -163,8 +177,11 @@ impl Job {
     /// Parse and check a getwork v2 `bbc_getWork` result (docs/MINING-RPC.md). The node
     /// must name the miner's network, chain id, genesis (when known) and algorithm; the
     /// miner rebuilds the header from the sent fields, recomputes the PoW pre-image, and
-    /// checks that every coinbase output pays `policy.payout` and that the coinbase is
-    /// leaf 0 of the header's `tx_root`. Chain or payout mismatches are
+    /// checks that every coinbase output (if any) pays `policy.payout` and that the
+    /// coinbase is leaf 0 of the header's `tx_root`. Height 0 is refused. An empty
+    /// coinbase is accepted only when `block_reward(params, height)` is below
+    /// [`COINBASE_DUST_FLOOR`]; a non-empty output below that floor (including
+    /// zero) is also [`MinerError::BadWork`]. Chain or payout mismatches are
     /// [`MinerError::Config`] (fatal); malformed or inconsistent templates are
     /// [`MinerError::BadWork`]. Unknown fields are ignored.
     pub fn from_work(v: &Value, policy: &WorkPolicy<'_>) -> Result<CheckedWork, MinerError> {
@@ -245,16 +262,22 @@ impl Job {
                 "header chain_id/height/target differ from the template",
             ));
         }
+        // TD2-b: genesis is not a getwork height. block_reward(_, 0) == 0 would
+        // otherwise let an empty coinbase through the below-dust rule.
+        if height == 0 {
+            return Err(bad("height 0 is genesis, not a mining template"));
+        }
         let pow_preimage = header.pow_preimage_hash();
         if hash_field(v, "pow_preimage")? != pow_preimage {
             return Err(bad("pow_preimage does not match the header fields"));
         }
-        // Payout: every coinbase output must pay the miner's address.
+        // Payout: every coinbase output must pay the miner's address. An empty
+        // coinbase is valid only when the official subsidy at this height is
+        // below the dust floor (testnet slow-start); "every output pays
+        // --address" then holds vacuously. A consistent empty template at a
+        // height that should pay is refused (TD-2).
         let cb = field(v, "coinbase")?;
         let outs = list(cb, "outputs")?;
-        if outs.is_empty() {
-            return Err(bad("coinbase has no outputs"));
-        }
         let mut outputs = Vec::with_capacity(outs.len());
         for o in outs {
             let a = str_field(o, "address")?;
@@ -267,6 +290,25 @@ impl Job {
                 ));
             }
             outputs.push((addr, u128_dec(o, "amount")?));
+        }
+        // TD2-a: consensus settle_coinbase rejects any output below the dust
+        // floor, including zero. Checked after the payout-address loop so a
+        // template that pays someone else stays a fatal Config error even when
+        // the amount is also below dust.
+        if outputs
+            .iter()
+            .any(|(_, amount)| *amount < COINBASE_DUST_FLOOR)
+        {
+            return Err(bad("coinbase output amount is below the dust floor"));
+        }
+        if outputs.is_empty() {
+            let params = official_params(policy.network)
+                .ok_or_else(|| bad("empty coinbase: unknown network"))?;
+            if block_reward(&params, height) >= COINBASE_DUST_FLOOR {
+                return Err(bad(
+                    "empty coinbase is only valid when the block subsidy is below the dust floor",
+                ));
+            }
         }
         let branch = list(v, "coinbase_branch")?
             .iter()
@@ -376,7 +418,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn work() -> Value {
-        work_with(&[(payout(), 5)], 3)
+        work_with(&[(payout(), COINBASE_DUST_FLOOR)], 3)
     }
 
     #[test]
@@ -386,7 +428,30 @@ pub(crate) mod tests {
         assert_eq!(c.job.template, Hash32([0x11; 32]));
         assert_eq!(c.genesis, Hash32([0xab; 32]));
         // Two outputs both paying us, no other txs.
-        assert!(Job::from_work(&work_with(&[(payout(), 1), (payout(), 2)], 0), &policy()).is_ok());
+        assert!(
+            Job::from_work(
+                &work_with(
+                    &[
+                        (payout(), COINBASE_DUST_FLOOR),
+                        (payout(), COINBASE_DUST_FLOOR)
+                    ],
+                    0,
+                ),
+                &policy(),
+            )
+            .is_ok()
+        );
+        // Regtest pays a full subsidy from height 1, so an empty coinbase at
+        // height 5 is refused even when the tx_root is consistent (TD-2).
+        assert!(
+            matches!(
+                Job::from_work(&work_with(&[], 0), &policy()),
+                Err(MinerError::BadWork(ref m))
+                    if m.contains("dust floor")
+            ),
+            "regtest empty coinbase at height 5 must be refused"
+        );
+        assert!(Job::from_work(&work_with(&[], 3), &policy()).is_err());
         for (k, bad) in [
             ("target", json!("00".repeat(32))),
             ("target", json!("7f")),
@@ -478,5 +543,100 @@ pub(crate) mod tests {
         let thief = Address([7; 32]);
         assert!(cfg(&work_with(&[(thief, 5)], 2), &policy()));
         assert!(cfg(&work_with(&[(payout(), 5), (thief, 1)], 0), &policy()));
+    }
+
+    fn testnet_policy() -> WorkPolicy<'static> {
+        static P: std::sync::OnceLock<bbc_types::params::ChainParams> = std::sync::OnceLock::new();
+        let p = P.get_or_init(bbc_types::params::ChainParams::testnet);
+        WorkPolicy {
+            network: "testnet",
+            payout_network: Network::Testnet,
+            chain_id: p.chain_id,
+            algo: p.pow.algo_name(),
+            epoch_length: p.progpow.epoch_length,
+            payout: payout(),
+            genesis: None,
+        }
+    }
+
+    /// A consistent v2 testnet template at `height`, paying `outs`.
+    #[allow(clippy::arithmetic_side_effects)]
+    fn testnet_work_with(outs: &[(Address, u128)], extra: usize, height: u64) -> Value {
+        let p = bbc_types::params::ChainParams::testnet();
+        let epoch = height.checked_div(p.progpow.epoch_length).unwrap_or(0);
+        let mut header = BlockHeader {
+            version: 1,
+            chain_id: p.chain_id,
+            height,
+            prev_id: Hash32([1; 32]),
+            timestamp: 1_800_000_000,
+            tx_root: Hash32::ZERO,
+            state_root: Hash32([3; 32]),
+            receipts_root: Hash32([4; 32]),
+            target: U256::from_be_bytes([0x7f; 32]),
+            base_fee: 1_000_000_000,
+            gas_used: 0,
+            gas_limit: 30_000_000,
+            nonce: 0,
+            mix_hash: Hash32::ZERO,
+        };
+        let mut leaves = vec![bbc_types::coinbase_id(p.chain_id, height, outs)];
+        leaves.extend((0..extra).map(|i| Hash32([u8::try_from(i).unwrap(); 32])));
+        header.tx_root = merkle_root(&leaves);
+        json!({
+            "version": 2,
+            "network": "testnet",
+            "chain_id": p.chain_id,
+            "genesis_hash": "ab".repeat(32),
+            "algo": p.pow.algo_name(),
+            "epoch": epoch,
+            "template": "11".repeat(32),
+            "pow_preimage": format!("0x{}", header.pow_preimage_hash().to_hex()),
+            "height": height,
+            "target": "7f".repeat(32),
+            "header": {
+                "version": 1, "chain_id": p.chain_id, "height": height,
+                "prev_id": header.prev_id.to_hex(), "timestamp": header.timestamp,
+                "tx_root": header.tx_root.to_hex(), "state_root": header.state_root.to_hex(),
+                "receipts_root": header.receipts_root.to_hex(), "target": "7f".repeat(32),
+                "base_fee": "1000000000", "gas_used": 0, "gas_limit": 30_000_000u64,
+            },
+            "coinbase": { "outputs": outs.iter().map(|(a, v)| json!({
+                "address": a.encode(Network::Testnet), "amount": v.to_string() })).collect::<Vec<_>>() },
+            "coinbase_branch": merkle_branch_first(&leaves).iter().map(Hash32::to_hex).collect::<Vec<_>>(),
+            "tx_count": leaves.len(),
+        })
+    }
+
+    #[test]
+    fn empty_coinbase_accepted_only_when_subsidy_is_below_dust() {
+        let p = bbc_types::params::ChainParams::testnet();
+        assert!(block_reward(&p, 1) < COINBASE_DUST_FLOOR);
+        assert!(block_reward(&p, 3) < COINBASE_DUST_FLOOR);
+        assert!(block_reward(&p, 4) >= COINBASE_DUST_FLOOR);
+        assert!(block_reward(&ChainParams::regtest(), 1) >= COINBASE_DUST_FLOOR);
+
+        for h in [1u64, 2, 3] {
+            let c = Job::from_work(&testnet_work_with(&[], 0, h), &testnet_policy())
+                .expect("below-dust empty coinbase");
+            assert_eq!(c.job.height, h);
+            assert!(Job::from_work(&testnet_work_with(&[], 3, h), &testnet_policy()).is_ok());
+        }
+        for h in [4u64, 5, 1_000_000] {
+            let e = Job::from_work(&testnet_work_with(&[], 0, h), &testnet_policy())
+                .expect_err("must refuse");
+            assert!(
+                matches!(e, MinerError::BadWork(ref m) if m.contains("dust floor")),
+                "{e:?} at height {h}"
+            );
+        }
+        // A paying template at a height that meets the floor is still accepted.
+        assert!(
+            Job::from_work(
+                &testnet_work_with(&[(payout(), COINBASE_DUST_FLOOR)], 0, 4),
+                &testnet_policy()
+            )
+            .is_ok()
+        );
     }
 }

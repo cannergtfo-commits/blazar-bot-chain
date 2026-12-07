@@ -6,6 +6,7 @@
 //! * The other tests assert properties that hold at c3fe114 and must keep holding.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use bbc_consensus::coinbase::COINBASE_DUST_FLOOR;
 use bbc_crypto::Hash32;
 use bbc_crypto::address::{Address, Network};
 use bbc_crypto::hash::{merkle_branch_first, merkle_root, merkle_root_from_first};
@@ -531,7 +532,7 @@ fn work_paying(outs: &[(Address, u128)], txs: usize) -> serde_json::Value {
 
 #[test]
 fn chain_and_payout_mismatches_are_fatal_config_errors() {
-    assert!(Job::from_work(&work_paying(&[(me(), 5)], 3), &policy()).is_ok());
+    assert!(Job::from_work(&work_paying(&[(me(), COINBASE_DUST_FLOOR)], 3), &policy()).is_ok());
     let thief = Address([6; 32]);
     let mut cases: Vec<(&str, serde_json::Value)> = vec![
         ("payout swap", work_paying(&[(thief, 5)], 3)),
@@ -543,7 +544,7 @@ fn chain_and_payout_mismatches_are_fatal_config_errors() {
         ("genesis_hash", json!("cd".repeat(32))),
         ("algo", json!("progpow-0.9.4-bbc")),
     ] {
-        let mut w = work_paying(&[(me(), 5)], 3);
+        let mut w = work_paying(&[(me(), COINBASE_DUST_FLOOR)], 3);
         w[k] = v;
         cases.push((k, w));
     }
@@ -561,7 +562,7 @@ fn chain_and_payout_mismatches_are_fatal_config_errors() {
 fn coinbase_proof_tampering_is_rejected() {
     let thief = Address([6; 32]);
     for txs in [0usize, 1, 2, 5, 8] {
-        let good = work_paying(&[(me(), 5)], txs);
+        let good = work_paying(&[(me(), COINBASE_DUST_FLOOR)], txs);
         assert!(Job::from_work(&good, &policy()).is_ok(), "txs={txs}");
         let n = good["tx_count"].as_u64().unwrap();
         for c in [0, n.saturating_sub(1), n + 1, n * 2] {

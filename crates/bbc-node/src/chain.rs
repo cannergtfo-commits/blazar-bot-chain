@@ -1930,17 +1930,35 @@ impl ChainManager {
         let claim = block_reward(&params, height)
             .saturating_add(release)
             .saturating_add(tips);
-        if claim < COINBASE_DUST_FLOOR {
-            return Err("coinbase below dust floor".into());
-        }
-        let coinbase = vec![(payout, claim)];
+        // When the claim is below the dust floor, emit an empty coinbase rather than
+        // failing: subsidy is left unminted, unclaimed tips go to the vault, and
+        // unclaimed release stays in the pool. Consensus `settle_coinbase` already
+        // accepts this; returning an error here made testnet getwork report -32007
+        // for the first slow-start blocks (subsidy itself is below dust).
+        let (coinbase, outputs) = if claim < COINBASE_DUST_FLOOR {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                vec![(payout, claim)],
+                vec![CoinbaseOutput {
+                    address: payout,
+                    amount: claim,
+                }],
+            )
+        };
+        // `Block::miner` is the first coinbase output, or the all-zero address when
+        // the coinbase is empty. The env used to compute `state_root` must match
+        // what `accept_block` will derive from the body.
+        let env = BlockEnv {
+            miner: outputs
+                .first()
+                .map(|o| o.address)
+                .unwrap_or(Address([0; 32])),
+            ..env
+        };
         let out = apply_block(&mut j, &params, &env, &coinbase, &chosen);
         j.rollback(mark);
         let out = out.map_err(|e| e.to_string())?;
-        let outputs = vec![CoinbaseOutput {
-            address: payout,
-            amount: claim,
-        }];
         let leaves = tx_root_leaves(params.chain_id, height, &outputs, &chosen);
         let header = BlockHeader {
             version: bbc_types::header::HEADER_VERSION,
