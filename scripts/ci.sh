@@ -18,6 +18,12 @@ need_version() { # tool, expected, actual-version-line
   fi
 }
 
+# `cargo metadata --offline --locked` (used by check-build-inputs.py) resolves every
+# platform in Cargo.lock, not just the host. Host-only clippy/build/test therefore
+# leave target-specific crates unfetched (e.g. bindgen via crabgrind / libcrux-secrets
+# on non-host targets) and the later --offline metadata step fails. Fetch the full
+# lockfile first; the check itself stays --offline --locked.
+step "fetch lockfile crates (all targets)"; cargo fetch --locked
 step "fmt";     cargo fmt --all -- --check
 step "clippy";  cargo clippy --workspace --all-targets --all-features -- -D warnings
 # The Windows-only FFI paths (DLL search hardening, share-locked NVRTC open, LoadLibraryExW) do not

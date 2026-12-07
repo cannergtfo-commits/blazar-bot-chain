@@ -3,11 +3,14 @@
 (HoS re-check 2843932: R4-M1, R4-M2, R4-L1). Run by scripts/ci.sh.
 
   check-build-inputs.py metadata
-      `cargo metadata --offline --locked`: the workspace members are exactly the
-      crates/*/Cargo.toml packages; every target's src_path is inside its package; every
-      path dependency is a workspace member under crates/; no git+ source anywhere; and in
-      the full resolve every package without a registry source is a workspace member (so
-      no path crate can come in through [patch], a Cargo config or anything else).
+      `cargo metadata --offline --locked` (no --filter-platform): the workspace members
+      are exactly the crates/*/Cargo.toml packages; every target's src_path is inside its
+      package; every path dependency is a workspace member under crates/; no git+ source
+      anywhere; and in the full resolve every package without a registry source is a
+      workspace member (so no path crate can come in through [patch], a Cargo config or
+      anything else). Because this resolve covers every lockfile platform, the crate
+      cache must already contain every locked crate: run `cargo fetch --locked` first
+      (scripts/ci.sh does this). The check itself stays --offline/--locked.
 
   check-build-inputs.py depinfo
       After the build: every file rustc read for a workspace target (its dep-info `.d`
@@ -54,6 +57,11 @@ def metadata(no_deps):
     r = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0:
         print(f"check-build-inputs: cargo metadata failed:\n{r.stderr}")
+        if "--offline" in r.stderr or "offline" in r.stderr:
+            print(
+                "hint: cargo metadata --offline --locked resolves all lockfile "
+                "platforms; run `cargo fetch --locked` (no --target) first."
+            )
         sys.exit(2)
     return json.loads(r.stdout)
 
