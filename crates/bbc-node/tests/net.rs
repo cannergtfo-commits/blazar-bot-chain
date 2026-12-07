@@ -175,3 +175,31 @@ async fn handshake_mismatch_is_rejected() {
     assert_eq!(peers(&a.node), 0);
     assert_eq!(peers(&c.node), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_handshakes_are_bounded_per_ip() {
+    let mut c = cfg(50);
+    c.limits.max_pending_handshakes_per_ip = 2;
+    let a = run(Node::new(c).unwrap());
+    let ep = endpoint("127.0.0.1:0".parse().unwrap(), Duration::from_secs(30)).unwrap();
+    // Two QUIC connections that never send a hello hold both slots.
+    let c1 = ep.connect(a.addr, SERVER_NAME).unwrap().await.unwrap();
+    let c2 = ep.connect(a.addr, SERVER_NAME).unwrap().await.unwrap();
+    let x = a.node.clone();
+    wait_for("two pending", 10, || {
+        x.net.lock().unwrap().pending_total == 2
+    })
+    .await;
+    // The third is refused before any TLS or identity work.
+    let third = ep.connect(a.addr, SERVER_NAME).unwrap().await;
+    assert!(third.is_err(), "third pending handshake was admitted");
+    assert_eq!(a.node.net.lock().unwrap().pending_total, 2);
+    // The handshake deadline frees the slots; an honest node then connects.
+    wait_for("slots freed", 20, || {
+        x.net.lock().unwrap().pending_total == 0
+    })
+    .await;
+    drop((c1, c2));
+    let b = run(node(51));
+    connect(&b, &a).await;
+}

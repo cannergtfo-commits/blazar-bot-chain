@@ -77,6 +77,7 @@ pub struct Node {
     pub net: Mutex<NetState>,
     templates: Mutex<VecDeque<(Hash32, Block)>>,
     hello_nonce: u64,
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 /// Startup errors.
@@ -165,6 +166,7 @@ impl Node {
             net: Mutex::new(net),
             templates: Mutex::new(VecDeque::new()),
             hello_nonce: random_u64(),
+            shutdown: tokio::sync::watch::channel(false).0,
             cfg,
         });
         {
@@ -172,6 +174,22 @@ impl Node {
             c.recover(&node.gate, unix_now());
         }
         Ok(node)
+    }
+
+    /// Stop networking: the accept and dial loops end and every peer connection closes.
+    /// (In-process devnets use this to "kill" a node; the binary exits instead.)
+    pub fn shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// A receiver that changes once `shutdown` is called.
+    pub fn shutdown_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// `true` once `shutdown` was called.
+    pub fn is_shut_down(&self) -> bool {
+        *self.shutdown.borrow()
     }
 
     /// Our hello for a handshake.

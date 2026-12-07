@@ -139,6 +139,11 @@ impl BanList {
         }
     }
 
+    /// Lift a node-id ban (admin; in-process devnets use it to heal a partition).
+    pub fn unban_id(&mut self, id: &NodeId) -> bool {
+        self.ids.remove(id).is_some()
+    }
+
     /// Is `ip` banned at `now`?
     pub fn ip_banned(&self, ip: &IpAddr, now: Instant) -> bool {
         self.ips.get(ip).is_some_and(|t| *t > now)

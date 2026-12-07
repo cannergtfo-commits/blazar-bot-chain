@@ -69,8 +69,13 @@ pub struct NetState {
     pub addrman: AddrMan,
     /// Blocks in flight: id -> (peer, since).
     pub blocks_in_flight: HashMap<Hash32, (u64, Instant)>,
-    /// Txs in flight: wtxid -> peer.
-    pub txs_in_flight: HashMap<Hash32, u64>,
+    /// Txs in flight: wtxid -> (peer, since). Expire after `tx_request_secs`, so a peer
+    /// that announces a tx and never serves it cannot block its relay (withholding).
+    pub txs_in_flight: HashMap<Hash32, (u64, Instant)>,
+    /// Inbound connections still in the handshake, by IP (bounded; see `PendingGuard`).
+    pub pending_inbound: HashMap<IpAddr, usize>,
+    /// Total inbound connections still in the handshake.
+    pub pending_total: usize,
     /// Addresses being dialed.
     pub dialing: HashSet<SocketAddr>,
     /// Peers banned so far (metrics/tests).
@@ -93,6 +98,8 @@ impl NetState {
             addrman,
             blocks_in_flight: HashMap::new(),
             txs_in_flight: HashMap::new(),
+            pending_inbound: HashMap::new(),
+            pending_total: 0,
             dialing: HashSet::new(),
             bans_issued: 0,
             handshakes_refused: 0,
@@ -167,27 +174,79 @@ pub fn start(node: Arc<Node>) -> Result<(SocketAddr, quinn::Endpoint), String> {
     Ok((addr, ep))
 }
 
+/// One inbound connection still in its handshake. Counted in `NetState::pending_*`
+/// from accept until the handshake ends (either way); dropping it releases the slot.
+pub struct PendingGuard {
+    node: Arc<Node>,
+    ip: IpAddr,
+}
+
+impl PendingGuard {
+    /// Take a pending-handshake slot for `ip`, or `None` when the total or per-IP cap is
+    /// reached (the connection is then refused before any crypto work).
+    fn take(node: &Arc<Node>, n: &mut NetState, ip: IpAddr) -> Option<PendingGuard> {
+        let l = &node.cfg.limits;
+        let per_ip = n.pending_inbound.get(&ip).copied().unwrap_or(0);
+        if n.pending_total >= l.max_pending_handshakes || per_ip >= l.max_pending_handshakes_per_ip
+        {
+            return None;
+        }
+        n.pending_total = n.pending_total.saturating_add(1);
+        n.pending_inbound.insert(ip, per_ip.saturating_add(1));
+        Some(PendingGuard {
+            node: node.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut n = lock(&self.node.net);
+        n.pending_total = n.pending_total.saturating_sub(1);
+        let left = n
+            .pending_inbound
+            .get(&self.ip)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        if left == 0 {
+            n.pending_inbound.remove(&self.ip);
+        } else {
+            n.pending_inbound.insert(self.ip, left);
+        }
+    }
+}
+
 async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
-    while let Some(inc) = ep.accept().await {
+    let mut stop = node.shutdown_signal();
+    loop {
+        let inc = tokio::select! {
+            i = ep.accept() => match i { Some(i) => i, None => return },
+            _ = stop.wait_for(|v| *v) => return,
+        };
         let remote = inc.remote_address();
         let ip = remote.ip();
         let now = Instant::now();
-        let admit = {
+        let guard = {
             let mut n = lock(&node.net);
-            if n.bans.ip_banned(&ip, now) {
-                false
+            if n.bans.ip_banned(&ip, now) || !admit_inbound(&node, &mut n, &ip) {
+                None
             } else {
-                admit_inbound(&node, &mut n, &ip)
+                PendingGuard::take(&node, &mut n, ip)
             }
         };
-        if !admit {
+        let Some(guard) = guard else {
             inc.refuse();
             continue;
-        }
+        };
         let node = node.clone();
         tokio::spawn(async move {
-            let Ok(conn) = inc.await else { return };
-            run_connection(node, conn, Role::Listener, remote, false).await;
+            let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, inc).await {
+                Ok(Ok(c)) => c,
+                _ => return,
+            };
+            run_connection(node, conn, Role::Listener, remote, false, Some(guard)).await;
         });
     }
 }
@@ -234,10 +293,19 @@ fn admit_inbound(node: &Node, n: &mut NetState, ip: &IpAddr) -> bool {
 
 async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
     let mut tick = tokio::time::interval(TICK);
+    let mut stop = node.shutdown_signal();
+    let mut ticks: u64 = 0;
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = stop.wait_for(|v| *v) => return,
+        }
+        ticks = ticks.wrapping_add(1);
         let targets: Vec<(SocketAddr, bool)> = {
             let mut n = lock(&node.net);
+            if ticks % 120 == 0 {
+                n.bans.expire(Instant::now());
+            }
             let connected: HashSet<SocketAddr> = n.peers.values().map(|p| p.addr).collect();
             let mut t: Vec<(SocketAddr, bool)> = node
                 .cfg
@@ -274,7 +342,7 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                 };
                 match conn {
                     Ok(Ok(conn)) => {
-                        run_connection(node.clone(), conn, Role::Dialer, addr, manual).await;
+                        run_connection(node.clone(), conn, Role::Dialer, addr, manual, None).await;
                     }
                     _ => {
                         lock(&node.net).addrman.mark_bad(&addr);
@@ -293,7 +361,9 @@ pub async fn dial(node: Arc<Node>, ep: &quinn::Endpoint, addr: SocketAddr) -> bo
     };
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, c).await {
         Ok(Ok(conn)) => {
-            tokio::spawn(async move { run_connection(node, conn, Role::Dialer, addr, true).await });
+            tokio::spawn(async move {
+                run_connection(node, conn, Role::Dialer, addr, true, None).await
+            });
             true
         }
         _ => false,
@@ -306,18 +376,20 @@ async fn run_connection(
     role: Role,
     addr: SocketAddr,
     manual: bool,
+    pending: Option<PendingGuard>,
 ) {
     let hello = node.hello();
-    let est =
-        match transport::handshake(&conn, role, &node.identity, &hello, HANDSHAKE_TIMEOUT).await {
-            Ok(e) => e,
-            Err(_) => {
-                let mut n = lock(&node.net);
-                n.handshakes_refused = n.handshakes_refused.saturating_add(1);
-                conn.close(1u32.into(), b"handshake");
-                return;
-            }
-        };
+    let hs = transport::handshake(&conn, role, &node.identity, &hello, HANDSHAKE_TIMEOUT).await;
+    drop(pending); // the handshake slot is free either way
+    let est = match hs {
+        Ok(e) => e,
+        Err(_) => {
+            let mut n = lock(&node.net);
+            n.handshakes_refused = n.handshakes_refused.saturating_add(1);
+            conn.close(1u32.into(), b"handshake");
+            return;
+        }
+    };
     let Established {
         node_id,
         hello: remote,
@@ -373,9 +445,11 @@ async fn run_connection(
         send(&tx, Message::GetAddr);
     }
     let mut peer = PeerLoop::new(&node, key, addr, tx);
+    let mut stop = node.shutdown_signal();
     tokio::select! {
         _ = peer.run(frecv) => {}
         _ = close.notified() => {}
+        _ = stop.wait_for(|v| *v) => {}
     }
     writer.abort();
     relay.abort();
@@ -383,7 +457,7 @@ async fn run_connection(
     let mut n = lock(&node.net);
     n.peers.remove(&key);
     n.blocks_in_flight.retain(|_, (p, _)| *p != key);
-    n.txs_in_flight.retain(|_, p| *p != key);
+    n.txs_in_flight.retain(|_, (p, _)| *p != key);
 }
 
 async fn writer_task(mut s: FramedSend, mut rx: mpsc::Receiver<Message>) {
@@ -430,6 +504,9 @@ struct PeerLoop {
     addr_bucket: TokenBucket,
     known_txs: VecDeque<Hash32>,
     known_set: HashSet<Hash32>,
+    /// Bodies this peer was asked for recently (bounded). A body that arrives after its
+    /// request timed out and moved elsewhere is still solicited, so it is not scored.
+    asked_blocks: VecDeque<Hash32>,
     got_addr: bool,
     last_getheaders: Instant,
 }
@@ -449,6 +526,7 @@ impl PeerLoop {
             addr_bucket: TokenBucket::new(2.0, 1.0 / 60.0, now),
             known_txs: VecDeque::new(),
             known_set: HashSet::new(),
+            asked_blocks: VecDeque::new(),
             got_addr: false,
             last_getheaders: now,
         }
@@ -517,6 +595,18 @@ impl PeerLoop {
                 n.blocks_in_flight.insert(*id, (self.key, now));
             }
         }
+        for id in &ids {
+            self.asked_blocks.push_back(*id);
+        }
+        let keep = self
+            .node
+            .cfg
+            .limits
+            .blocks_in_flight_per_peer
+            .saturating_mul(8);
+        while self.asked_blocks.len() > keep {
+            self.asked_blocks.pop_front();
+        }
         send(&self.tx, Message::GetBlocks(ids));
     }
 
@@ -526,6 +616,10 @@ impl PeerLoop {
         lock(&self.node.net)
             .blocks_in_flight
             .retain(|_, (_, t)| now.duration_since(*t) < BLOCK_STALL);
+        let tx_ttl = Duration::from_secs(self.node.cfg.limits.tx_request_secs);
+        lock(&self.node.net)
+            .txs_in_flight
+            .retain(|_, (_, t)| now.duration_since(*t) < tx_ttl);
         self.request_blocks();
         if now.duration_since(self.last_getheaders) > Duration::from_secs(10) {
             self.get_headers();
@@ -649,7 +743,7 @@ impl PeerLoop {
                             if !self.txs.try_take(1.0, now) {
                                 break;
                             }
-                            n.txs_in_flight.insert(id, self.key);
+                            n.txs_in_flight.insert(id, (self.key, now));
                             want.push(id);
                         }
                     }
@@ -696,7 +790,13 @@ impl PeerLoop {
                         _ => false,
                     }
                 };
-                if !requested {
+                // Late delivery of a request that timed out (and may have moved to
+                // another peer): solicited, so processed and not scored.
+                let late = !requested && self.asked_blocks.contains(&id);
+                if late {
+                    self.asked_blocks.retain(|x| *x != id);
+                }
+                if !requested && !late {
                     self.bad(Violation::Unrequested);
                     return true;
                 }
@@ -731,7 +831,7 @@ impl PeerLoop {
                 let requested = {
                     let mut n = lock(&node.net);
                     match n.txs_in_flight.get(&w) {
-                        Some(p) if *p == self.key => {
+                        Some((p, _)) if *p == self.key => {
                             n.txs_in_flight.remove(&w);
                             true
                         }
@@ -762,7 +862,10 @@ impl PeerLoop {
                             }
                         }
                         InvKind::Tx => {
-                            if n.txs_in_flight.get(&id) == Some(&self.key) {
+                            if n.txs_in_flight
+                                .get(&id)
+                                .is_some_and(|(p, _)| *p == self.key)
+                            {
                                 n.txs_in_flight.remove(&id);
                             }
                         }

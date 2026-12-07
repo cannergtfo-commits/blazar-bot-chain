@@ -56,6 +56,13 @@ pub struct Limits {
     pub snapshot_interval: u64,
     /// Max known-tx relay ids remembered per peer.
     pub peer_known_txs: usize,
+    /// Max inbound connections still in the QUIC/identity handshake (each costs an
+    /// ML-DSA verify and a sign), total.
+    pub max_pending_handshakes: usize,
+    /// Max pending inbound handshakes from one IP address.
+    pub max_pending_handshakes_per_ip: usize,
+    /// Seconds a `GetTxs` request may stay unanswered before another peer may be asked.
+    pub tx_request_secs: u64,
 }
 
 impl Default for Limits {
@@ -84,6 +91,9 @@ impl Default for Limits {
             work_templates: 64,
             snapshot_interval: 64,
             peer_known_txs: 20_000,
+            max_pending_handshakes: 64,
+            max_pending_handshakes_per_ip: 8,
+            tx_request_secs: 30,
         }
     }
 }
@@ -160,7 +170,9 @@ pub enum ConfigError {
 }
 
 fn range<T: PartialOrd>(v: T, lo: T, hi: T, what: &'static str) -> Result<(), ConfigError> {
-    if v < lo || v > hi {
+    // Written so that an unordered value (a NaN rate from TOML `nan`) is out of range:
+    // a NaN token-bucket rate would otherwise disable the limit.
+    if !(v >= lo && v <= hi) {
         return Err(ConfigError::Range(what));
     }
     Ok(())
@@ -230,6 +242,19 @@ impl NodeConfig {
         range(l.work_templates, 1, 10_000, "limits.work_templates")?;
         range(l.snapshot_interval, 1, 100_000, "limits.snapshot_interval")?;
         range(l.peer_known_txs, 16, 10_000_000, "limits.peer_known_txs")?;
+        range(
+            l.max_pending_handshakes,
+            1,
+            10_000,
+            "limits.max_pending_handshakes",
+        )?;
+        range(
+            l.max_pending_handshakes_per_ip,
+            1,
+            1_000,
+            "limits.max_pending_handshakes_per_ip",
+        )?;
+        range(l.tx_request_secs, 1, 3_600, "limits.tx_request_secs")?;
         if self.connect.len() > 64 || self.seeds.len() > 1_024 || self.genesis_alloc.len() > 10_000
         {
             return Err(ConfigError::Range("connect / seeds / genesis_alloc length"));
@@ -268,6 +293,19 @@ mod tests {
         ));
         assert!(matches!(
             NodeConfig::from_toml("[limits]\nheader_queue = 0"),
+            Err(ConfigError::Range(_))
+        ));
+        // NaN must not slip through the range check (it would disable a rate limit).
+        assert!(matches!(
+            NodeConfig::from_toml("[limits]\npeer_msgs_per_sec = nan"),
+            Err(ConfigError::Range(_))
+        ));
+        assert!(matches!(
+            NodeConfig::from_toml("[limits]\noffwindow_builds_global_per_hour = nan"),
+            Err(ConfigError::Range(_))
+        ));
+        assert!(matches!(
+            NodeConfig::from_toml("[limits]\nmax_pending_handshakes = 0"),
             Err(ConfigError::Range(_))
         ));
         assert!(matches!(
