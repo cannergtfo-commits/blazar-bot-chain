@@ -498,8 +498,14 @@ rpc_proxy_client_header = "x-forwarded-for"  # right-most entry keys the bucket
   key is the CDN edge:
 
 ```nginx
-# /64 aggregation: njs parses IPv6 (including compressed forms) and masks a
-# canonical /64. Copy scripts/bbc-proxy-client-key.njs next to the config.
+# load_module is main-context (top of nginx.conf), not inside http {}.
+# js_import / js_set belong in the http context.
+load_module modules/ngx_http_js_module.so;
+
+# /64 aggregation: njs parses IPv6 (including compressed and IPv4-compatible
+# ::a.b.c.d forms) and masks a canonical /64. Unparsable values share the
+# fallback key "unparsable" (never the raw string). Copy
+# scripts/bbc-proxy-client-key.njs next to the config.
 # (Reference implementation, tested in CI: scripts/bbc-proxy-client-key.py.)
 js_import bbc from /etc/nginx/bbc-proxy-client-key.njs;
 js_set $bbc_client bbc.key;
