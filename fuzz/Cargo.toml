@@ -30,6 +30,10 @@ bbc-miner = { path = "../crates/bbc-miner" }
 bbc-miner-gpu = { path = "../crates/bbc-miner-gpu" }
 bbc-gpu-ffi = { path = "../crates/bbc-gpu-ffi" }
 serde_json = "1"
+# Added by security review of wave2-node-ops (583fb6f) for snapshot_read / header_log / log_line.
+bbc-node = { path = "../crates/bbc-node" }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+sha3 = { version = "=0.12.0", default-features = false }
 
 [[bin]]
 name = "decode_tx"
@@ -174,5 +178,23 @@ doc = false
 [[bin]]
 name = "launch_throttle"
 path = "fuzz_targets/launch_throttle.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "snapshot_read"
+path = "fuzz_targets/snapshot_read.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "header_log"
+path = "fuzz_targets/header_log.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "log_line"
+path = "fuzz_targets/log_line.rs"
 test = false
 doc = false
