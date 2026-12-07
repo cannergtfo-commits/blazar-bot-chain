@@ -224,7 +224,11 @@ impl StateBackend for NodeBackend {
                 if c.tx(&txid).is_some() || c.mempool.get_by_txid(&txid).is_some() {
                     Ok(txid)
                 } else {
-                    Err(BackendError::Unavailable)
+                    // The same wtxid failed a permanent check recently (reject cache).
+                    Err(BackendError::Rejected(Rejection {
+                        reason: "RecentlyRejected".into(),
+                        detail: None,
+                    }))
                 }
             }
             Err(crate::chain::AdmitError::Invalid(te)) => {
@@ -240,7 +244,20 @@ impl StateBackend for NodeBackend {
                     "block_gas_limit": block_gas_limit,
                 })),
             })),
-            Err(crate::chain::AdmitError::Pool(_)) => Err(BackendError::Unavailable),
+            Err(crate::chain::AdmitError::Pool(bbc_mempool::PoolError::Duplicate)) => {
+                // Same body pending under another witness: idempotent.
+                let c = lock(&self.node.chain);
+                if c.mempool.get_by_txid(&txid).is_some() {
+                    Ok(txid)
+                } else {
+                    Err(BackendError::Rejected(pool_rejection(
+                        &bbc_mempool::PoolError::Duplicate,
+                    )))
+                }
+            }
+            Err(crate::chain::AdmitError::Pool(pe)) => {
+                Err(BackendError::Rejected(pool_rejection(&pe)))
+            }
         }
     }
 
@@ -292,5 +309,38 @@ impl StateBackend for NodeBackend {
 
     fn peers(&self) -> Vec<String> {
         crate::net::peer_list(&self.node)
+    }
+}
+
+/// Mempool policy refusals as stable RPC reasons (BUG-5). Only public policy goes into
+/// `detail` (the replacement bump); never pool sizes, other senders or fee levels.
+pub fn pool_rejection(e: &bbc_mempool::PoolError) -> Rejection {
+    use bbc_mempool::PoolError as P;
+    let (reason, detail) = match e {
+        P::ReplacementUnderpriced => (
+            "ReplacementUnderpriced",
+            Some(serde_json::json!({
+                "min_bump_percent": bbc_mempool::MIN_BUMP_PERCENT,
+                "hint": "a pending tx with this sender and nonce exists; raise max_fee_per_gas and max_priority_fee_per_gas by at least min_bump_percent to replace it",
+            })),
+        ),
+        P::SenderLimit => (
+            "SenderLimit",
+            Some(serde_json::json!({
+                "hint": "this sender has too many pending txs; wait for some to be mined",
+            })),
+        ),
+        P::PoolFull => (
+            "PoolFull",
+            Some(serde_json::json!({
+                "hint": "the mempool is full and this tx's fee rate is too low to enter; raise max_priority_fee_per_gas or retry later",
+            })),
+        ),
+        P::TooLarge => ("TooLargeForPool", None),
+        P::Duplicate => ("AlreadyPending", None),
+    };
+    Rejection {
+        reason: reason.into(),
+        detail,
     }
 }

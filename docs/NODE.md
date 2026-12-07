@@ -192,6 +192,25 @@ mined and would block the sender's later nonces until `valid_until`.
 `bbc_getTransaction` / `bbc_getReceipt` take) and is idempotent: resubmitting a pending or
 included tx answers the same txid and never includes it twice.
 
+Refusals are `TX_REJECTED` (-32010) with a stable `data.reason` and an optional
+`data.detail` that carries only public policy, never pool sizes, fee levels or other
+senders:
+
+| reason | meaning | detail |
+|---|---|---|
+| `ImmatureCoinbase` | max fee + value needs coinbase outputs that are not mature yet (SPEC §4.6) | `{locked, spendable_from_height}` (`null` = never with this balance) |
+| `ReplacementUnderpriced` | a tx with this sender and nonce is pending; the replacement bumps the fee rate by less than 10 % | `{min_bump_percent: 10, hint}` |
+| `SenderLimit` | the sender has too many pending txs (`limits.mempool_per_sender`) | `{hint}` |
+| `PoolFull` | the pool is full and the tx's fee rate does not out-bid enough cheaper entries | `{hint}` |
+| `TooLargeForPool` | the tx alone exceeds the pool's byte budget | none |
+| `RecentlyRejected` | the same wtxid failed a permanent check recently (reject cache) | none |
+| others | the runtime's tx checks (`BadNonce`, `FeeTooLow`, `InsufficientFunds`, ...) | per reason |
+
+After a reorg, pending txs of every account the reorg touched are re-run against the new
+tip; one that no longer passes (for example a spend of a coinbase that is immature on the
+new branch) is evicted with its higher-nonce successors (log line `mempool: evicted txs
+invalid after reorg`).
+
 ## Mining (getwork v2)
 
 `bbc_getWork` / `bbc_submitWork` follow `docs/MINING-RPC.md` v2 (T6): mandatory

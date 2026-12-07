@@ -273,7 +273,12 @@ fn move_native<S: StateWrite>(
         return Ok(());
     }
     let mut f = s.account(from);
-    f.balance = f.balance.checked_sub(Amount(amount)).ok_or(short)?;
+    // Immature coinbase outputs cannot be staked or moved (SPEC §4.6).
+    let locked = crate::maturity::locked_at(s, from, crate::maturity::current_height(s));
+    match f.balance.checked_sub(Amount(amount)) {
+        Some(b) if b.0 >= locked => f.balance = b,
+        _ => return Err(short),
+    }
     s.set_account(*from, f);
     let mut t = s.account(to);
     t.balance = t

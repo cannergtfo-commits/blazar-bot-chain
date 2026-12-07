@@ -92,6 +92,17 @@ pub fn rejection(e: &TxError) -> Rejection {
         TxError::FeeTooLow => ("FeeTooLow", None),
         TxError::GasLimitTooLow => ("GasLimitTooLow", None),
         TxError::InsufficientFunds => ("InsufficientFunds", None),
+        TxError::ImmatureCoinbase {
+            locked,
+            spendable_from,
+        } => (
+            "ImmatureCoinbase",
+            Some(json!({
+                "locked": locked.to_string(),
+                // null: never with the current balance.
+                "spendable_from_height": (*spendable_from != u64::MAX).then_some(*spendable_from),
+            })),
+        ),
         TxError::Overflow => ("Overflow", None),
         TxError::Unsupported => ("Unsupported", None),
         TxError::ReservedAddress => (
@@ -527,7 +538,13 @@ impl StateBackend for MockBackend {
             return Ok(txid);
         }
         if g.mempool.len() >= MEMPOOL_CAP {
-            return Err(BackendError::Unavailable);
+            // Same stable reason as the node's mempool (no pool internals).
+            return Err(BackendError::Rejected(Rejection {
+                reason: "PoolFull".to_string(),
+                detail: Some(json!({
+                    "hint": "the mempool is full and this tx's fee rate is too low to enter; raise max_priority_fee_per_gas or retry later",
+                })),
+            }));
         }
         // Admission = simulation against head state plus already-pending txs of the sender.
         let mut sandbox = g.state.clone();

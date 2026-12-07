@@ -397,6 +397,9 @@ fn apply_block_inner<S: StateWrite>(
             "vault delays differ from chain params",
         ));
     }
+    // (0b) coinbase outputs maturing at this height become spendable (SPEC §4.6).
+    crate::maturity::mature(j, env.height);
+
     // (1) parent pool state, validated against the pool account.
     let parent = load_pool(j)?;
     check_pool(j, &parent)?;
@@ -428,6 +431,14 @@ fn apply_block_inner<S: StateWrite>(
     // (4) pay outputs, move the release out of the pool, unclaimed tips to the vault.
     for (a, v) in coinbase {
         credit(j, *a, *v)?;
+        // Locked until block `height + coinbase_maturity` (SPEC §4.6).
+        if params.coinbase_maturity > 0 {
+            let unlock = env
+                .height
+                .checked_add(params.coinbase_maturity)
+                .ok_or(BlockError::Overflow)?;
+            crate::maturity::record(j, a, unlock, *v);
+        }
     }
     let pool_addr = miner_pool_address();
     let mut pool_acct = j.account(&pool_addr);

@@ -653,7 +653,16 @@ impl ChainManager {
         Some(st)
     }
 
-    fn disconnect_to(&mut self, height: u64, act: &mut Activation, back: &mut Vec<SignedTx>) {
+    /// Disconnect to `height`: block txs go to `back`, and every address whose balance or
+    /// coinbase-maturity ledger the disconnected blocks changed visibly (senders,
+    /// transfer recipients, coinbase recipients) to `touched`.
+    fn disconnect_to(
+        &mut self,
+        height: u64,
+        act: &mut Activation,
+        back: &mut Vec<SignedTx>,
+        touched: &mut BTreeSet<Address>,
+    ) {
         let Some(st) = self.state_at(height) else {
             return;
         };
@@ -662,7 +671,12 @@ impl ChainManager {
             if let Some(b) = self.store.get_block(&id) {
                 for t in &b.txs {
                     self.txs.remove(&t.body.txid());
+                    touched.insert(t.body.sender);
+                    if let bbc_types::Action::Transfer { to, .. } = &t.body.action {
+                        touched.insert(*to);
+                    }
                 }
+                touched.extend(b.coinbase.iter().map(|o| o.address));
                 back.extend(b.txs);
             }
             act.disconnected.push(id);
@@ -776,6 +790,7 @@ impl ChainManager {
         let (old_tip, old_height) = (self.tip_id(), self.tip_height());
         let mut act = Activation::default();
         let mut back = Vec::new();
+        let mut touched = BTreeSet::new();
         for _round in 0..8 {
             let fork = self.fork_with_best();
             // Candidate: furthest best-chain block above the fork with contiguous bodies.
@@ -799,7 +814,7 @@ impl ChainManager {
                 break;
             }
             if self.tip_height() > fork {
-                self.disconnect_to(fork, &mut act, &mut back);
+                self.disconnect_to(fork, &mut act, &mut back, &mut touched);
                 if self.tip_height() != fork {
                     break; // replay failed: keep what we have
                 }
@@ -818,6 +833,7 @@ impl ChainManager {
                 };
                 match self.execute(&b) {
                     Ok(r) => {
+                        touched.extend(b.coinbase.iter().map(|o| o.address));
                         self.after_connect(&b, r);
                         act.connected.push(id);
                     }
@@ -847,7 +863,60 @@ impl ChainManager {
         for t in back {
             let _ = self.admit(t);
         }
+        // Pending txs of the touched accounts may no longer be valid on the new branch
+        // (funds gone, or a coinbase they spend is immature again): evict them.
+        if !act.disconnected.is_empty() {
+            let evicted = self.revalidate_senders(&touched);
+            if evicted > 0 {
+                tracing::info!(evicted, "mempool: evicted txs invalid after reorg");
+            }
+        }
         act
+    }
+
+    /// Re-run the pending txs of `senders` (nonce order) against the active state at the
+    /// next height. The first failing tx of a sender and its higher-nonce successors are
+    /// evicted. Bounded by `max_per_sender` dry runs per sender. Returns the evictions.
+    pub fn revalidate_senders(&mut self, senders: &BTreeSet<Address>) -> usize {
+        let ts = self.tip_header().timestamp.saturating_add(1);
+        let Some(env) = self.next_env(ts, Address([0; 32])) else {
+            return 0;
+        };
+        let mut evicted = 0usize;
+        for s in senders {
+            let mut pending: Vec<SignedTx> =
+                self.mempool.sender_txs(s).into_iter().cloned().collect();
+            if pending.is_empty() {
+                continue;
+            }
+            pending.sort_by_key(|p| p.body.nonce);
+            let first_bad = {
+                let mut j = Journaled::new(&mut self.state);
+                let mark = j.checkpoint();
+                let mut bad = None;
+                for (i, p) in pending.iter().enumerate() {
+                    if let Err(e) = apply_tx(&mut j, &env, p) {
+                        tracing::debug!(
+                            txid = %p.body.txid().to_hex(),
+                            error = %e,
+                            "mempool: pending tx invalid after reorg"
+                        );
+                        bad = Some(i);
+                        break;
+                    }
+                }
+                j.rollback(mark);
+                bad
+            };
+            if let Some(i) = first_bad {
+                for p in pending.get(i..).unwrap_or_default() {
+                    if self.mempool.remove(&p.body.txid()).is_some() {
+                        evicted = evicted.saturating_add(1);
+                    }
+                }
+            }
+        }
+        evicted
     }
 
     /// Reorg lines (always) and tip / sync progress (at most one line per 10 s, or at
