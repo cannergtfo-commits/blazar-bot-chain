@@ -136,7 +136,8 @@ this (Bitcoin's headers-presync idea, simplified):
 * When the presynced work reaches `min_chain_work`, the same peer's headers are
   **redownloaded** through the normal storing path (PoW verified again), and every header
   at a committed height must carry the committed id (else: ban). A peer whose chain ends
-  below `min_chain_work` is disconnected and skipped for 10 minutes, not banned. A sync
+  below `min_chain_work` is disconnected and skipped for 10 minutes, not banned; so is one
+  whose headers stop connecting to what it already showed (no endless restarts). A sync
   peer without progress for 60 s loses the slot.
 * The max-reorg-depth rule is off while in IBD (only presync-proven headers are stored),
   on again afterwards.
