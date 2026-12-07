@@ -398,14 +398,40 @@ pub fn game(c: &mut Ctx) -> Outcome {
         let _ = tri!(call(c, w3, &g, "step", vec![dir]));
     }
     ensure!(hits == 3, "could not land 3 hits (last {last})");
-    // 4th hit defeats w4 and mints a trophy through native module 2
+    // 4th hit defeats w4 and mints a trophy through native module 2. Simulate it first to
+    // read the revert data (receipts on the node carry the status only).
+    let o = tri!(big_opts(c, w3, CALL_GAS));
+    let probe = tri!(c.sign(
+        w3,
+        &o,
+        Action::CallContract {
+            contract: g,
+            value: Amount(0),
+            entry: b"attack".to_vec(),
+            args: a4.0.to_vec(),
+        }
+    ));
+    let sim = tri!(c
+        .rpc(0)
+        .call("bbc_simulate", serde_json::json!([crate::wallet::hex_tx(&probe)])));
     let rc = tri!(call(c, w3, &g, "attack", a4.0.to_vec()));
     if rc["status"] == "success" {
         return Pass("game: join (once), step validation, 3 hits, defeat minted a trophy via native module 2".into());
     }
+    // NOT-IMPLEMENTED only for the expected cause: the SDK's revert for a failed native
+    // call, Error::Host(NATIVE_FAILED) = 0x1000 + 9, as 4 little-endian bytes.
+    let native_failed = hex::encode((0x1000u32 + 9).to_le_bytes());
+    ensure!(
+        rc["status"] == "reverted"
+            && sim["status"] == "reverted"
+            && sim["revert_data"] == native_failed.as_str(),
+        "defeating attack failed for another reason: receipt {}, simulation status {} revert_data {} (want reverted / {native_failed} = native call failed)",
+        rc["status"],
+        sim["status"],
+        sim["revert_data"]
+    );
     NotImpl(format!(
-        "game: join once, step validation and 3 attacks work; the defeating attack reverts ({}) because native module 2 (NFT/item MINT) is not implemented, so the kill is rolled back as designed",
-        rc["status"]
+        "game: join once, step validation and 3 attacks work; the defeating attack reverts with revert data {native_failed} (Error::Host(NATIVE_FAILED), checked via bbc_simulate) because native module 2 (NFT/item MINT) is not implemented, so the kill is rolled back as designed"
     ))
 }
 
@@ -621,14 +647,19 @@ pub fn contract_reads(c: &mut Ctx) -> Outcome {
     };
     let w1 = c.kv_wallet("w1");
     let a = tri!(Address::decode(&w1, Network::Regtest).map_err(|e| format!("{e:?}")));
-    let e = c.rpc(0).call_err(
+    let r = c.rpc(0).try_call(
         "bbc_call",
         serde_json::json!([tok, "balance_of", hex::encode(a.0)]),
     );
-    match e {
-        Ok(r) if r.code == codes::UNAVAILABLE => NotImpl("bbc_call (contract read: balance_of, owner_of, player …) answers `unavailable` on the node backend (NODE.md Deferred: contract calls in the node RPC backend). Token/NFT state is verified indirectly through success/revert receipts.".into()),
-        Ok(r) => crate::report::Fail(format!("bbc_call error {r}")),
-        Err(_) => Pass("bbc_call answered".into()),
+    match r {
+        Err(Ok(e)) if e.code == codes::UNAVAILABLE => NotImpl("bbc_call (contract read: balance_of, owner_of, player …) answers `unavailable` on the node backend (NODE.md Deferred: contract calls in the node RPC backend). Token/NFT state is verified indirectly through success/revert receipts.".into()),
+        Err(Ok(e)) => crate::report::Fail(format!("bbc_call error {e}")),
+        // HoS F7: a transport failure is a failure, never a pass.
+        Err(Err(t)) => crate::report::Fail(format!("bbc_call transport error: {t}")),
+        Ok(v) => Pass(format!(
+            "bbc_call answered: {}",
+            crate::http::trunc(&v.to_string())
+        )),
     }
 }
 

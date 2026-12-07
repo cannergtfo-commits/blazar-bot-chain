@@ -149,6 +149,12 @@ impl StateBackend for NodeBackend {
     fn account(&self, addr: &Address) -> AccountInfo {
         let c = lock(&self.node.chain);
         let a = c.state().account(addr);
+        let locked = bbc_runtime::maturity::locked_at(
+            c.state(),
+            addr,
+            c.tip_height().saturating_add(1),
+        )
+        .min(a.balance.0);
         AccountInfo {
             address: addr.encode(c.params().network),
             balance: a.balance.0.to_string(),
@@ -158,6 +164,8 @@ impl StateBackend for NodeBackend {
                 .saturating_add(u64::try_from(c.mempool.sender_len(addr)).unwrap_or(u64::MAX)),
             key_scheme: a.auth_key.as_ref().map(|(s, _)| *s),
             storage_deposit: a.storage_deposit.0.to_string(),
+            locked: locked.to_string(),
+            spendable: a.balance.0.saturating_sub(locked).to_string(),
         }
     }
 
@@ -186,6 +194,8 @@ impl StateBackend for NodeBackend {
                 height: env.height,
                 storage_deposit_needed: needed.to_string(),
                 error: None,
+                status: Some(bbc_rpc::mock::receipt_status(&rc.status).to_string()),
+                revert_data: bbc_rpc::mock::revert_data_hex(&rc.status),
                 state_diff: Vec::new(),
             },
             Err(e) => Simulation {
@@ -196,6 +206,8 @@ impl StateBackend for NodeBackend {
                 height: env.height,
                 storage_deposit_needed: "0".to_string(),
                 error: Some(rejection(&e)),
+                status: None,
+                revert_data: None,
                 state_diff: Vec::new(),
             },
         }
@@ -244,6 +256,15 @@ impl StateBackend for NodeBackend {
                     "block_gas_limit": block_gas_limit,
                 })),
             })),
+            Err(crate::chain::AdmitError::SenderPendingGas { max_pending_gas }) => {
+                Err(BackendError::Rejected(Rejection {
+                    reason: "SenderPendingGasLimit".into(),
+                    detail: Some(serde_json::json!({
+                        "max_pending_gas": max_pending_gas,
+                        "hint": "this sender's pending txs already reserve the most gas a sender may have pending; wait for some to be mined",
+                    })),
+                }))
+            }
             Err(crate::chain::AdmitError::Pool(bbc_mempool::PoolError::Duplicate)) => {
                 // Same body pending under another witness: idempotent.
                 let c = lock(&self.node.chain);

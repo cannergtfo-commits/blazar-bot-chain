@@ -221,6 +221,11 @@ impl Mempool {
             .collect()
     }
 
+    /// Every sender with at least one pending tx (ordered).
+    pub fn senders(&self) -> Vec<Address> {
+        self.sender_count.keys().copied().collect()
+    }
+
     /// Number of pending txs of `sender`.
     pub fn sender_len(&self, sender: &Address) -> usize {
         self.sender_count.get(sender).copied().unwrap_or(0)

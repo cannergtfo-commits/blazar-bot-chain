@@ -385,12 +385,18 @@ mod node {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Reorg re-validation dry-runs every pending tx of every touched sender, in full,
-    /// under the chain lock, with no gas or time budget: the cost per reorg is
-    /// Σ_touched pending × gas_limit (≤ 64 × block_gas_limit per sender; a block can
-    /// touch up to 1,024 coinbase recipients + every sender/recipient of its txs).
+    /// F1 (flipped by e2e-r2): reorg re-validation no longer executes anything. It
+    /// re-checks only the nonce chain and `balance - locked ≥ Σ max_cost` per sender,
+    /// and Σ pending `gas_limit` per sender is capped at
+    /// `MAX_PENDING_GAS_BLOCKS × block_gas_limit` at admission, so a sender can't stack
+    /// up 64 × 30 M gas of work.
+    ///
+    /// Proof of "no execution": a pending tx whose signature no longer verifies (inserted
+    /// straight into the pool) survives re-validation. A dry run would reject it
+    /// (`apply_tx` checks the witness); the arithmetic check never looks at it.
     #[tokio::test]
     async fn finding_reorg_revalidation_has_no_gas_budget() {
+        use bbc_node::chain::{AdmitError, MAX_PENDING_GAS_BLOCKS};
         let a = nuser(1);
         let x = Node::new(cfg(91, None)).unwrap();
         let burner = wat::parse_str(
@@ -408,22 +414,25 @@ mod node {
                 salt: [1; 32],
             },
         );
-        let c_addr = {
+        let (c_addr, block_gas) = {
             let c = x.chain.lock().unwrap();
             let mut st = c.state().clone();
             let ts = c.tip_header().timestamp + 1;
             let env = next_env(&st, c.params(), c.genesis_id(), ts, Address([0; 32])).unwrap();
-            apply_tx(&mut st, &env, &d)
-                .unwrap()
-                .contract_address
-                .unwrap()
+            (
+                apply_tx(&mut st, &env, &d)
+                    .unwrap()
+                    .contract_address
+                    .unwrap(),
+                c.params().block_gas_limit,
+            )
         };
         x.submit_tx(d, None).unwrap();
         mine(&x, 1, Address([3; 32])).await;
-        const K: u64 = 32;
+        let cap = block_gas * MAX_PENDING_GAS_BLOCKS;
         const G: u64 = 1_000_000;
-        for n in 1..=K {
-            let t = signed(
+        let burn = |n: u64| {
+            signed(
                 &x,
                 &a,
                 n,
@@ -434,31 +443,53 @@ mod node {
                     entry: b"burn".to_vec(),
                     args: vec![],
                 },
-            );
-            x.submit_tx(t, None)
+            )
+        };
+        // Fill the sender's pending gas budget exactly (per-sender count limit 64 > cap / G).
+        let k = cap / G;
+        assert!(k < 64);
+        for n in 1..=k {
+            x.submit_tx(burn(n), None)
                 .expect("an out-of-gas call is a valid, fee-paying tx");
+        }
+        match x.submit_tx(burn(k + 1), None) {
+            Err(AdmitError::SenderPendingGas { max_pending_gas }) => {
+                assert_eq!(max_pending_gas, cap)
+            }
+            other => panic!("pending gas above the cap admitted: {other:?}"),
+        }
+        // A pending tx with a broken witness (straight into the pool, bypassing admission).
+        let mut broken = burn(k + 1);
+        {
+            let mut c = x.chain.lock().unwrap();
+            let victim = c
+                .mempool
+                .sender_txs(&a.addr)
+                .into_iter()
+                .find(|t| t.body.nonce == k)
+                .cloned()
+                .unwrap();
+            c.mempool.remove(&victim.body.txid());
+            broken.body = victim.body.clone();
+            broken.witness.signature[0] ^= 1;
+            c.mempool.insert(broken.clone()).unwrap();
         }
         let senders: BTreeSet<Address> = [a.addr].into();
         let t0 = Instant::now();
         let evicted = x.chain.lock().unwrap().revalidate_senders(&senders);
         let dt = t0.elapsed();
-        assert_eq!(evicted, 0);
+        assert_eq!(evicted, 0, "nothing changed for the sender: nothing evicted");
         assert_eq!(
             x.chain.lock().unwrap().mempool.sender_txs(&a.addr).len(),
-            K as usize,
-            "all pending calls were dry-run to completion (no cap, no budget)"
+            k as usize,
+            "no dry run: the broken-witness tx was not executed or verified"
         );
-        let gas = (K * G) as f64;
-        let rate = gas / dt.as_secs_f64().max(1e-9);
-        let per_sender_worst = 64.0 * 30_000_000.0 / rate;
         eprintln!(
-            "revalidate: {K} pending × {G} gas = {gas:.0} gas in {:.3} s ({:.0} gas/s); \
-             worst per touched sender (64 × 30M) ≈ {per_sender_worst:.1} s; × 1,024 coinbase \
-             recipients ≈ {:.0} s under the chain lock",
-            dt.as_secs_f64(),
-            rate,
-            per_sender_worst * 1024.0
+            "revalidate: {k} pending × {G} gas re-checked in {:.6} s (arithmetic only)",
+            dt.as_secs_f64()
         );
+        // Eviction on a real reorg: bbc-node tests/maturity.rs (re-immature coinbase,
+        // contract-credited funds gone).
     }
 
     /// BUG-2: resubmitting the same signed tx is idempotent (same txid, no state change),
