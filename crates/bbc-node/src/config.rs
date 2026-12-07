@@ -214,6 +214,10 @@ pub struct NodeConfig {
     /// Gas cap for one `bbc_call` view call (review W3-C). It runs under the chain lock,
     /// so it is kept well below the block gas limit. Default 5,000,000; 100,000..=30,000,000.
     pub rpc_call_gas_cap: u64,
+    /// Max `gas_limit` of a tx that `bbc_simulate` / `bbc_estimateFee` will dry-run
+    /// (review R2-4); larger ones are refused (`GasAboveSimulateCap`). It runs under the
+    /// chain lock. Default 5,000,000; 100,000..=30,000,000.
+    pub rpc_simulate_gas_cap: u64,
     /// Expose the MCP write tool (relay an already-signed tx). Default off; requires
     /// `rpc_allow_writes` too.
     pub mcp_allow_writes: bool,
@@ -259,6 +263,7 @@ impl Default for NodeConfig {
             rpc_peer_list: false,
             mcp_bind: None,
             rpc_call_gas_cap: 5_000_000,
+            rpc_simulate_gas_cap: 5_000_000,
             mcp_allow_writes: false,
             log: crate::logging::LogConfig::default(),
             connect: Vec::new(),
@@ -289,6 +294,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("rpc_peer_list", &self.rpc_peer_list)
             .field("mcp_bind", &self.mcp_bind)
             .field("rpc_call_gas_cap", &self.rpc_call_gas_cap)
+            .field("rpc_simulate_gas_cap", &self.rpc_simulate_gas_cap)
             .field("mcp_allow_writes", &self.mcp_allow_writes)
             .field("log", &self.log)
             .field("connect", &self.connect)
@@ -503,6 +509,12 @@ impl NodeConfig {
             100_000,
             30_000_000,
             "rpc_call_gas_cap",
+        )?;
+        range(
+            self.rpc_simulate_gas_cap,
+            100_000,
+            30_000_000,
+            "rpc_simulate_gas_cap",
         )?;
         if self.mcp_bind.is_some_and(|a| !a.ip().is_loopback()) {
             return Err(ConfigError::Range("mcp_bind must be a loopback address"));

@@ -178,10 +178,12 @@ overturn any of these before launch.
   `revoke_leaves_session_made_offers_and_approvals_live`.
 
 ### W3-13 bbc_simulate gas cap (review d1a1606 R2-4)
-* `rpc_simulate_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps the gas a
-  `bbc_simulate` / `bbc_estimateFee` dry run may use, same style as `rpc_call_gas_cap`.
-  A tx whose `gas_limit` is above the cap is simulated with the cap; if it runs out of
-  gas the result is `out_of_gas` (the real tx may still succeed with more gas).
+* `rpc_simulate_gas_cap` (default 5,000,000, range 100,000-30,000,000), same style as
+  `rpc_call_gas_cap`. The dry run holds the chain lock. The tx is signed, so its gas
+  can't be clamped: a tx with `gas_limit` above the cap is **refused**, not simulated
+  (`ok: false`, reason `GasAboveSimulateCap`, detail with both numbers). The same applies
+  to the simulation inside `bbc_estimateFee` (its `storage_deposit_needed` is then "0",
+  as for any failed simulation). Admission and block building are unaffected.
 
 ### W3-11 bbc_call gas cap (review W3-C)
 * `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,

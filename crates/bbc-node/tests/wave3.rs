@@ -531,3 +531,52 @@ async fn view_call_gas_is_capped_by_config() {
         .clone();
     assert!(r["gas_used"].as_u64().unwrap() <= 100_000, "{r}");
 }
+
+/// Review R2-4: `bbc_simulate` refuses (does not run) a tx whose gas limit is above
+/// `rpc_simulate_gas_cap` (default 5M); at or below the cap it simulates as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simulate_gas_is_capped_by_config() {
+    assert_eq!(NodeConfig::default().rpc_simulate_gas_cap, 5_000_000);
+    for bad in [0, 99_999, 30_000_001] {
+        let c = NodeConfig {
+            rpc_simulate_gas_cap: bad,
+            ..cfg(66)
+        };
+        assert!(c.validate().is_err(), "{bad}");
+    }
+    let n = Node::new(NodeConfig {
+        rpc_simulate_gas_cap: 1_000_000,
+        ..cfg(66)
+    })
+    .unwrap();
+    mine(&n, 2, 1).await;
+    let a = api(&n);
+    let sim = |t: &bbc_types::SignedTx| {
+        call(
+            &a,
+            "bbc_simulate",
+            json!([hex::encode(
+                bbc_types::encode::Canonical::to_canonical_bytes(t)
+            )]),
+        )["result"]
+            .clone()
+    };
+    // `transfer` uses gas_limit 1M (= cap): simulated.
+    let ok = sim(&transfer(&n, &user(1), 0, user(2).addr, 1));
+    assert_ne!(ok["error"]["reason"], "GasAboveSimulateCap", "{ok}");
+    // `signed` uses gas_limit 5M (> cap): refused before running.
+    let big = signed(
+        &n,
+        &user(1),
+        0,
+        Action::Transfer {
+            to: user(2).addr,
+            amount: Amount(1),
+        },
+    );
+    let r = sim(&big);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["reason"], "GasAboveSimulateCap", "{r}");
+    assert_eq!(r["error"]["detail"]["rpc_simulate_gas_cap"], 1_000_000);
+    assert_eq!(r["gas_used"], 0);
+}

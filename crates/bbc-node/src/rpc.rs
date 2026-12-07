@@ -274,6 +274,27 @@ impl StateBackend for NodeBackend {
 
     fn simulate(&self, tx: &SignedTx) -> Simulation {
         let mut c = lock(&self.node.chain);
+        // Review R2-4: the dry run holds the chain lock, so its gas is capped well below
+        // the block gas limit. The tx is signed, so it is refused rather than clamped.
+        let cap = self.node.cfg.rpc_simulate_gas_cap;
+        if tx.body.gas_limit > cap {
+            return Simulation {
+                ok: false,
+                txid: tx.body.txid().to_hex(),
+                gas_used: 0,
+                fees: TxFees::zero(c.params().network),
+                height: c.tip_header().height.saturating_add(1),
+                storage_deposit_needed: "0".to_string(),
+                error: Some(Rejection {
+                    reason: "GasAboveSimulateCap".to_string(),
+                    detail: Some(serde_json::json!({
+                        "gas_limit": tx.body.gas_limit,
+                        "rpc_simulate_gas_cap": cap,
+                    })),
+                }),
+                state_diff: Vec::new(),
+            };
+        }
         let (env, r, needed) = c.simulate(tx);
         let txid = tx.body.txid().to_hex();
         match r {
