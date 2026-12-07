@@ -375,9 +375,17 @@ impl AppState {
         if self.trust_loopback && forwarded(headers) {
             self.note_proxy_on_trusted();
         }
-        if !self.trust_loopback && !headers.contains_key(self.proxy_client_header.as_str()) {
-            self.note_missing_proxy_header();
-        }
+        let forwarded_ip = if self.trust_loopback {
+            None
+        } else {
+            let ip = forwarded_client(headers, &self.proxy_client_header);
+            if ip.is_none() {
+                // Missing, present-but-empty, or unparsable: shared peer bucket (E4-e)
+                // and a rate-limited WARN (E4-f).
+                self.note_missing_proxy_header();
+            }
+            ip
+        };
         let proxied = peer.ip().is_loopback() && (forwarded(headers) || !self.trust_loopback);
         let (lim, mining, key) = match &self.mining_limiter {
             Some(m) if local && mining_only => (m, true, peer.ip()),
@@ -388,7 +396,7 @@ impl AppState {
                 let key = if self.trust_loopback {
                     peer.ip()
                 } else {
-                    forwarded_client(headers, &self.proxy_client_header).unwrap_or(peer.ip())
+                    forwarded_ip.unwrap_or(peer.ip())
                 };
                 (&self.proxied_limiter, false, key)
             }
@@ -448,9 +456,9 @@ impl AppState {
     }
 
     /// Rate-limited WARN (first time, then at most once per 10 s) when a proxied
-    /// listener receives a request with no configured `rpc_proxy_client_header`.
-    /// Those requests share one bucket (the TCP peer); without a warning that
-    /// collapse was silent (HoS E4-f).
+    /// listener receives a request with a missing, empty, or unparsable
+    /// `rpc_proxy_client_header`. Those requests share one bucket (the TCP peer)
+    /// (HoS E4-f / E4-e).
     fn note_missing_proxy_header(&self) {
         let mut g = self
             .missing_proxy_header

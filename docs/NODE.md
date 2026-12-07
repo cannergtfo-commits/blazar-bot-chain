@@ -423,17 +423,20 @@ client can starve that shared bucket, not anyone else's. IPv6 keys are always gr
 by /64 (crowded-table /48 coarsening was dropped, HoS E4-c: it made honest users in
 one /48 share a bucket, and a /64→/48 flip handed a drained client a fresh one).
 The client table is capped at `rpc_limits.max_clients` (default 65,536; do not lower
-it). Idle (fully refilled) buckets are pruned at most once per 100 ms; refill never
-updates the per-entry `seen` timestamp, which only a real `check` writes (HoS E4-a).
-Live keys are not evicted. A new key on a full, non-prunable table is charged to one
-shared overflow bucket (O(1), fail-closed; HoS E4-b). That key is only as good as the
+it). Idle (fully refilled) buckets are pruned at most once per 100 ms. Live keys are
+not evicted (HoS E4-a). A new key on a full, non-prunable table is charged to one
+shared overflow bucket (O(1), fail-closed; HoS E4-b): all newcomers then share one
+`burst + rate·T` budget, which an attacker who can hold the table full can drain
+(HoS E5-b). Lowering `max_clients` voids the global-cap guarantee (at 16 slots a
+200 r/s cap can hold the table full and monopolize overflow; at the default 65,536
+the same cap keeps only about 1,000 live keys). That key is only as good as the
 proxy: it **must append** the configured header itself (right-most `X-Forwarded-For`
 by default). **Per-client and global request limits in the proxy are a MUST** (see
 "Public RPC"). A `trust_loopback` listener that receives a forwarding header logs a
 rate-limited WARN (first time, then at most once per 10 s): set
 `rpc_trust_loopback = false` and use `rpc_operator_bind` (HoS E3-a). A proxied
-listener that never sees the configured header logs a similar WARN (HoS E4-f);
-those requests all share the peer bucket.
+listener that sees a missing, empty, or unparsable configured header logs a similar
+WARN (HoS E4-f); those requests all share the peer bucket (E4-e).
 
 Tests: `tests/adversarial/tests/e2e_r2_review.rs` (`proxied_listener_is_fail_closed_even_through_a_hop_by_hop_proxy`,
 `proxied_callers_have_their_own_rate_buckets`, `other_proxy_headers_are_never_local`,
@@ -458,7 +461,7 @@ Read-only, in proxied-listener mode, behind an HTTP reverse proxy on the node's 
 The proxy **must** append the right-most `X-Forwarded-For` (or set the header named by
 `rpc_proxy_client_header`), **must** enforce per-client **and** global request limits
 (about 200 r/s globally), and `rpc_limits.max_clients` must stay at the default 65,536
-(do not lower it).
+(do not lower it: lowering it voids the global-cap guarantee, HoS E5-b).
 
 ```toml
 rpc_bind = "127.0.0.1:8645"           # the proxy's upstream
@@ -479,19 +482,27 @@ rpc_proxy_client_header = "x-forwarded-for"  # right-most entry keys the bucket
 * **Per-client and global request limits in the proxy are a MUST.** The node has no
   global proxied budget, so N clients get N × the per-client allowance; a global cap
   (about 200 r/s) is the real bound on aggregate load and keeps the table-full path
-  out of reach. Do not lower `rpc_limits.max_clients` (config minimum 16 is for tests;
-  the default 65,536 is the public-RPC setting). The node's table is a backstop, not
-  a substitute. Example (nginx). `$binary_remote_addr` keys IPv6 per /128, so a /64
-  owner would get 2^64 proxy buckets; use a `map` for IPv6 /64 aggregation, return
-  429 rather than nginx's default 503, and (if this nginx is itself behind a CDN)
-  set `real_ip_header` / `set_real_ip_from` first or the key is the CDN edge:
+  (and overflow monopolization, HoS E5-b) out of reach at the default table size.
+  Do not lower `rpc_limits.max_clients` (config minimum 16 is for tests; the default
+  65,536 is the public-RPC setting). **Lowering `max_clients` voids the global-cap
+  guarantee**: at 16 slots, 200 r/s can hold the table full of live keys and drain
+  the shared overflow bucket so honest newcomers get nothing. The node's table is a
+  backstop, not a substitute. Example (nginx). `$binary_remote_addr` keys IPv6 per
+  /128, so a /64 owner would get 2^64 proxy buckets. Do not regex `$remote_addr`
+  for /64 aggregation: nginx compresses the longest zero run with `::`, and a
+  four-group map misses `2001:db8::1`, `2001:db8:1::2`, and similar (HoS E5-a).
+  Use njs (or the same logic in `scripts/bbc-proxy-client-key.py`, which CI
+  evaluates against those compressed addresses) to parse the address and mask a
+  canonical /64. Return 429 rather than nginx's default 503, and (if this nginx
+  is itself behind a CDN) set `real_ip_header` / `set_real_ip_from` first or the
+  key is the CDN edge:
 
 ```nginx
-# /64 aggregation for IPv6; IPv4 uses the full address.
-map $remote_addr $bbc_client {
-    "~*^((?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}):" $1;
-    default                                           $binary_remote_addr;
-}
+# /64 aggregation: njs parses IPv6 (including compressed forms) and masks a
+# canonical /64. Copy scripts/bbc-proxy-client-key.njs next to the config.
+# (Reference implementation, tested in CI: scripts/bbc-proxy-client-key.py.)
+js_import bbc from /etc/nginx/bbc-proxy-client-key.njs;
+js_set $bbc_client bbc.key;
 limit_req_zone $bbc_client zone=bbc_per_client:10m rate=10r/s;
 limit_req_zone $server_name zone=bbc_global:1m rate=200r/s;
 limit_req_status 429;
@@ -516,7 +527,8 @@ server {
 * Never proxy `rpc_operator_bind` or `/mcp` (see "MCP"). Without proxied-listener mode,
   do not put any proxy in front of the RPC listener (N3, BUG-6). A trust-loopback
   listener that sees forwarding headers logs a rate-limited WARN (HoS E3-a). A proxied
-  listener that never sees the configured header logs a rate-limited WARN (HoS E4-f).
+  listener that sees a missing, empty, or unparsable configured header logs a
+  rate-limited WARN (HoS E4-f).
 * The `Host` check (DNS-rebinding guard) still applies: the proxy must send `Host:
   127.0.0.1` / `localhost` upstream (nginx's default for `proxy_pass http://127.0.0.1:…`).
 

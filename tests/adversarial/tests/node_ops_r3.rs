@@ -176,9 +176,15 @@ async fn finding_inv_spam_buys_unmetered_headers_bytes() {
             est.send.send(&Message::Headers(headers.clone())).await;
         }
     }
-    eprintln!("R1-a: {asks} GetHeaders for {rounds} one-id Invs in {:.1} s", t0.elapsed().as_secs_f64());
+    eprintln!(
+        "R1-a: {asks} GetHeaders for {rounds} one-id Invs in {:.1} s",
+        t0.elapsed().as_secs_f64()
+    );
     assert!(asks >= 1, "the first Inv is answered");
-    assert!(asks <= 5, "GetHeaders is rate-limited per peer: {asks} for {rounds} Invs");
+    assert!(
+        asks <= 5,
+        "GetHeaders is rate-limited per peer: {asks} for {rounds} Invs"
+    );
     let s = a.net.lock().unwrap();
     assert_eq!((s.bans_issued, s.overrun_disconnects), (0, 0));
     drop(s);
@@ -210,7 +216,11 @@ async fn tx_request_window_is_bounded_by_the_tx_bucket() {
         .await;
     let mut asked = 0usize;
     let t0 = Instant::now();
-    while let Some(m) = recv(&mut est, 700).await {
+    // First GetTxs can take more than 700 ms under load (CI flake: asked == 0).
+    // After the first message, keep a 700 ms idle drain (HoS review-cc59926).
+    let mut first = true;
+    while let Some(m) = recv(&mut est, if first { 5_000 } else { 700 }).await {
+        first = false;
         if let Message::GetTxs(v) = m {
             asked += v.len();
         }
@@ -485,7 +495,10 @@ async fn finding_dual_stack_overrun_locks_out_other_ipv4_peers() {
         eprintln!("kernel reports native IPv4: not affected on this host");
         return;
     }
-    assert!(ok, "R2-a fixed: an unrelated IPv4 peer is admitted during the cool-down");
+    assert!(
+        ok,
+        "R2-a fixed: an unrelated IPv4 peer is admitted during the cool-down"
+    );
     a.shutdown();
 }
 

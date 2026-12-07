@@ -7,10 +7,9 @@
 //!   fresh one. The safer bound is a shared overflow bucket for *new* keys when the
 //!   table is full (E4-b), plus per-client **and global** limits in the proxy.
 //! * The client map is capped. Idle (fully refilled) buckets are pruned at most once
-//!   per [`PRUNE_INTERVAL`]. Live keys are not evicted: a separate [`Bucket::seen`]
-//!   timestamp is written only by [`RateLimiter::check_at`], and refill/prune never
-//!   touch it (E4-a). A new key on a full, non-prunable table is charged to one
-//!   shared overflow bucket (O(1), fail-closed; E4-b).
+//!   per [`PRUNE_INTERVAL`]. Live keys are not evicted (HoS E4-a). A new key on a
+//!   full, non-prunable table is charged to one shared overflow bucket (O(1),
+//!   fail-closed; E4-b).
 //! * The clock is injected so tests are deterministic.
 
 use std::collections::HashMap;
@@ -48,11 +47,6 @@ struct Bucket {
     milli: u64,
     /// Refill clock; written by [`RateLimiter::refill`] only.
     last: Instant,
-    /// Last [`RateLimiter::check_at`] that used this bucket. Refill and prune must
-    /// not write this (HoS E4-a): a usage timestamp that prune refreshed made
-    /// every entry look equally recent, so "LRU" evicted an arbitrary (sometimes
-    /// hot) key and handed it a fresh bucket.
-    seen: Instant,
 }
 
 impl Bucket {
@@ -60,7 +54,6 @@ impl Bucket {
         Bucket {
             milli: cap,
             last: now,
-            seen: now,
         }
     }
 }
@@ -111,7 +104,7 @@ impl RateLimiter {
         u64::from(self.cfg.burst).saturating_mul(1000)
     }
 
-    /// Refill tokens from `last` to `now`. Does **not** write `seen`.
+    /// Refill tokens from `last` to `now`.
     fn refill(&self, b: &mut Bucket, now: Instant) {
         let elapsed = now.saturating_duration_since(b.last);
         let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -139,7 +132,6 @@ impl RateLimiter {
 
     fn spend(&self, b: &mut Bucket, cost: u32, now: Instant) -> Result<(), Duration> {
         self.refill(b, now);
-        b.seen = now;
         let need = u64::from(cost).saturating_mul(1000);
         if need > self.cap() {
             return Err(Duration::from_secs(60));
@@ -272,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_does_not_refresh_seen_and_live_keys_are_not_evicted() {
+    fn live_keys_are_not_evicted_on_a_full_table() {
         let l = RateLimiter::new(RateConfig {
             burst: 10,
             per_sec: 5,

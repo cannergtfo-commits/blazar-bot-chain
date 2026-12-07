@@ -1,6 +1,5 @@
-//! Review of e2e-r5 @ cc59926 (E4-a true-seen / no live eviction, E4-b overflow +
-//! 100 ms prune, E4-c no /48, E4-d nginx map, E4-e/f). Defense-in-depth only: no
-//! exploit payloads. `finding_*` tests pass while the residual gap exists.
+//! Review of e2e-r5 @ cc59926, flipped after r6 (E5-a canonical /64 key, E5-b
+//! docs). Defense-in-depth only: no exploit payloads. `finding_*` names kept.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -102,58 +101,65 @@ fn nginx_remote_addr(ip: IpAddr) -> String {
     }
 }
 
-/// The shipped NODE.md map: first regex capture or (IPv4) the default branch.
-fn shipped_map_key(remote_addr: &str) -> Result<String, String> {
-    // ~*^((?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}):
-    let b = remote_addr.as_bytes();
-    let mut i = 0usize;
-    let mut groups = 0u8;
-    let start_grp = 0usize;
-    while i < b.len() {
-        let grp = i;
-        let mut n = 0;
-        while i < b.len() && n < 4 && b[i].is_ascii_hexdigit() {
-            i += 1;
-            n += 1;
-        }
-        if n == 0 || i >= b.len() || b[i] != b':' {
-            break;
-        }
-        i += 1; // consume colon
-        groups += 1;
-        if groups == 4 {
-            return Ok(remote_addr[start_grp..grp].to_string() + &remote_addr[grp..i - 1]);
-        }
-        let _ = start_grp;
-    }
-    Err(remote_addr.to_string())
-}
-
 fn ipv6(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
-/// FINDING E5-a (LOW, docs): the published nginx `map` leaves IPv4 on
-/// `$binary_remote_addr` (correct) but the IPv6 regex only matches addresses
-/// whose nginx-compressed `$remote_addr` has four hex groups before a colon.
-/// `ngx_inet6_ntop` compresses the longest zero run with `::`, so addresses
-/// like `2001:db8::1` or `2001:db8:1::2` fall through to `$binary_remote_addr`
-/// (/128) — the E4-d gap the map was meant to close. Two addresses in the
-/// same /64 can also hash to different keys (one compressed, one not).
+/// Canonical proxy key (same rules as `scripts/bbc-proxy-client-key.py`).
+fn proxy_client_key(remote_addr: &str) -> String {
+    let s = remote_addr.trim().trim_matches(['[', ']']);
+    let s = s.split('%').next().unwrap_or(s);
+    match s.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v)) => v.to_string(),
+        Ok(IpAddr::V6(v)) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            let o = v.octets();
+            format!(
+                "{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}",
+                o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]
+            )
+        }
+        Err(e) => panic!("parse {remote_addr:?}: {e}"),
+    }
+}
+
+fn script_client_key(remote_addr: &str) -> String {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/bbc-proxy-client-key.py");
+    let out = std::process::Command::new("python3")
+        .arg(&script)
+        .arg(remote_addr)
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e}", script.display()));
+    assert!(
+        out.status.success(),
+        "script failed on {remote_addr}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// HoS E5-a: the proxy key must parse a canonical IPv6 /64, including forms
+/// `ngx_inet6_ntop` compresses with `::` (`2001:db8::1`, `2001:db8:1::2`, …).
+/// CI evaluates `scripts/bbc-proxy-client-key.py` (the documented reference);
+/// nginx njs may not be installed, so the equivalent logic is what is tested.
 #[test]
 fn finding_nginx_64_map_misses_compressed_ipv6() {
     let doc = include_str!("../../../docs/NODE.md");
     let sec = &doc[doc.find("## Public RPC").expect("Public RPC section")..];
     assert!(
-        sec.contains("~*^((?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}):"),
-        "test must track the shipped regex"
+        sec.contains("bbc-proxy-client-key") && sec.contains("js_set $bbc_client"),
+        "Public RPC must document njs / the reference script"
     );
     assert!(
-        sec.contains("default") && sec.contains("$binary_remote_addr"),
-        "IPv4 default branch"
+        !sec.contains("~*^((?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}):"),
+        "the four-group regex must not remain as the live map"
     );
+    assert!(sec.contains("/64 aggregation"));
 
-    // IPv4 is never captured by the regex, so the default branch keeps a per-address key.
+    // IPv4 stays a per-address key (the script and the in-tree function agree).
     for a in [
         "192.0.2.1",
         "10.0.0.1",
@@ -161,65 +167,55 @@ fn finding_nginx_64_map_misses_compressed_ipv6() {
         "0.0.0.0",
         "127.0.0.1",
     ] {
-        assert!(
-            shipped_map_key(a).is_err(),
-            "IPv4 {a} must not match the IPv6 regex"
-        );
+        let k = script_client_key(a);
+        assert_eq!(k, a, "IPv4 {a}");
+        assert_eq!(proxy_client_key(a), k);
     }
 
-    // Uncompressed (or compressed only after the /64) forms work.
+    // Uncompressed, and compressed only after the /64, still key by /64.
     let ok = [
-        ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2"),
-        ("2001:db8:1:2::3", "2001:db8:1:2"),
-        ("2600:1700:1c0:abc0::1", "2600:1700:1c0:abc0"),
+        ("2001:db8:1:2:3:4:5:6", "2001:0db8:0001:0002"),
+        ("2001:db8:1:2::3", "2001:0db8:0001:0002"),
+        ("2600:1700:1c0:abc0::1", "2600:1700:01c0:abc0"),
     ];
     for (addr, prefix) in ok {
         let text = nginx_remote_addr(ipv6(addr));
-        assert_eq!(
-            shipped_map_key(&text).as_deref(),
-            Ok(prefix),
-            "ntop={text} for {addr}"
-        );
+        let k = script_client_key(&text);
+        assert_eq!(k, prefix, "ntop={text} for {addr}");
+        assert_eq!(proxy_client_key(&text), k);
     }
 
     // Compressed forms nginx actually emits, with `::` before the 5th group.
-    let miss = [
-        "2001:db8::1",
-        "2001:db8:1::2",
-        "2001::1:2:3:4:5",
-        "2600:1f18::1",
-        "2a00:1450::1",
-        "::1",
-        "fe80::1",
+    // These missed the old four-group regex and fell through to /128.
+    let compressed = [
+        ("2001:db8::1", "2001:0db8:0000:0000"),
+        ("2001:db8:1::2", "2001:0db8:0001:0000"),
+        ("2001::1:2:3:4:5", "2001:0000:0000:0001"),
+        ("2600:1f18::1", "2600:1f18:0000:0000"),
+        ("2a00:1450::1", "2a00:1450:0000:0000"),
+        ("::1", "0000:0000:0000:0000"),
+        ("fe80::1", "fe80:0000:0000:0000"),
     ];
-    let mut missed = 0usize;
-    for addr in miss {
+    for (addr, prefix) in compressed {
         let text = nginx_remote_addr(ipv6(addr));
-        let key = shipped_map_key(&text);
-        eprintln!("E5-a nginx $remote_addr={text} (from {addr}) map={key:?}");
-        if key.is_err() {
-            missed += 1;
-        }
+        let k = script_client_key(&text);
+        eprintln!("E5-a nginx $remote_addr={text} (from {addr}) key={k}");
+        assert_eq!(k, prefix, "compressed {addr} ntop={text}");
+        assert_eq!(proxy_client_key(&text), k);
+        assert_eq!(script_client_key(addr), prefix, "direct {addr}");
     }
-    assert!(
-        missed == miss.len(),
-        "expected every compressed form to miss the /64 regex, missed {missed}/{}",
-        miss.len()
-    );
 
-    // Same /64, two interface ids: one ntop is compressed before group 5, the other is not.
-    // `2001:db8:0:0:0:0:0:1` → `2001:db8::1` (miss). `2001:db8:0:0:1:2:3:4` → `2001:db8::1:2:3:4` (miss too).
-    // Pick 2001:db8:1:0:: vs 2001:db8:1:0:1::  — first compresses 1:0:: wait.
-    // 2001:0db8:0001:0002:0000:0000:0000:0001 → 2001:db8:1:2::1 (HIT).
-    // Use 2001:db8:0:1::1 (HIT, 4 groups) vs a sibling that... both have 4 groups.
-    // Better: 2001:db8::aaaa (miss) and 2001:db8:0:0:1::aaaa → ntop 2001:db8::1:0:0:aaaa?
-    // 2001:db8:0:0:1:0:0:aaaa longest zero run is words 1-2 or 5-6 (tie: first wins, words 1-2)
-    // → 2001:db8::1:0:0:aaaa (miss). Same /64 2001:db8:0:0::/64, both miss.
-    // Contrast with 2001:db8:1:2::1 (hit, key 2001:db8:1:2) — just show miss rate.
-    eprintln!(
-        "E5-a compressed IPv6 falling through to /128: {missed}/{}",
-        miss.len()
+    // Same /64, two interface ids, different compression: one key.
+    let a = nginx_remote_addr(ipv6("2001:db8::1"));
+    let b = nginx_remote_addr(ipv6("2001:db8:0:0:1::2"));
+    let ka = script_client_key(&a);
+    let kb = script_client_key(&b);
+    eprintln!("E5-a same /64: ntop {a} -> {ka}; ntop {b} -> {kb}");
+    assert_eq!(
+        ka, kb,
+        "2001:db8::1 and 2001:db8:0:0:1::2 must share a /64 key"
     );
+    assert_eq!(ka, "2001:0db8:0000:0000");
 }
 
 /// The shared overflow bucket can be drained by new keys, starving honest
@@ -599,8 +595,7 @@ fn hot_key_churn_and_over_capacity_cycle_stay_within_allowance() {
     }
 }
 
-/// Sanity: `seen` is not required for the current no-eviction design, but a
-/// live key still cannot be replaced by a newcomer (E4-a residual check).
+/// Sanity: live keys cannot be replaced by a newcomer and IPv6 stays /64 (E4-a/c).
 #[test]
 fn live_ipv6_64s_are_not_evicted_and_are_not_coarsened() {
     let l = small(16);
