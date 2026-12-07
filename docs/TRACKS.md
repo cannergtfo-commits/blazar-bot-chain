@@ -107,8 +107,21 @@ received within one block interval, decide with T3 relay data).
 **Status (branch `wave2-t3-node`):** implemented; acceptance tests: `bbc-p2p`
 `mitm_relay_of_identity_proof_is_rejected`, `non_hybrid_groups_rejected`,
 `eclipse_simulation_keeps_an_honest_outbound_peer`; adversarial `million_tx_flood_stays_bounded`;
-codec fuzz targets `p2p_decode` and `p2p_handshake` (1 h runs logged in the branch report).
+codec fuzz targets `p2p_decode` and `p2p_handshake` (smoke-run in CI-adjacent
+`scripts/fuzz-smoke.sh`; the ≥ 1 h run per codec is still to be done and logged before the
+HoS gate: `cargo fuzz run p2p_decode -- -max_total_time=3600`, same for `p2p_handshake`).
 Node wiring, limits and deferrals: [NODE.md](NODE.md).
+
+**Merging with `wave2-t6-miner` (getwork v2 / coinbase).** This branch adopted T6's
+c440ab5 proposal as consensus: `coinbase_id` (tag `BBC/v1/coinbase`, chain_id u32 ‖ height
+u64 ‖ n u64 ‖ (addr ‖ amount u128)*), `merkle_branch_first` / `merkle_root_from_first` and
+`PowKind::algo_name` are byte-identical; `Work::build` keeps T6's call shape (header by
+value, tx leaves without the coinbase; it recomputes `tx_root`). The only semantic
+difference: `tx_root` leaves after the coinbase are **wtxids** (R27-M2), not txids, which
+the miner never checks. At merge keep this branch's side of `hash.rs` (tag docs),
+`bbc-types/{coinbase,lib}.rs`, `bbc-rpc/{backend,mock}.rs` and `build-contracts.sh`; union
+`fuzz/Cargo.toml`; regenerate both `Cargo.lock`s; update T6's `docs/MINING-RPC.md`
+(coinbase id no longer a proposal; leaves are wtxids; the real node now exists).
 
 ## T4 State + Runtime (`bbc-state`, `bbc-runtime`)
 **Interfaces:**
