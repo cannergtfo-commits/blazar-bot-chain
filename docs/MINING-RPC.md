@@ -121,6 +121,17 @@ Result: `{"status":"accepted"|"stale"|"invalid"}`.
   (backoff 0.5 s, 1 s, 2 s); if it still fails, the solution is dropped with a non-fatal
   `error` event and **mining continues**. Other RPC rejections of one solution are
   likewise dropped non-fatally.
+* **Re-sent solutions (idempotency).** A retry re-sends the identical
+  `(template, nonce, mix)`, so a node can accept a block at most once. After a transport
+  error or `-32603` the first attempt's outcome is unknown: the node may already have
+  accepted the block. Nodes **must** answer such a duplicate with `stale` (the template
+  no longer extends the tip once its block is in), never `invalid`. The miner does not
+  count an `invalid` answer to a re-sent solution towards its 3-`invalid` mismatch limit
+  (it emits a non-fatal `error` event instead), so a node that gets this wrong cannot make
+  the miner exit; it can only under-count `accepted` (the block is still in the chain).
+  The T3 node (`bbc-node`, `Node::submit_work`) follows this rule: a template whose
+  `prev_id` is no longer the tip, which includes one whose block was already accepted,
+  is answered `stale`.
 * Failed getwork calls (transport errors and any RPC error except `-32601`/`-32602`) are
   retried with backoff (0.5 s doubling, capped at 30 s; `error` events with `retry_ms`);
   after `--max-retries` the miner exits 4 (unreachable) or 5 (node rejected). Work that

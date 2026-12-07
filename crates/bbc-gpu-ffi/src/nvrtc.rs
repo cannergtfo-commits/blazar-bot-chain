@@ -7,10 +7,12 @@
 //!    then `CUDA_PATH`; never a bare name on Windows);
 //! 2. on Windows, opens each DLL (the NVRTC DLL and every `nvrtc-builtins64_*.dll` beside
 //!    it) with share mode `FILE_SHARE_READ` only, so the file cannot be replaced or
-//!    modified until it is loaded, and accepts it only if its Authenticode signature is
-//!    valid with signer "NVIDIA Corporation", **or** its SHA3-256 is in [`PINNED_SHA3`]
-//!    (NVIDIA ships NVRTC unsigned: the CUDA 12.0-12.9 redist and the pip wheel DLLs have
-//!    no signature), **or** it is listed in `BBC_NVRTC_TRUST_SHA3` (explicit opt-in);
+//!    modified until it is loaded, and accepts it only if its SHA3-256 is in
+//!    [`PINNED_SHA3`] **or** listed in `BBC_NVRTC_TRUST_SHA3` (explicit opt-in). There is
+//!    deliberately no Authenticode path (R2-L3): NVIDIA ships NVRTC unsigned (the CUDA
+//!    12.0-12.9 redist and the pip wheel DLLs have no signature), and "any valid signer
+//!    named NVIDIA Corporation" would admit any NVIDIA-signed DLL (a downgrade, or one
+//!    signed with the leaked, revoked 2022 certificates) without adding real coverage;
 //! 3. loads the builtins and then NVRTC with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
 //!    LOAD_LIBRARY_SEARCH_SYSTEM32`, so their own imports resolve only from that verified
 //!    directory and System32;
@@ -176,16 +178,13 @@ fn open_verified(
     f.read_to_end(&mut bytes)
         .map_err(|e| GpuError::NoDevice(format!("{}: {e}", path.display())))?;
     let digest = sha3_256(&bytes);
-    if crate::authenticode::signed_by_nvidia(path, &f)? {
-        return Ok((f, "Authenticode signer NVIDIA Corporation".into()));
-    }
     if let Some(why) = trusted_by_hash(&digest, extra) {
         return Ok((f, why));
     }
     Err(GpuError::NoDevice(format!(
-        "{} is neither signed by NVIDIA nor a known NVIDIA build (SHA3-256 {}); use an \
-         official CUDA 12 NVRTC or, if you trust this file, add its hash to {ENV_TRUST_SHA3} \
-         (docs/MINING.md)",
+        "{} is not a pinned NVIDIA NVRTC build (SHA3-256 {}); use an official CUDA 12 \
+         NVRTC redist listed in docs/MINING.md or, if you trust this file, add its hash to \
+         {ENV_TRUST_SHA3} (docs/MINING.md)",
         path.display(),
         hex(&digest)
     )))
@@ -196,7 +195,7 @@ fn load_windows(path: &Path) -> Result<(Vec<libloading::Library>, String), GpuEr
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
-    crate::dll::harden_dll_search();
+    crate::dll::require_hardened_dll_search()?;
     let extra = std::env::var_os(ENV_TRUST_SHA3);
     let dir = path
         .parent()
@@ -228,8 +227,8 @@ fn load_windows(path: &Path) -> Result<(Vec<libloading::Library>, String), GpuEr
     let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
     let mut libs = Vec::new();
     for b in builtins.iter().chain(core::iter::once(&path.to_path_buf())) {
-        // SAFETY: `b` is an absolute path to a DLL verified above (NVIDIA signature or
-        // pinned NVIDIA build) and still held open without write/delete sharing, so the
+        // SAFETY: `b` is an absolute path to a DLL verified above (SHA3-256 pin of an
+        // NVIDIA build, or the user's explicit BBC_NVRTC_TRUST_SHA3 opt-in) and still held open without write/delete sharing, so the
         // loaded image is the verified one. Its initialisers are NVIDIA's NVRTC runtime.
         let lib = unsafe { libloading::os::windows::Library::load_with_flags(b, flags) }
             .map_err(|e| GpuError::NoDevice(format!("{}: {e}", b.display())))?;

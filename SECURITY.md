@@ -40,20 +40,54 @@ arguments match the kernel signature. Policy:
   so the entry signatures the `unsafe` launch code relies on cannot be changed from outside.
 * Every other crate, including `bbc-miner-gpu` (DAG layout, launch sizing, kernel
   generation) and `bbc-miner`, keeps `unsafe_code = "forbid"`, which no in-source
-  attribute can lower. `scripts/check-unsafe.sh` closes the remaining escape hatches and
-  fails CI on: any crate not inheriting the workspace lints (other than the FFI crate's
-  pinned tables); any mention of `unsafe_code` in another crate's sources; build scripts
-  (`build.rs` / `build =`); `#[path = …]` (also via `cfg_attr`) and `include!`;
-  `.cargo/config(.toml)` rustflags or rustc wrappers, `rustflags` in a manifest, and
-  lint-lowering flags (`--cap-lints`, `-A`, `-W`) or extra `RUSTFLAGS` in CI scripts and
-  workflows; and any attribute in the FFI crate that lowers the unsafe-documentation lints.
-  Each bypass has a test (`tests/adversarial/tests/t6_miner.rs`).
+  attribute can lower. The remaining escape hatches all bring code or flags in from
+  outside the lint policy; CI closes them in two layers:
+  1. **Text scan before the build** (`scripts/check-unsafe.sh`, fast, no compiler). Fails
+     on: any crate not inheriting the workspace lints (the FFI crate's `[lints]` tables are
+     compared as data to the workspace tables plus the three exceptions, parsed with
+     `tomllib`); any mention of `unsafe_code` in another crate's sources; build scripts
+     (`build.rs` / `build =`); workspace `members` other than exactly `["crates/*"]` and
+     `default-members` outside `crates/`; `#[path = …]` (also via `cfg_attr`), `include!`
+     and any other use of the `include` token, and any attribute assembled from macro
+     fragments (`#[$…]`), all searched with comments, string and char literals blanked
+     first so a literal containing `//` or `/*` cannot hide them; manifest `path`s that
+     leave the checked tree (no `[patch]`/`[replace]`); symlinks among crate sources;
+     `rustflags` in a manifest; lint-lowering flags (`--cap-lints`, `-A`, `-W`) or extra
+     `RUSTFLAGS` in CI scripts and workflows; any attribute in the FFI crate that lowers
+     the unsafe-documentation lints; and **any `.cargo/config` / `.cargo/config.toml` in
+     the tree** unless it parses with `tomllib` and has only the allowlisted top-level
+     tables `[term]` and `[net]` (so no `build.rustflags`, `rustc`/`rustc-wrapper`,
+     `target.*.rustflags`/`linker`/`runner`, `[patch]`, `[source]` replacement,
+     `[unstable]`, `[env]`, `[alias]` or `paths` overrides). A text scan cannot follow
+     macro expansion in general, so this layer is a fast first filter, not the guarantee.
+  2. **Compiler-following checks after the build** (`scripts/check-build-inputs.py`, run
+     by `scripts/ci.sh`). `metadata`: `cargo metadata --offline --locked` must report
+     exactly the `crates/*` packages as members, every path dependency and every resolved
+     path package must be one of them, no `git+` source anywhere and nothing but
+     registry sources outside the members, no custom build targets, and every target's source inside
+     its crate. `depinfo`: for every workspace target rustc compiled (lib, bins, tests,
+     examples, benches, under `cargo test` and `cargo clippy --all-targets`), every file
+     listed in rustc's own dep-info (`.d`) must lie inside that target's crate, except the
+     root `Cargo.toml`/`Cargo.lock`/`clippy.toml` and the VM's `.wasm` test fixtures
+     (`include_bytes!` data). Whatever spelling or macro produced a `#[path]` or
+     `include!`, the file rustc actually read shows up here; a target with no dep-info
+     fails closed.
+  Known limits: `#[cfg(windows)]` code is in the dep-info only when the Windows-target
+  clippy runs (it does in the local `ci.sh` when that target is installed, not on the
+  Linux-only GitHub runner, where the text scan still covers it); doctests compile as
+  separate crates without dep-info (text scan only); and Cargo configuration outside the
+  checkout (`$CARGO_HOME/config.toml`, parent directories) is the operator's environment
+  and out of scope. Each bypass has a test (`tests/adversarial/tests/t6_miner*.rs`,
+  `t6_followup.rs`).
 * **DLL planting (Windows):** the miner calls `SetDefaultDllDirectories(System32)` first
   thing, so the driver (`nvcuda.dll`) and `OpenCL.dll` load only from `System32`. NVRTC
   (not a system DLL) is loaded only by absolute path (`--nvrtc`, `BBC_NVRTC_PATH`,
-  `CUDA_PATH`), after checking the open, share-locked file is Authenticode-signed by NVIDIA
-  or matches a pinned SHA3-256 of an NVIDIA CUDA 12 release (NVIDIA ships NVRTC unsigned)
-  or a user-supplied hash, and must report version 12.x. Details: docs/MINING.md.
+  `CUDA_PATH`), after checking the open, share-locked file matches a pinned SHA3-256 of an
+  NVIDIA CUDA 12 release or a user-supplied hash (`BBC_NVRTC_TRUST_SHA3`), and must report
+  version 12.x. There is no Authenticode path (T6 re-check R2-L3): NVIDIA ships NVRTC unsigned, and a
+  "signer named NVIDIA Corporation" rule would admit any NVIDIA-signed DLL (downgrades,
+  revoked leaked certificates). If `SetDefaultDllDirectories` fails, the miner warns at
+  start-up and every GPU device-open path fails closed. Details: docs/MINING.md.
   Static imports of a release `.exe` must additionally be linked with
   `/DEPENDENTLOADFLAG:0x800` (release pipeline item; not yet built).
 * The miner is **not consensus code** and holds **no keys**. Every GPU result is

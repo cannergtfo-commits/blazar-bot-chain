@@ -38,7 +38,7 @@ const DAG_BLOCK: u32 = 128;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn require_driver() -> Result<(), GpuError> {
-    crate::dll::harden_dll_search();
+    crate::dll::require_hardened_dll_search()?;
     // SAFETY: dlopen()s the NVIDIA driver library by its standard names (System32 only on
     // Windows after harden_dll_search), running its initialisers; cudarc does the same
     // load on first use and would panic instead of returning an error.

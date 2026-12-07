@@ -10,7 +10,7 @@
 //!   bind arguments that match the kernel they launch.
 //! * [`dll`]: Windows DLL-search hardening (R-T6-M2) and NVRTC location discovery.
 //! * `cuda` (feature `cuda`): CUDA driver API via `cudarc` plus NVRTC loaded from an
-//!   absolute, verified path (`nvrtc`, and `authenticode` on Windows).
+//!   absolute, verified path (`nvrtc`: SHA3-256 pins on Windows).
 //! * `opencl` (feature `opencl`): OpenCL via `opencl3`, with the DAG split across up to
 //!   [`source::MAX_DAG_PARTS`] buffers.
 //!
@@ -23,8 +23,6 @@ pub mod error;
 pub mod results;
 pub mod source;
 
-#[cfg(all(windows, feature = "cuda"))]
-mod authenticode;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 #[cfg(feature = "cuda")]

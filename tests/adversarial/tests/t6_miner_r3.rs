@@ -106,30 +106,29 @@ fn launch_clamp_respects_the_top_of_the_nonce_space() {
 /// `next_multiple_of` overflow: a panic with overflow checks on, and in release a wrapped
 /// `left` of 0 so every launch is cut to 256 hashes (a ~4000x slowdown, no unsafety). The
 /// miner never passes such a count (chunks are <= 2^32), but `chunked_search` is `pub`.
-/// Fix: `left = remaining.min(u64::from(LAUNCH_MAX))` before rounding, or
-/// `checked_next_multiple_of`.
+/// FIXED on wave2-t6-followup: `left` is clamped to LAUNCH_MAX before rounding; flipped
+/// to assert no panic and a full-size first launch.
 #[test]
-fn finding_chunked_search_count_near_u64_max_overflows() {
-    let r = std::panic::catch_unwind(|| {
-        let mut sz = LaunchSizer::default();
-        for _ in 0..10 {
-            let h = sz.hashes();
-            sz.record(h, Duration::from_micros(1));
-        }
-        let want = sz.hashes();
-        let mut first = 0u32;
-        let _ = chunked_search(&mut sz, 0, u64::MAX - 10, |_, h| {
-            first = h;
-            Err(bbc_gpu_ffi::GpuError::Invalid("stop".into()))
+fn chunked_search_count_near_u64_max_does_not_overflow() {
+    for count in [u64::MAX, u64::MAX - 10, u64::MAX - 255, u64::MAX - 256] {
+        let r = std::panic::catch_unwind(|| {
+            let mut sz = LaunchSizer::default();
+            for _ in 0..10 {
+                let h = sz.hashes();
+                sz.record(h, Duration::from_micros(1));
+            }
+            let want = sz.hashes();
+            let mut first = 0u32;
+            let _ = chunked_search(&mut sz, 0, count, |_, h| {
+                first = h;
+                Err(bbc_gpu_ffi::GpuError::Invalid("stop".into()))
+            });
+            (first, want)
         });
-        (first, want)
-    });
-    match r {
-        Err(_) => {} // overflow checks on: panics
-        Ok((first, want)) => assert!(
-            first < want,
-            "launch {first} == sizer {want}: no wrap any more, flip this test"
-        ),
+        match r {
+            Err(_) => panic!("count {count}: overflow panic (R3-L1 regressed)"),
+            Ok((first, want)) => assert_eq!(first, want, "count {count}: launch cut short"),
+        }
     }
 }
 

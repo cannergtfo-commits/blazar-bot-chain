@@ -506,7 +506,7 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
                 nonce: sol.nonce.to_string(),
                 mix: hex32(&sol.mix.0),
             });
-            let Some(status) = submit_with_retry(&client, &job, &sol, out)? else {
+            let Some((status, uncertain)) = submit_with_retry(&client, &job, &sol, out)? else {
                 continue; // could not deliver this one; keep mining (R-T6-L6)
             };
             out.emit(&Event::Submit {
@@ -516,6 +516,19 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
             });
             match status.as_str() {
                 "accepted" => accepted = accepted.saturating_add(1),
+                "invalid" if !counts_as_invalid(&status, uncertain) => {
+                    // An earlier attempt may have delivered this solution already; a
+                    // re-submitted duplicate is not evidence of a parameter mismatch.
+                    out.emit(&Event::Error {
+                        kind: "rpc".into(),
+                        message: "node answered invalid to a re-sent solution whose first \
+                                  attempt had an unknown outcome; not counted as a mismatch"
+                            .into(),
+                        retry_ms: None,
+                        fatal: false,
+                        exit_code: None,
+                    });
+                }
                 "invalid" => {
                     invalid = invalid.saturating_add(1);
                     if invalid >= 3 {
@@ -537,23 +550,43 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
 /// Submit attempts per solution before giving up on it (the miner keeps running).
 const SUBMIT_ATTEMPTS: u32 = 4;
 
+/// Does a submit answer count towards the 3-`invalid` mismatch limit? Not when an earlier
+/// attempt for the same solution had an unknown outcome (`uncertain`): the node may have
+/// accepted it then, and its answer to the duplicate is then `stale` (docs/MINING-RPC.md)
+/// or, from a node that does not follow that rule, `invalid`.
+pub fn counts_as_invalid(status: &str, uncertain: bool) -> bool {
+    status == "invalid" && !uncertain
+}
+
 /// `bbc_submitWork` with retries (R-T6-L6): transport errors and busy/unavailable/
 /// rate-limited answers are retried with backoff; if the solution still cannot be
 /// delivered it is dropped with a non-fatal error event and mining continues. A node that
 /// refuses writes or does not know the method stays fatal (exit 5).
+///
+/// Retries are idempotent-safe: the same `(template, nonce, mix)` is re-sent, so a node
+/// can only accept it once. Returns the status and whether an earlier attempt had an
+/// unknown outcome (transport error or internal error after the request was sent), in
+/// which case the solution may already have been accepted and an `invalid`/`stale` answer
+/// is not counted against the node ([`counts_as_invalid`]).
 fn submit_with_retry(
     client: &RpcClient,
     job: &Job,
     sol: &crate::Solution,
     out: Out,
-) -> Result<Option<String>, MinerError> {
+) -> Result<Option<(String, bool)>, MinerError> {
     let mut attempt = 0u32;
+    let mut uncertain = false;
     loop {
         attempt = attempt.saturating_add(1);
         let e = match client.submit_work(&job.template, sol) {
-            Ok(st) => return Ok(Some(st)),
+            Ok(st) => return Ok(Some((st, uncertain))),
             Err(e) => e,
         };
+        if matches!(&e, MinerError::Transport(_))
+            || matches!(&e, MinerError::Rpc { code, .. } if *code == -32603)
+        {
+            uncertain = true;
+        }
         let fatal = matches!(&e, MinerError::Rpc { code, .. }
             if *code == WRITES_DISABLED || *code == -32601 || *code == -32602);
         if fatal {
@@ -999,5 +1032,15 @@ mod tests {
         assert!(f.has("--json"));
         assert!(Flags::parse(&a, &["--json"]).is_err());
         assert!(Flags::parse(&["--threads".to_string()], &["--threads"]).is_err());
+    }
+
+    #[test]
+    fn resent_solution_answers_do_not_count_as_mismatch() {
+        assert!(counts_as_invalid("invalid", false));
+        assert!(!counts_as_invalid("invalid", true));
+        for st in ["accepted", "stale"] {
+            assert!(!counts_as_invalid(st, false));
+            assert!(!counts_as_invalid(st, true));
+        }
     }
 }

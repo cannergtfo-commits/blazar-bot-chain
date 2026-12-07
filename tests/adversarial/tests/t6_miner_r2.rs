@@ -107,80 +107,173 @@ fn check_unsafe_baseline_still_passes() {
     assert!(passes_after("base", |_| {}));
 }
 
-/// R2-L1a: a path dependency outside `crates/` is not a workspace member, so it has no
-/// workspace lints and the script never looks at it (`for toml in crates/*/Cargo.toml`).
-/// Verified separately with cargo clippy -D warnings: such a crate compiles with unsafe
-/// and bbc-miner-gpu links it. Same for a root `[patch]` pointing at a local copy.
-/// Fix: fail if `cargo metadata` lists any `source == null` package that is not a
-/// workspace member, and reject `[patch]` / `[replace]` in Cargo.toml.
+/// R2-L1a (FIXED on wave2-t6-followup, flipped): a path dependency outside `crates/` is
+/// not a workspace member, so it would get no workspace lints and no scan. check-unsafe.sh
+/// now parses every manifest (tomllib) and requires each dependency `path` to be a
+/// workspace member, each target `path` to stay in its crate, and no `[patch]`/`[replace]`.
 #[test]
-fn finding_check_unsafe_ignores_out_of_workspace_path_deps() {
-    assert!(
-        passes_after("pathdep", |d| {
-            write(
-                &d.join("tools/evil/Cargo.toml"),
-                "[package]\nname = \"evil\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
-            );
-            write(&d.join("tools/evil/src/lib.rs"), UNDOC);
-            let t = d.join(GPU).join("Cargo.toml");
-            let s = std::fs::read_to_string(&t).unwrap();
-            std::fs::write(
-                &t,
-                s.replacen(
-                    "[dependencies]\n",
-                    "[dependencies]\nevil = { path = \"../../tools/evil\" }\n",
-                    1,
-                ),
-            )
+fn check_unsafe_rejects_out_of_workspace_path_deps() {
+    let evil_crate = |d: &Path| {
+        write(
+            &d.join("tools/evil/Cargo.toml"),
+            "[package]\nname = \"evil\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        );
+        write(&d.join("tools/evil/src/lib.rs"), UNDOC);
+    };
+    let add_dep = |d: &Path, line: &str| {
+        let t = d.join(GPU).join("Cargo.toml");
+        let s = std::fs::read_to_string(&t).unwrap();
+        std::fs::write(&t, s.replacen("[dependencies]\n", &format!("[dependencies]\n{line}\n"), 1))
             .unwrap();
-        }),
-        "out-of-workspace path dep with unsafe now caught: flip this test"
-    );
-    assert!(
-        passes_after("patch", |d| append(
-            &d.join("Cargo.toml"),
-            "\n[patch.crates-io]\nsha3 = { path = \"tools/sha3\" }\n"
-        )),
-        "root [patch] now caught: flip this test"
-    );
+    };
+    for (tag, line) in [
+        ("pathdep", "evil = { path = \"../../tools/evil\" }"),
+        ("pathdep-quoted", "evil = { \"path\" = \"../../tools/evil\" }"),
+        ("pathdep-dotted", "evil.path = \"../../tools/evil\""),
+        ("pathdep-ml", "evil = { path = \"\"\"../../tools/evil\"\"\" }"),
+        ("pathdep-lit", "evil = { path = '../../tools/evil' }"),
+    ] {
+        assert!(
+            !passes_after(tag, |d| {
+                evil_crate(d);
+                add_dep(d, line);
+            }),
+            "{tag}: out-of-workspace path dep accepted"
+        );
+    }
+    // Sub-table form.
+    assert!(!passes_after("pathdep-table", |d| {
+        evil_crate(d);
+        append(
+            &d.join(GPU).join("Cargo.toml"),
+            "\n[dependencies.evil]\npath = \"../../tools/evil\"\n",
+        );
+    }));
+    // Target-specific and workspace dependency tables.
+    assert!(!passes_after("pathdep-target", |d| {
+        evil_crate(d);
+        append(
+            &d.join(GPU).join("Cargo.toml"),
+            "\n[target.'cfg(unix)'.dependencies]\nevil = { path = \"../../tools/evil\" }\n",
+        );
+    }));
+    assert!(!passes_after("pathdep-ws", |d| {
+        evil_crate(d);
+        let t = d.join("Cargo.toml");
+        let s = std::fs::read_to_string(&t).unwrap();
+        std::fs::write(
+            &t,
+            s.replacen(
+                "[workspace.dependencies]\n",
+                "[workspace.dependencies]\nevil = { path = \"tools/evil\" }\n",
+                1,
+            ),
+        )
+        .unwrap();
+    }));
+    // A [lib] path leaving the crate.
+    assert!(!passes_after("lib-path", |d| {
+        write(&d.join("tools/x.rs"), UNDOC);
+        append(
+            &d.join(GPU).join("Cargo.toml"),
+            "\n[lib]\npath = \"../../tools/x.rs\"\n",
+        );
+    }));
+    for (tag, patch) in [
+        ("patch", "\n[patch.crates-io]\nsha3 = { path = \"tools/sha3\" }\n"),
+        ("patch-git", "\n[patch.'https://github.com/x/y']\nsha3 = { path = \"tools/sha3\" }\n"),
+        ("replace", "\n[replace]\n\"sha3:0.12.0\" = { path = \"tools/sha3\" }\n"),
+    ] {
+        assert!(
+            !passes_after(tag, |d| append(&d.join("Cargo.toml"), patch)),
+            "{tag}: root [patch]/[replace] accepted"
+        );
+    }
+    // A path dependency on a workspace member is still fine (bbc-miner-gpu -> bbc-gpu-ffi
+    // in the baseline), and so is a [lib] path inside the crate.
+    assert!(passes_after("lib-inside", |d| append(
+        &d.join(GPU).join("Cargo.toml"),
+        "\n[lib]\npath = \"src/lib.rs\"\n"
+    )));
 }
 
-/// R2-L1b: `include!` is matched only by name; `use core::include as inc; inc!(..)` pulls
-/// an out-of-tree file into the FFI crate, where neither the SAFETY-comment scan nor the
-/// lint-lowering scan sees it (clippy -D warnings accepted it). Fix: also reject
-/// `include as` / any `use` of `include`, or (better) make the scan follow the compiler:
-/// `cargo build --message-format=json` / dep-info lists every source file actually read;
-/// fail if one is outside the crate dir or not scanned.
+/// R2-L1b (FIXED, flipped): `use core::include as inc; inc!(..)` pulled an out-of-tree file
+/// into the FFI crate unseen. check-unsafe.sh now rejects the token `include` anywhere in
+/// code (comments and string literals blanked first), in every crate.
 #[test]
-fn finding_check_unsafe_misses_aliased_include() {
-    assert!(
-        passes_after("alias-include", |d| {
-            write(&d.join("tools/x.rs"), UNDOC);
-            append(
-                &d.join(FFI).join("src/lib.rs"),
-                "use core::include as inc;\ninc!(\"../../../tools/x.rs\");\n",
-            );
-        }),
-        "aliased include! now caught: flip this test"
-    );
+fn check_unsafe_rejects_aliased_include() {
+    for (tag, code) in [
+        ("alias-include", "use core::include as inc;\ninc!(\"../../../tools/x.rs\");\n"),
+        ("alias-std", "use std::include as i2;\ni2!(\"../../../tools/x.rs\");\n"),
+        ("alias-group", "use core::{include as i3};\ni3!(\"../../../tools/x.rs\");\n"),
+        ("raw-ident", "r#include!(\"../../../tools/x.rs\");\n"),
+        ("path-call", "core::include ! (\"../../../tools/x.rs\");\n"),
+    ] {
+        assert!(
+            !passes_after(tag, |d| {
+                write(&d.join("tools/x.rs"), UNDOC);
+                append(&d.join(FFI).join("src/lib.rs"), code);
+            }),
+            "{tag}: aliased include accepted"
+        );
+    }
+    // Also outside the FFI crate.
+    assert!(!passes_after("alias-gpu", |d| {
+        write(&d.join("tools/x.rs"), "/// x\npub fn x() {}\n");
+        append(
+            &d.join(GPU).join("src/lib.rs"),
+            "use core::include as inc;\ninc!(\"../../../tools/x.rs\");\n",
+        );
+    }));
+    // The word in comments, doc comments and string literals is fine; so are the data
+    // macros.
+    assert!(passes_after("include-words", |d| append(
+        &d.join(FFI).join("src/lib.rs"),
+        "// include this\n/// we include no code\n/// m\npub const INC: &str = \"#include <x.h>\";\n\
+         /// m\npub const RAW: &str = r#\"use include as x\"#;\n"
+    )));
 }
 
-/// R2-L1c: `rs_files` prunes every path component named `target`, so a module directory
-/// `src/target/` is never scanned (clippy -D warnings accepted the undocumented unsafe
-/// below in the FFI crate). In non-FFI crates rustc's forbid still rejects unsafe there.
-/// Fix: prune only the top-level / CARGO_TARGET_DIR, or use the dep-info list as above.
+/// R2-L1c (FIXED, flipped): `rs_files` pruned every directory named `target`, so
+/// `src/target/mod.rs` in the FFI crate was never scanned. Only the crate's own build dir
+/// is skipped now.
 #[test]
-fn finding_check_unsafe_skips_module_dirs_named_target() {
-    assert!(
-        passes_after("target-dir", |d| {
-            write(
-                &d.join(FFI).join("src/target/mod.rs"),
-                &format!("//! m\n{UNDOC}"),
-            );
-            append(&d.join(FFI).join("src/lib.rs"), "/// m\npub mod target;\n");
-        }),
-        "src/target/ now scanned: flip this test"
-    );
+fn check_unsafe_scans_module_dirs_named_target() {
+    assert!(!passes_after("target-dir", |d| {
+        write(
+            &d.join(FFI).join("src/target/mod.rs"),
+            &format!("//! m\n{UNDOC}"),
+        );
+        append(&d.join(FFI).join("src/lib.rs"), "/// m\npub mod target;\n");
+    }));
+    // Nested deeper, and in a non-FFI crate with an unsafe_code mention.
+    assert!(!passes_after("target-deep", |d| {
+        write(
+            &d.join(FFI).join("src/a/target/b.rs"),
+            &format!("//! m\n{UNDOC}"),
+        );
+    }));
+    assert!(!passes_after("target-gpu", |d| {
+        write(
+            &d.join(GPU).join("src/target/mod.rs"),
+            "//! m\n#![allow(unsafe_code)]\n",
+        );
+    }));
+    // A clean module directory named target is fine.
+    assert!(passes_after("target-clean", |d| {
+        write(&d.join(FFI).join("src/target/mod.rs"), "//! m\n/// x\npub fn x() {}\n");
+        append(&d.join(FFI).join("src/lib.rs"), "/// m\npub mod target;\n");
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn check_unsafe_rejects_symlinked_sources() {
+    assert!(!passes_after("symlink", |d| {
+        write(&d.join("tools/x.rs"), UNDOC);
+        std::os::unix::fs::symlink(d.join("tools/x.rs"), d.join(FFI).join("src/linked.rs"))
+            .unwrap();
+    }));
 }
 
 // ---------------------------------------------------------------------------------
@@ -197,14 +290,12 @@ fn loop_with(body: &str) -> String {
     )
 }
 
-/// R2-L2: a loop that indexes past `mix[32]` / `c_dag[4096]` (or does pointer arithmetic)
-/// passes `validate_loop`, so a generator bug in the `forbid(unsafe)` crate could make a
-/// safe call write out of bounds on the device. The real generator never does this (see
-/// the next test). Fix: have bbc-gpu-ffi render the loop itself from a structured op list
-/// (indices as `u8 < 32`, cache reads always `% 4096u`), or tighten the validator to
-/// exactly those statement shapes.
+/// R2-L2 (FIXED on wave2-t6-followup, flipped): a loop that indexes past `mix[32]` /
+/// `c_dag[4096]` or does pointer arithmetic used to pass `validate_loop`. The validator
+/// now accepts only the generator's exact statement shapes (literal register indices
+/// below 32, cache reads always `offset = mix[R] % 4096u; data = c_dag[offset];`).
 #[test]
-fn finding_loop_validator_admits_unbounded_indexing() {
+fn loop_validator_rejects_unbounded_indexing() {
     let banner = Banner {
         prog_seed: 1,
         cnt_dag: 1,
@@ -221,12 +312,18 @@ fn finding_loop_validator_admits_unbounded_indexing() {
         "    mix[4096u] = d0;",
         "    *(mix + 100u) = d1;",
         "    offset = mix[0];\n    data = c_dag[offset];",
+        "    mix[32] = (mix[32] * 33u) + data;",
+        "    data = c_dag[mix[1]];",
     ] {
         assert!(
-            assemble(FfiBackend::Cuda, banner, &loop_with(body), shape).is_ok(),
-            "validator now rejects {body:?}: flip this test"
+            assemble(FfiBackend::Cuda, banner, &loop_with(body), shape).is_err(),
+            "validator accepts {body:?}"
         );
     }
+    // The bounded shapes still assemble.
+    let ok = "    offset = mix[0] % 4096u;\n    data = c_dag[offset];\n    \
+              mix[31] = pp_rotl(mix[31], 5u) ^ data;";
+    assert!(assemble(FfiBackend::Cuda, banner, &loop_with(ok), shape).is_ok());
 }
 
 /// The generator's own loops only use the bounded shapes: `mix[<literal < 32>]`,

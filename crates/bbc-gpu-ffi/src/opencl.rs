@@ -40,7 +40,7 @@ fn invalid(m: &str) -> GpuError {
 }
 
 fn device_ids(include_cpu: bool) -> Result<Vec<opencl3::types::cl_device_id>, GpuError> {
-    crate::dll::harden_dll_search();
+    crate::dll::require_hardened_dll_search()?;
     let ty = if include_cpu {
         CL_DEVICE_TYPE_ALL
     } else {

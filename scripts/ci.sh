@@ -20,7 +20,7 @@ need_version() { # tool, expected, actual-version-line
 
 step "fmt";     cargo fmt --all -- --check
 step "clippy";  cargo clippy --workspace --all-targets --all-features -- -D warnings
-# The Windows-only FFI paths (DLL search hardening, Authenticode, LoadLibraryExW) do not
+# The Windows-only FFI paths (DLL search hardening, share-locked NVRTC open, LoadLibraryExW) do not
 # compile on Linux; lint them for the MSVC target when it is installed (no linker needed).
 if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-msvc; then
   step "clippy (Windows target: GPU FFI)"
@@ -29,6 +29,11 @@ else echo "note: rustup target x86_64-pc-windows-msvc not installed; Windows FFI
 step "build";   cargo build --workspace --all-features
 step "test";    cargo test --workspace --all-features
 step "no unsafe outside allow-list"; scripts/check-unsafe.sh
+# Follow cargo and rustc, not text (R4-M1/M2, R4-L1): members and path deps from
+# `cargo metadata`, then every file rustc read for a workspace target (dep-info) must be
+# inside that target's crate. Needs the build/test steps above.
+step "build inputs: cargo metadata";       python3 scripts/check-build-inputs.py metadata
+step "build inputs: dep-info inside crate"; python3 scripts/check-build-inputs.py depinfo
 # Required: 10^4 ML-DSA differential cases vs libcrux (security gate B). Release mode,
 # because debug builds of the crypto crates are ~7x slower; ~40 s.
 step "ML-DSA differential 10^4 (release)"

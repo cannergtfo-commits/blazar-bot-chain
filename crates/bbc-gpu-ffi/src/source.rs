@@ -3,7 +3,8 @@
 //! The kernel entry points (names, parameter lists, buffer accesses) come only from the
 //! templates in `kernels/`. Callers provide the generated per-period loop
 //! (`bbc_progpow_loop`), which must pass [`validate_loop`] (an identifier allowlist that
-//! rules out preprocessor directives, extra functions and inline assembly), plus integers.
+//! rules out preprocessor directives, extra functions and inline assembly, plus a
+//! statement-shape check that bounds every index: R2-L2), plus integers.
 //! The result is a [`KernelSource`], which has no public constructor, so the launch
 //! wrappers in `cuda`/`opencl` can rely on the signature they bind arguments for.
 
@@ -187,7 +188,9 @@ const LOOP_IDENTS: &[&str] = &[
 
 /// Check a generated per-period loop: ASCII, no preprocessor (`#`, `%:`, `??` trigraphs),
 /// one function definition (`bbc_progpow_loop`), and only allowlisted identifiers. Numbers
-/// are digits followed by letters/digits (`33u`).
+/// are digits followed by letters/digits (`33u`). Then every line must have one of the
+/// exact statement shapes the generator emits (see [`check_loop_shapes`]), so no index can
+/// leave `mix[0..32]` or `c_dag[0..4096]` and there is no pointer arithmetic (R2-L2).
 pub fn validate_loop(src: &str) -> Result<(), GpuError> {
     let bad = |m: &str| Err(GpuError::Invalid(format!("generated loop rejected: {m}")));
     if src.len() > 1 << 20 {
@@ -226,7 +229,186 @@ pub fn validate_loop(src: &str) -> Result<(), GpuError> {
             return bad(&format!("character {c:?} not allowed"));
         }
     }
-    Ok(())
+    check_loop_shapes(src).map_err(|m| GpuError::Invalid(format!("generated loop rejected: {m}")))
+}
+
+/// Registers in `mix` (`PP_REGS`).
+const LOOP_REGS: u32 = 32;
+/// The one function header the loop may have (whitespace-normalised).
+const LOOP_HEADER: &str = "PP_FN void bbc_progpow_loop(unsigned int *mix, PP_CDAG const \
+                           unsigned int *c_dag, unsigned int d0, unsigned int d1, unsigned int \
+                           d2, unsigned int d3) {";
+
+/// `mix[R]` with a decimal `R < 32`; returns `R`.
+fn reg(s: &str) -> Option<u32> {
+    let r = s.strip_prefix("mix[")?.strip_suffix(']')?;
+    if r.is_empty() || r.len() > 2 || !r.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    r.parse::<u32>().ok().filter(|r| *r < LOOP_REGS)
+}
+
+/// `name(mix[A], mix[B])`.
+fn call2(s: &str, name: &str) -> bool {
+    s.strip_prefix(name)
+        .and_then(|r| r.strip_prefix('('))
+        .and_then(|r| r.strip_suffix(')'))
+        .and_then(|r| r.split_once(", "))
+        .is_some_and(|(a, b)| reg(a).is_some() && reg(b).is_some())
+}
+
+/// `name(mix[A]) + name(mix[B])`.
+fn unary_sum(s: &str, name: &str) -> bool {
+    let one = |x: &str| {
+        x.strip_prefix(name)
+            .and_then(|r| r.strip_prefix('('))
+            .and_then(|r| r.strip_suffix(')'))
+            .is_some_and(|r| reg(r).is_some())
+    };
+    s.split_once(" + ").is_some_and(|(a, b)| one(a) && one(b))
+}
+
+/// The right-hand side of `data = ...;` for a math op (the 11 ProgPoW math selectors).
+fn math_rhs(s: &str) -> bool {
+    for op in [" + ", " * ", " & ", " | ", " ^ "] {
+        if s.split_once(op)
+            .is_some_and(|(a, b)| reg(a).is_some() && reg(b).is_some())
+        {
+            return true;
+        }
+    }
+    ["pp_mul_hi", "pp_min", "pp_rotl", "pp_rotr"]
+        .iter()
+        .any(|n| call2(s, n))
+        || unary_sum(s, "pp_clz")
+        || unary_sum(s, "pp_popcount")
+}
+
+/// A merge into `mix[R]` from `data` or `d0..d3` (the 4 ProgPoW merge selectors).
+fn merge(dst: &str, rhs: &str) -> bool {
+    let Some(r) = reg(dst) else { return false };
+    let a = format!("mix[{r}]");
+    let src_ok = |b: &str| matches!(b, "data" | "d0" | "d1" | "d2" | "d3");
+    if let Some(b) = rhs.strip_prefix(&format!("({a} * 33u) + ")) {
+        return src_ok(b);
+    }
+    if let Some(b) = rhs
+        .strip_prefix(&format!("({a} ^ "))
+        .and_then(|x| x.strip_suffix(") * 33u"))
+    {
+        return src_ok(b);
+    }
+    for rot in ["pp_rotl", "pp_rotr"] {
+        let Some(rest) = rhs.strip_prefix(&format!("{rot}({a}, ")) else {
+            continue;
+        };
+        let Some((k, b)) = rest.split_once("u) ^ ") else {
+            return false;
+        };
+        let k_ok = !k.is_empty()
+            && k.len() <= 2
+            && k.bytes().all(|c| c.is_ascii_digit())
+            && k.parse::<u32>().is_ok_and(|k| (1..=31).contains(&k));
+        return k_ok && src_ok(b);
+    }
+    false
+}
+
+/// One body statement (already trimmed).
+fn statement_ok(line: &str) -> bool {
+    match line {
+        "unsigned int data;"
+        | "unsigned int offset;"
+        | "(void)data;"
+        | "(void)offset;"
+        | "data = c_dag[offset];" => return true,
+        _ => {}
+    }
+    let Some(stmt) = line.strip_suffix(';') else {
+        return false;
+    };
+    let Some((lhs, rhs)) = stmt.split_once(" = ") else {
+        return false;
+    };
+    match lhs {
+        // Cache reads: the offset is always reduced mod the 4096-word cache.
+        "offset" => rhs
+            .strip_suffix(" % 4096u")
+            .is_some_and(|r| reg(r).is_some()),
+        "data" => math_rhs(rhs),
+        _ => merge(lhs, rhs),
+    }
+}
+
+/// Statement shapes of the per-period loop (R2-L2). After the marker line, the
+/// (whitespace-normalised) header must be exactly [`LOOP_HEADER`]; each following line up
+/// to `}` must be one of: the two declarations, `offset = mix[R] % 4096u;`,
+/// `data = c_dag[offset];`, `data = <math of mix[A], mix[B]>;`, a merge
+/// `mix[R] = (mix[R] * 33u) + S;` / `(mix[R] ^ S) * 33u;` / `pp_rotl|pp_rotr(mix[R], Ku) ^ S;`
+/// with `S` in `data, d0..d3` and `K` in `1..=31`, or `(void)data;` / `(void)offset;`.
+/// Every register index is a literal below 32, and each `data = c_dag[offset];` must follow
+/// its own `offset = mix[R] % 4096u;` (R4-L2).
+pub fn check_loop_shapes(src: &str) -> Result<(), String> {
+    let mut lines = src.lines();
+    let first = lines.next().unwrap_or("");
+    if !first.starts_with(LOOP_BEGIN) || !first.ends_with("*/") || first.matches("*/").count() != 1
+    {
+        return Err("bad BEGIN marker line".into());
+    }
+    let mut header = String::new();
+    for l in lines.by_ref() {
+        if !header.is_empty() {
+            header.push(' ');
+        }
+        header.push_str(l.trim());
+        if l.trim_end().ends_with('{') {
+            break;
+        }
+    }
+    let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    let want = LOOP_HEADER.split_whitespace().collect::<Vec<_>>().join(" ");
+    if header != want {
+        return Err("unexpected function header".into());
+    }
+    let mut closed = false;
+    let mut offset_ready = false;
+    for l in lines {
+        let t = l.trim();
+        if closed {
+            if t == LOOP_END || t.is_empty() {
+                continue;
+            }
+            return Err(format!("text after the function: {t:?}"));
+        }
+        if t.is_empty() {
+            continue;
+        }
+        if t == "}" {
+            closed = true;
+            continue;
+        }
+        if !statement_ok(t) {
+            return Err(format!("statement shape not allowed: {t:?}"));
+        }
+        // R4-L2: a cache read must consume an `offset` assigned (and reduced % 4096u) by
+        // the statement shape above since the last read; never an uninitialised or reused
+        // offset. A (re)declaration resets it.
+        if t == "data = c_dag[offset];" {
+            if !offset_ready {
+                return Err("cache read of an unassigned offset".into());
+            }
+            offset_ready = false;
+        } else if t.starts_with("offset = ") {
+            offset_ready = true;
+        } else if t == "unsigned int offset;" {
+            offset_ready = false;
+        }
+    }
+    if closed {
+        Ok(())
+    } else {
+        Err("function not closed".into())
+    }
 }
 
 /// OpenCL DAG-buffer parameter list, argument list and part selection for `parts` buffers.
@@ -434,5 +616,74 @@ mod tests {
         ] {
             assert!(validate_loop(&bad).is_err(), "accepted: {bad}");
         }
+    }
+
+    #[test]
+    fn loop_shapes_bound_every_index() {
+        let l = tiny_loop();
+        let body = |b: &str| l.replacen("    (void)data;", &format!("{b}\n    (void)data;"), 1);
+        for ok in [
+            "    mix[31] = (mix[31] ^ d3) * 33u;",
+            "    mix[7] = pp_rotr(mix[7], 31u) ^ d2;",
+            "    mix[0] = pp_rotl(mix[0], 1u) ^ data;",
+            "    data = pp_popcount(mix[3]) + pp_popcount(mix[30]);",
+            "    data = pp_clz(mix[3]) + pp_clz(mix[0]);",
+            "    data = pp_mul_hi(mix[1], mix[2]);",
+            "    data = mix[9] | mix[10];",
+            "    offset = mix[31] % 4096u;",
+        ] {
+            assert!(validate_loop(&body(ok)).is_ok(), "rejected: {ok}");
+        }
+        for bad in [
+            "    mix[32] = (mix[32] * 33u) + data;",
+            "    mix[4096u] = d0;",
+            "    mix[0u] = (mix[0u] * 33u) + data;",
+            "    mix[007] = (mix[007] * 33u) + data;",
+            "    *(mix + 100u) = d1;",
+            "    data = c_dag[mix[0]];",
+            "    data = c_dag[offset + 1u];",
+            "    offset = mix[0];",
+            "    offset = mix[0] % 4097u;",
+            "    offset = mix[0] % 4096u + 1u;",
+            "    mix[1] = (mix[2] * 33u) + data;",
+            "    mix[1] = pp_rotl(mix[1], 0u) ^ data;",
+            "    mix[1] = pp_rotl(mix[1], 32u) ^ data;",
+            "    mix[1] = pp_rotl(mix[1], mix[2]) ^ data;",
+            "    mix[1] = (mix[1] * 33u) + mix[2];",
+            "    data = mix[1] - mix[2];",
+            "    data = mix[1] + mix[2] + mix[3];",
+            "    data = mix[1];",
+            "    d0 = mix[1];",
+            "    offset = 4095u; data = c_dag[offset];",
+            "    {",
+        ] {
+            assert!(validate_loop(&body(bad)).is_err(), "accepted: {bad}");
+        }
+        // R4-L2: the cache read needs a fresh, reduced offset each time.
+        let unassigned = format!(
+            "{LOOP_BEGIN}: prog_seed=1 cnt_cache=1 cnt_math=1 */\n\
+             PP_FN void bbc_progpow_loop(unsigned int *mix, PP_CDAG const unsigned int *c_dag,\n\
+             unsigned int d0, unsigned int d1, unsigned int d2, unsigned int d3) {{\n\
+             unsigned int data;\n    unsigned int offset;\n    data = c_dag[offset];\n\
+             (void)data;\n    (void)offset;\n}}\n{LOOP_END}\n"
+        );
+        assert!(validate_loop(&unassigned).is_err());
+        assert!(validate_loop(&body("    data = c_dag[offset];")).is_err()); // reused offset
+        assert!(
+            validate_loop(&body(
+                "    offset = mix[2] % 4096u;\n    data = c_dag[offset];"
+            ))
+            .is_ok()
+        );
+        assert!(
+            validate_loop(&body(
+                "    offset = mix[2] % 4096u;\n    unsigned int offset;\n    data = c_dag[offset];"
+            ))
+            .is_err()
+        );
+        // Header and trailer are fixed.
+        assert!(validate_loop(&l.replace("unsigned int *mix", "unsigned int *mix2")).is_err());
+        assert!(validate_loop(&l.replace("}\n/* END", "}\n(void)data;\n/* END")).is_err());
+        assert!(validate_loop(&l.replace("cnt_math=1 */", "cnt_math=1 */ (void)data;")).is_err());
     }
 }

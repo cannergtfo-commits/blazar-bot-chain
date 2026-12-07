@@ -48,11 +48,21 @@ pub fn dag_layout(
             });
         }
     }
+    // Parts hold a power-of-two number of entries, so the usable size of one buffer is the
+    // largest power of two of entries that fits the cap, not the cap itself.
+    let usable = (6..=31u32)
+        .rev()
+        .map(|sh| (1u64 << sh).saturating_mul(ENTRY_BYTES))
+        .find(|b| *b <= max_alloc_bytes)
+        .unwrap_or(0);
     Err(GpuError::NoDevice(format!(
-        "the {} MiB DAG does not fit in {max_parts} buffers of at most {} MiB \
-         (CL_DEVICE_MAX_MEM_ALLOC_SIZE)",
+        "the {} MiB DAG does not fit: DAG buffers hold a power-of-two number of entries, so \
+         with CL_DEVICE_MAX_MEM_ALLOC_SIZE {} MiB each buffer can use only {} MiB, and at \
+         most {max_parts} buffers hold {} MiB",
         u64::from(entries).saturating_mul(ENTRY_BYTES) >> 20,
-        max_alloc_bytes >> 20
+        max_alloc_bytes >> 20,
+        usable >> 20,
+        usable.saturating_mul(u64::from(max_parts)) >> 20
     )))
 }
 
@@ -64,23 +74,86 @@ pub const DEBUG_NONCES_PER_LAUNCH: usize = 4096;
 pub const LAUNCH_QUANTUM: u32 = 256;
 /// Smallest search launch.
 pub const LAUNCH_MIN: u32 = 1024;
-/// Largest search launch (~0.25 s at 18 MH/s; the sizer normally stays near the target).
+/// Largest search launch (~0.23 s at 18 MH/s). A hash count, not a time: on slow devices
+/// the measured adaptation (and the [`LAUNCH_SLOW`] trip) is the safety, not this cap.
 pub const LAUNCH_MAX: u32 = 1 << 22;
-/// Target wall time of one search launch.
+/// Default target wall time of one search launch, and the OpenCL target (OpenCL gained
+/// nothing from longer launches on the RTX 2070 Super, and integrated GPUs share the
+/// display).
 pub const LAUNCH_TARGET: Duration = Duration::from_millis(100);
+/// OpenCL launch target.
+pub const LAUNCH_TARGET_OPENCL: Duration = LAUNCH_TARGET;
+/// CUDA launch target: fewer, longer launches recover the per-launch overhead (HoS
+/// re-check 8b559f8: allowed for CUDA only, with the [`LAUNCH_SLOW`] safety).
+pub const LAUNCH_TARGET_CUDA: Duration = Duration::from_millis(250);
+/// A launch slower than this trips the session safety: the next launch drops to
+/// [`LAUNCH_MIN`] and the target is halved for the rest of the session (a throttled or
+/// contended GPU must not creep back towards the 2 s Windows TDR at 2x per launch).
+pub const LAUNCH_SLOW: Duration = Duration::from_secs(1);
+/// The target never halves below this.
+pub const LAUNCH_TARGET_FLOOR: Duration = Duration::from_millis(10);
+/// Environment variable overriding the launch target in milliseconds (`BBC_LAUNCH_MS`),
+/// clamped to [`LAUNCH_MS_MIN`]..=[`LAUNCH_MS_MAX`]. OpenCL never goes above
+/// [`LAUNCH_TARGET_OPENCL`] (the override can only lower it there).
+pub const ENV_LAUNCH_MS: &str = "BBC_LAUNCH_MS";
+/// Lowest `BBC_LAUNCH_MS`.
+pub const LAUNCH_MS_MIN: u64 = 50;
+/// Highest `BBC_LAUNCH_MS`.
+pub const LAUNCH_MS_MAX: u64 = 250;
 /// Most candidates one [`chunked_search`] returns.
 pub const MAX_HITS: usize = 256;
+/// Diagnostics: with `BBC_LAUNCH_LOG=1`, every search launch writes one JSON line to stderr
+/// (`{"event":"launch","hashes":..,"us":..,"full":..,"target_ms":..,"slow_trips":..}`), for
+/// checking launch lengths against the TDR budget on real cards. Off by default.
+pub const ENV_LAUNCH_LOG: &str = "BBC_LAUNCH_LOG";
 
-/// Adaptive search-launch size: starts small, grows at most 2x per launch towards
-/// [`LAUNCH_TARGET`], shrinks immediately if a launch ran long.
+fn launch_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(ENV_LAUNCH_LOG).is_ok_and(|v| v == "1"))
+}
+
+/// Which device API a sizer is for (selects the default launch target).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchBackend {
+    /// CUDA ([`LAUNCH_TARGET_CUDA`]).
+    Cuda,
+    /// OpenCL ([`LAUNCH_TARGET_OPENCL`]).
+    OpenCl,
+}
+
+/// Launch target for `backend` with an optional `BBC_LAUNCH_MS` value (`launch_ms`, as
+/// given). An unparsable value is ignored (the default applies); a number is clamped to
+/// `LAUNCH_MS_MIN..=LAUNCH_MS_MAX`, and on OpenCL additionally to at most
+/// [`LAUNCH_TARGET_OPENCL`].
+pub fn launch_target(backend: LaunchBackend, launch_ms: Option<&str>) -> Duration {
+    let default = match backend {
+        LaunchBackend::Cuda => LAUNCH_TARGET_CUDA,
+        LaunchBackend::OpenCl => LAUNCH_TARGET_OPENCL,
+    };
+    let Some(ms) = launch_ms.and_then(|v| v.trim().parse::<u64>().ok()) else {
+        return default;
+    };
+    let t = Duration::from_millis(ms.clamp(LAUNCH_MS_MIN, LAUNCH_MS_MAX));
+    match backend {
+        LaunchBackend::Cuda => t,
+        LaunchBackend::OpenCl => t.min(LAUNCH_TARGET_OPENCL),
+    }
+}
+
+/// Adaptive search-launch size: starts small, grows at most 2x per launch towards the
+/// target, shrinks immediately if a launch ran long, and after a launch slower than
+/// [`LAUNCH_SLOW`] restarts at [`LAUNCH_MIN`] with half the target for the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaunchSizer {
     hashes: u32,
+    target: Duration,
+    slow_trips: u32,
 }
 
 impl Default for LaunchSizer {
+    /// [`LAUNCH_TARGET`] (100 ms).
     fn default() -> Self {
-        Self { hashes: LAUNCH_MIN }
+        Self::new(LAUNCH_TARGET)
     }
 }
 
@@ -91,16 +164,62 @@ fn quantize(h: u64) -> u32 {
 }
 
 impl LaunchSizer {
+    /// A sizer aiming at `target` per launch (clamped to
+    /// `LAUNCH_TARGET_FLOOR..=LAUNCH_MS_MAX ms`).
+    pub fn new(target: Duration) -> Self {
+        Self {
+            hashes: LAUNCH_MIN,
+            target: target.clamp(LAUNCH_TARGET_FLOOR, Duration::from_millis(LAUNCH_MS_MAX)),
+            slow_trips: 0,
+        }
+    }
+
+    /// A sizer for `backend`, honouring `BBC_LAUNCH_MS` from the environment.
+    pub fn for_backend(backend: LaunchBackend) -> Self {
+        let v = std::env::var(ENV_LAUNCH_MS).ok();
+        Self::new(launch_target(backend, v.as_deref()))
+    }
+
     /// Hashes for the next launch.
     pub fn hashes(&self) -> u32 {
         self.hashes
     }
 
-    /// Feed back how long a launch of `hashes` took.
+    /// Current target per launch (halved by each slow trip).
+    pub fn target(&self) -> Duration {
+        self.target
+    }
+
+    /// How many launches exceeded [`LAUNCH_SLOW`] this session.
+    pub fn slow_trips(&self) -> u32 {
+        self.slow_trips
+    }
+
+    /// Session safety, applied to every launch (full or cut): a launch slower than
+    /// [`LAUNCH_SLOW`] drops the next one to [`LAUNCH_MIN`] and halves the target.
+    /// Returns whether it tripped.
+    pub fn observe(&mut self, took: Duration) -> bool {
+        if took <= LAUNCH_SLOW {
+            return false;
+        }
+        self.hashes = LAUNCH_MIN;
+        self.target = self
+            .target
+            .checked_div(2)
+            .unwrap_or(LAUNCH_TARGET_FLOOR)
+            .max(LAUNCH_TARGET_FLOOR);
+        self.slow_trips = self.slow_trips.saturating_add(1);
+        true
+    }
+
+    /// Feed back how long a full launch of `hashes` took.
     pub fn record(&mut self, hashes: u32, took: Duration) {
+        if self.observe(took) {
+            return;
+        }
         let us = took.as_micros().max(1);
         let ideal = u128::from(hashes)
-            .saturating_mul(LAUNCH_TARGET.as_micros())
+            .saturating_mul(self.target.as_micros())
             .checked_div(us)
             .unwrap_or(0);
         let ideal = u64::try_from(ideal).unwrap_or(u64::MAX);
@@ -136,8 +255,10 @@ pub fn chunked_search(
         // The last launch of a range is cut to what is left (rounded up to the quantum):
         // a full-size launch there would hash up to ~100 ms of nonces that are dropped
         // and never counted (RTX 2070 Super, CUDA: 16.4 -> 17.3 MH/s with the cut).
+        // R3-L1: clamp before rounding, so a count near u64::MAX cannot overflow.
         let left = count
             .saturating_sub(done)
+            .min(u64::from(LAUNCH_MAX))
             .next_multiple_of(u64::from(LAUNCH_QUANTUM));
         let full = u64::from(h) <= left;
         let h = if full {
@@ -150,9 +271,21 @@ pub fn chunked_search(
         }
         let t = Instant::now();
         let r = launch(s, h)?;
+        let took = t.elapsed();
         if full {
-            // A cut launch is dominated by fixed overhead; it would shrink the sizer.
-            sizer.record(h, t.elapsed());
+            sizer.record(h, took);
+        } else {
+            // A cut launch is dominated by fixed overhead and would shrink the sizer, so
+            // it does not adapt it; it still trips the slow-launch safety.
+            sizer.observe(took);
+        }
+        if launch_log_enabled() {
+            eprintln!(
+                "{{\"event\":\"launch\",\"hashes\":{h},\"us\":{},\"full\":{full},\"target_ms\":{},\"slow_trips\":{}}}",
+                took.as_micros(),
+                sizer.target().as_millis(),
+                sizer.slow_trips()
+            );
         }
         let end = start.saturating_add(count);
         hits.extend(
@@ -203,6 +336,10 @@ mod tests {
         let big = u32::try_from(11 * GIB / 256).unwrap();
         assert_eq!(dag_layout(big, GIB, 16).map(|l| l.parts), Ok(11));
         assert!(dag_layout(bbc_e0, 128 << 20, 16).is_err()); // 24 parts
+        // The error names the usable (power-of-two) buffer size, not just the cap.
+        let e = dag_layout(bbc_e0, 48 << 20, 16).unwrap_err().to_string();
+        assert!(e.contains("48 MiB each buffer can use only 32 MiB"), "{e}");
+        assert!(e.contains("16 buffers hold 512 MiB"), "{e}");
         assert!(dag_layout(bbc_e0, 0, 16).is_err());
         assert!(dag_layout(63, GIB, 16).is_err());
         for cap_mib in [16u64, 100, 255, 256, 257, 1000, 2047, 4096] {
@@ -227,9 +364,10 @@ mod tests {
             assert_eq!(s.hashes() % LAUNCH_QUANTUM, 0);
         }
         assert_eq!(s.hashes(), LAUNCH_MAX);
-        // A launch that took 2 s drops straight to the 100 ms size.
-        s.record(LAUNCH_MAX, Duration::from_secs(2));
-        assert_eq!(s.hashes(), LAUNCH_MAX / 20 / 256 * 256);
+        // A launch that took 0.9 s drops straight to the 100 ms size (over 1 s would trip
+        // the slow-launch safety instead: see below).
+        s.record(LAUNCH_MAX, Duration::from_millis(900));
+        assert_eq!(s.hashes(), LAUNCH_MAX / 9 / 256 * 256);
         // 18 MH/s steady state: ~1.8M hashes per 100 ms.
         let mut s = LaunchSizer::default();
         for _ in 0..50 {
@@ -298,5 +436,178 @@ mod tests {
             Ok(SearchHits::default())
         });
         assert_eq!(r, Ok(vec![]));
+    }
+
+    #[test]
+    fn launch_target_per_backend_and_override() {
+        use LaunchBackend::{Cuda, OpenCl};
+        assert_eq!(launch_target(Cuda, None), Duration::from_millis(250));
+        assert_eq!(launch_target(OpenCl, None), Duration::from_millis(100));
+        // Override clamped to 50..=250; OpenCL can only be lowered.
+        for (v, cuda, ocl) in [
+            ("150", 150, 100),
+            (" 80 ", 80, 80),
+            ("1", 50, 50),
+            ("0", 50, 50),
+            ("50", 50, 50),
+            ("250", 250, 100),
+            ("251", 250, 100),
+            ("100000", 250, 100),
+            ("18446744073709551615", 250, 100),
+        ] {
+            assert_eq!(
+                launch_target(Cuda, Some(v)),
+                Duration::from_millis(cuda),
+                "{v}"
+            );
+            assert_eq!(
+                launch_target(OpenCl, Some(v)),
+                Duration::from_millis(ocl),
+                "{v}"
+            );
+        }
+        // Garbage is ignored.
+        for v in ["", "abc", "-5", "1.5", "99999999999999999999999"] {
+            assert_eq!(launch_target(Cuda, Some(v)), LAUNCH_TARGET_CUDA, "{v:?}");
+            assert_eq!(
+                launch_target(OpenCl, Some(v)),
+                LAUNCH_TARGET_OPENCL,
+                "{v:?}"
+            );
+        }
+        assert_eq!(LaunchSizer::default().target(), LAUNCH_TARGET);
+        assert_eq!(
+            LaunchSizer::new(Duration::ZERO).target(),
+            LAUNCH_TARGET_FLOOR
+        );
+        assert_eq!(
+            LaunchSizer::new(Duration::from_secs(5)).target(),
+            Duration::from_millis(LAUNCH_MS_MAX)
+        );
+        assert_eq!(LAUNCH_MAX, 1 << 22);
+    }
+
+    #[test]
+    fn cuda_sizer_settles_at_250ms_or_the_cap() {
+        // 18 MH/s: 250 ms would be 4.5M hashes, above LAUNCH_MAX (2^22, ~233 ms).
+        let mut s = LaunchSizer::new(LAUNCH_TARGET_CUDA);
+        for _ in 0..60 {
+            let h = s.hashes();
+            s.record(h, Duration::from_secs_f64(f64::from(h) / 18e6));
+        }
+        assert_eq!(s.hashes(), LAUNCH_MAX);
+        // 5 MH/s: ~1.25M hashes per launch.
+        let mut s = LaunchSizer::new(LAUNCH_TARGET_CUDA);
+        for _ in 0..60 {
+            let h = s.hashes();
+            s.record(h, Duration::from_secs_f64(f64::from(h) / 5e6));
+        }
+        let t = f64::from(s.hashes()) / 5e6;
+        assert!((0.22..=0.26).contains(&t), "{t}");
+    }
+
+    #[test]
+    fn slow_launch_drops_to_min_and_halves_target_for_the_session() {
+        let mut s = LaunchSizer::new(LAUNCH_TARGET_CUDA);
+        for _ in 0..40 {
+            let h = s.hashes();
+            s.record(h, Duration::from_micros(1));
+        }
+        assert_eq!(s.hashes(), LAUNCH_MAX);
+        // Exactly 1 s does not trip; just over does.
+        let mut t = s;
+        t.record(LAUNCH_MAX, LAUNCH_SLOW);
+        assert_eq!(t.slow_trips(), 0);
+        assert_eq!(t.target(), LAUNCH_TARGET_CUDA);
+        s.record(LAUNCH_MAX, LAUNCH_SLOW + Duration::from_millis(1));
+        assert_eq!(s.hashes(), LAUNCH_MIN);
+        assert_eq!(s.target(), Duration::from_millis(125));
+        assert_eq!(s.slow_trips(), 1);
+        // It grows back only towards the halved target.
+        for _ in 0..60 {
+            let h = s.hashes();
+            s.record(h, Duration::from_secs_f64(f64::from(h) / 4e6));
+        }
+        let t = f64::from(s.hashes()) / 4e6;
+        assert!(t <= 0.125 * 1.05, "{t}");
+        // Repeated trips halve again, down to the floor.
+        for _ in 0..20 {
+            s.observe(Duration::from_secs(3));
+        }
+        assert_eq!(s.target(), LAUNCH_TARGET_FLOOR);
+        assert_eq!(s.hashes(), LAUNCH_MIN);
+    }
+
+    /// Throttle model (HoS condition 2/5): a card running at 18 MH/s suddenly drops 8x
+    /// (TDR-adjacent at a 250 ms target). One launch may run long before it is measured;
+    /// after it, no launch of the session exceeds 1 s even at the throttled rate.
+    #[test]
+    fn throttled_gpu_never_runs_two_long_launches() {
+        for drop in [2.0f64, 4.0, 8.0, 16.0, 40.0] {
+            let mut s = LaunchSizer::new(LAUNCH_TARGET_CUDA);
+            let fast = 18e6;
+            let mut long = 0;
+            for i in 0..400 {
+                let rate = if i < 100 { fast } else { fast / drop };
+                let h = s.hashes();
+                let t = f64::from(h) / rate;
+                if t > LAUNCH_SLOW.as_secs_f64() {
+                    long += 1;
+                }
+                s.record(h, Duration::from_secs_f64(t));
+            }
+            assert!(long <= 1, "drop {drop}: {long} launches over 1 s");
+            if long == 1 {
+                assert!(s.target() <= Duration::from_millis(125));
+            }
+        }
+    }
+
+    #[test]
+    fn cut_launch_trips_the_safety_but_does_not_adapt() {
+        let mut s = LaunchSizer::new(LAUNCH_TARGET_CUDA);
+        for _ in 0..40 {
+            let h = s.hashes();
+            s.record(h, Duration::from_micros(1));
+        }
+        let before = s.hashes();
+        // A quick cut launch (short range) leaves the sizer alone.
+        chunked_search(&mut s, 0, 300, |_, _| Ok(SearchHits::default())).unwrap();
+        assert_eq!(s.hashes(), before);
+        // A cut launch slower than LAUNCH_SLOW still trips the safety.
+        chunked_search(&mut s, 0, 300, |_, _| {
+            std::thread::sleep(LAUNCH_SLOW + Duration::from_millis(20));
+            Ok(SearchHits::default())
+        })
+        .unwrap();
+        assert_eq!(s.hashes(), LAUNCH_MIN);
+        assert_eq!(s.slow_trips(), 1);
+        assert_eq!(s.target(), LAUNCH_TARGET_CUDA / 2);
+    }
+
+    /// R3-L1: a count within 255 of u64::MAX neither overflows nor shrinks the launch.
+    #[test]
+    fn chunked_search_count_near_u64_max_is_clamped() {
+        for count in [
+            u64::MAX,
+            u64::MAX - 1,
+            u64::MAX - 10,
+            u64::MAX - 255,
+            u64::MAX - 256,
+        ] {
+            let mut sz = LaunchSizer::default();
+            for _ in 0..10 {
+                let h = sz.hashes();
+                sz.record(h, Duration::from_micros(1));
+            }
+            let want = sz.hashes();
+            let mut first = 0u32;
+            let r = chunked_search(&mut sz, 0, count, |_, h| {
+                first = h;
+                Err(GpuError::Invalid("stop".into()))
+            });
+            assert!(r.is_err());
+            assert_eq!(first, want, "count {count}");
+        }
     }
 }

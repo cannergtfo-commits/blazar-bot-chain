@@ -8,7 +8,7 @@ use bbc_pow::progpow::ProgPowConfig;
 use std::path::PathBuf;
 
 pub use bbc_gpu_ffi::GpuError;
-pub use bbc_gpu_ffi::dll::harden_dll_search;
+pub use bbc_gpu_ffi::dll::{DLL_HARDEN_FAILED, harden_dll_search};
 
 /// Device-open options (CLI flags and test knobs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,8 +49,9 @@ pub trait GpuMiner: Send {
     /// epoch changed and compile the period kernel if the period changed. Returns seconds
     /// spent.
     fn prepare(&mut self, cfg: &ProgPowConfig, height: u64) -> Result<f64, GpuError>;
-    /// Hash `count` nonces from `start` in launches sized to ~100 ms each (never one long
-    /// launch: R-T6-L4); return up to 256 nonces in `[start, start + count)` whose final
+    /// Hash `count` nonces from `start` in launches sized to the backend's target (CUDA
+    /// 250 ms, OpenCL 100 ms, lowered by `BBC_LAUNCH_MS`; never one long launch: R-T6-L4,
+    /// see `layout::LaunchSizer`); return up to 256 nonces in `[start, start + count)` whose final
     /// hash's top 64 bits are `<= target_hi64`. Callers must re-verify every candidate.
     fn search(
         &mut self,

@@ -7,7 +7,9 @@ use crate::host::{
     DebugHash, GpuError, GpuMiner, GpuOptions, dag_geometry, debug_in_chunks, header_words,
 };
 use crate::kernel::{self, Backend, KernelConfig, MAX_DAG_PARTS};
-use crate::layout::{DAG_ITEMS_PER_LAUNCH, DagLayout, LaunchSizer, chunked_search, dag_layout};
+use crate::layout::{
+    DAG_ITEMS_PER_LAUNCH, DagLayout, LaunchBackend, LaunchSizer, chunked_search, dag_layout,
+};
 use bbc_gpu_ffi::opencl::{ClDag, ClDevice, ClKernels};
 use bbc_pow::progpow::{self, ProgPowConfig};
 use std::time::Instant;
@@ -45,7 +47,7 @@ impl OpenClMiner {
             dag: None,
             layout: None,
             period: None,
-            sizer: LaunchSizer::default(),
+            sizer: LaunchSizer::for_backend(LaunchBackend::OpenCl),
         })
     }
 
