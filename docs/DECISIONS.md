@@ -27,8 +27,8 @@ overturn any of these before launch.
   `UNAVAILABLE` rather than returning a partial range.
 * Logs are served for the **active chain only**. Bounds: ≤ 1000 blocks per call, ≤ 256
   logs per page, opaque cursor `<height>-<tx>-<log>` that must lie inside the range.
-  Residual (like HoS N11): the scan reads files while holding the chain lock; bounded by
-  the 1000-block range and the RPC cost weight 10.
+  Residual (like HoS N11), fixed by review W3-A: the scan no longer reads files under
+  the chain lock and stops at a 64 MiB / 100 ms per-call budget with a resume cursor.
 
 ### W3-3 Sub-call gas: the 63/64 rule (consensus-critical)
 * Spec: SPEC §5.3/§5.5 fix call depth (64), deny-by-default reentrancy and a revert scope
