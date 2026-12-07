@@ -256,10 +256,8 @@ fn logger_never_splits_a_line_on_controls() {
     }
 }
 
-/// Gap (INFO): `clean()` escapes only `char::is_control()` (Unicode Cc). Bidi overrides
-/// (U+202E, Cf) pass raw into unquoted text values and into JSON, and JSON lines carry raw U+2028/U+2029
-/// (serde_json does not escape them), which some viewers render as line breaks. No
-/// peer-supplied free text is logged today, so this is hardening only.
+/// Fixed (node-ops-r2, N7; was INFO): `clean()` also escapes bidi controls/isolates,
+/// zero-width/invisible format characters and U+2028/U+2029, in text and JSON.
 #[test]
 fn finding_logger_passes_bidi_and_unicode_line_separators() {
     let v = "x\u{202E}y\u{2028}z";
@@ -267,9 +265,9 @@ fn finding_logger_passes_bidi_and_unicode_line_separators() {
     // (with whitespace it is Debug-quoted and escaped).
     let w = "x\u{202E}y";
     let text = capture(Format::Text, || tracing::info!(target: "t", w, "m"));
-    assert!(text.contains('\u{202E}'), "{text:?}");
+    assert!(!text.contains('\u{202E}') && text.contains("\\u{202e}"), "{text:?}");
     let json = capture(Format::Json, || tracing::info!(target: "t", v, "m"));
-    assert!(json.contains('\u{202E}') && json.contains('\u{2028}'), "{json:?}");
+    assert!(!json.contains('\u{202E}') && !json.contains('\u{2028}'), "{json:?}");
 }
 
 /// Guard: `NodeConfig`'s `Debug` never shows the seed; neither does a range error.
@@ -286,17 +284,17 @@ fn seed_redacted_in_debug_and_validation_errors() {
     assert!(!format!("{e} {e:?}").contains(&seed));
 }
 
-/// Gap (LOW): a TOML **parse** error on the seed line echoes that line (the `toml` crate
-/// prints a source snippet) into `ConfigError::Parse`, which `main` prints to stderr. A
-/// typo in the seed line (e.g. a missing closing quote) puts the seed in the terminal /
-/// journal. Fix: map parse errors to line/column only, or redact `node_key_seed` lines.
+/// Fixed (node-ops-r2, N4; was LOW): a TOML parse error carries only line/column and
+/// the parser message (no source snippet); a `node_key_seed` line is reported as
+/// "value redacted", and long hex runs are redacted.
 #[test]
 fn finding_toml_parse_error_echoes_the_seed_line() {
     let seed = test_seed(0xcd);
     let e = NodeConfig::from_toml(&format!("node_key_seed = \"{seed}\nlisten = true\n"))
         .unwrap_err();
     let s = format!("{e}");
-    assert!(s.contains(&seed[..32]), "parse error no longer echoes the seed: fixed? {}", s.len());
+    assert!(!format!("{s} {e:?}").contains(&seed[..16]), "parse error echoes the seed");
+    assert!(s.contains("line 1"), "{s}");
 }
 
 async fn admin_peers(app: &axum::Router, xff: bool) -> serde_json::Value {
@@ -347,19 +345,22 @@ async fn finding_loopback_proxy_inherits_loopback_privileges() {
     assert!(r["result"].is_null() && r["error"].is_object(), "{r}");
 }
 
-/// Gap (MEDIUM for public testnet; documented as deferred in NODE.md): RateLimited is
-/// scored, and about 20 drops ban an honest peer for `ban_secs` (24 h default). The soak
-/// (run2) shows only RateLimited bans, all between honest soak nodes.
+/// Fixed (node-ops-r2, N1; was MEDIUM): RateLimited is no longer scored. Requested data
+/// is credited against the request ledger, an over-budget peer is throttled (reads paused)
+/// and, past `OVERRUN_LIMIT`, disconnected with a cool-down but never banned. Bans stay for
+/// provably invalid data. Regression: bbc-node tests/net.rs `*_with_default_limits_bans_nobody`.
 #[test]
 fn finding_rate_limited_alone_bans() {
     use bbc_p2p::policy::{BAN_THRESHOLD, Violation, penalty};
-    let p = penalty(Violation::RateLimited);
-    assert!(p > 0, "RateLimited no longer scored: fixed");
-    assert!(BAN_THRESHOLD.div_ceil(p) <= 20);
-    assert_eq!(bbc_node::config::Limits::default().ban_secs, 24 * 3600);
+    assert_eq!(penalty(Violation::RateLimited), 0, "RateLimited must not score");
+    assert!(penalty(Violation::InvalidPow) >= BAN_THRESHOLD, "invalid data still bans");
+    assert!(bbc_node::net::OVERRUN_LIMIT.as_secs() >= 5);
+    assert!(bbc_node::net::OVERRUN_COOLDOWN.as_secs() >= 30);
 }
 
-/// Gap (LOW-MEDIUM before public testnet): after a snapshot restart the node holds only
+/// Fixed (node-ops-r2, N2; was LOW-MEDIUM): recovery now also installs the older kept
+/// persistent snapshots on the recovered chain (verified like the loaded one) as reorg
+/// bases. Original gap: after a snapshot restart the node held only
 /// one in-memory reorg base (the installed snapshot, chain.rs:1277), while a node that
 /// never restarted holds a base every `snapshot_interval` back to `max_reorg_depth`. A
 /// reorg whose fork point is below the installed snapshot (possible within the
@@ -383,10 +384,11 @@ async fn finding_restart_leaves_one_reorg_base() {
     drop(a);
     let b = Node::new(c0).unwrap();
     assert_eq!(b.recovery().unwrap().0.snapshot, Some(64));
-    // Persistent snapshot 48 is on disk but not a reorg base.
+    // Persistent snapshot 48 is on disk and is now a reorg base too.
     assert!(FileStore::open(&dir).unwrap().snapshots().iter().any(|x| x.0 == 48));
+    assert_eq!(b.recovery().unwrap().0.extra_reorg_bases, 1);
     let after = b.chain.lock().unwrap().snapshot_count();
-    assert_eq!(after, 1, "only the installed snapshot is a reorg base");
+    assert!(after >= 2, "older on-disk snapshot seeded as a reorg base: {after}");
     // Default config does not tie persistent coverage to the reorg cap.
     let l = bbc_node::Limits::default();
     assert!(

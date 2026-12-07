@@ -333,7 +333,9 @@ fn parse_error(src: &str, e: &toml::de::Error) -> String {
     let line = src.lines().nth(line_no.saturating_sub(1)).unwrap_or("");
     let span_text = src.get(span.clone()).unwrap_or("");
     if line.contains("node_key_seed") || span_text.contains("node_key_seed") {
-        return format!("line {line_no}, column {col}: invalid node_key_seed line (value redacted)");
+        return format!(
+            "line {line_no}, column {col}: invalid node_key_seed line (value redacted)"
+        );
     }
     format!("line {line_no}, column {col}: {}", redact_hex(e.message()))
 }
@@ -365,7 +367,8 @@ fn redact_hex(m: &str) -> String {
 impl NodeConfig {
     /// Parse and validate TOML.
     pub fn from_toml(s: &str) -> Result<NodeConfig, ConfigError> {
-        let c: NodeConfig = toml::from_str(s).map_err(|e| ConfigError::Parse(parse_error(s, &e)))?;
+        let c: NodeConfig =
+            toml::from_str(s).map_err(|e| ConfigError::Parse(parse_error(s, &e)))?;
         c.validate()?;
         Ok(c)
     }

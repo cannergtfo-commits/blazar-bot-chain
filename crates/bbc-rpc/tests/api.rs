@@ -961,8 +961,9 @@ async fn loopback_mining_budget_is_separate_and_remote_stays_strict() {
     }
     assert!(limited, "the mining budget must run out");
 
-    // A remote caller (even through the loopback listener, e.g. a proxy) never gets the
-    // mining budget: two getWork calls (cost 4) exhaust the strict limit.
+    // A remote TCP peer (even on the loopback listener) never gets the mining budget:
+    // two getWork calls (cost 4) exhaust the strict limit. (A same-host reverse proxy
+    // would make remote callers loopback; NODE.md forbids that setup, N3.)
     let remote = http_app(&b, &cfg, "127.0.0.1:8645", "203.0.113.9:40000");
     assert_ne!(status_of(&remote, &gw).await, StatusCode::TOO_MANY_REQUESTS);
     assert_ne!(status_of(&remote, &gw).await, StatusCode::TOO_MANY_REQUESTS);
