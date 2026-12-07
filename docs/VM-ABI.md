@@ -128,5 +128,5 @@ vault module (`native` with module 5 ⇒ `NATIVE_FAILED`).
   `MockHost` for native unit tests.
 * `contracts/` (separate wasm32 workspace): `bbc-contract-env` binds `Host` to the imports
   (the **only** guest `unsafe`, in `mod ffi` and the `export!` macro's `no_mangle`), and
-  examples `token`, `nft`, `game`. `scripts/build-contracts.sh` builds them reproducibly
+  examples `token`, `nft`, `game`, `htlc` (cross-chain atomic swaps, docs/ATOMIC-SWAPS.md). `scripts/build-contracts.sh` builds them reproducibly
   for `wasm32v1-none`; `--check` verifies the committed fixtures in `crates/bbc-vm/tests/fixtures`. The build pins rustc `-C metadata` and remaps paths so the fixture bytes do not depend on checkout path, user, or `CARGO_HOME`.

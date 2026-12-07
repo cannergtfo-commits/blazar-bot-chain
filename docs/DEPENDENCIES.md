@@ -3,6 +3,7 @@
 | Crate | Used by | License | Why / assurance |
 |---|---|---|---|
 | `sha3` =0.12.0 (RustCrypto) | bbc-crypto, bbc-pow | MIT/Apache-2.0 | FIPS 202; widely used; KAT-tested here |
+| `sha3` =0.12.0, `proptest` 1 (dev) | contracts/examples/htlc (guest wasm) | MIT/Apache-2.0 | Plain SHA3-256 / Keccak-256 of an HTLC preimage, which must match the other chain (the host `hash` import is domain-tagged); checked against Python `hashlib` and EVM `keccak256` vectors. proptest: escrow-conservation property test |
 | `keccak` =0.2.2 (RustCrypto) | bbc-pow | MIT/Apache-2.0 | Keccak-f\[800\] for ProgPoW; checked by the published ProgPoW vectors |
 | `ml-dsa` =0.1.2 (RustCrypto) | bbc-crypto | MIT/Apache-2.0 | FIPS 204 pure Rust. **Not independently audited** (SPEC §3.2 audit gap). NIST ACVP keyGen/sigGen/sigVer vectors + libcrux differential tests + fuzzing; exact pin |
 | `bech32` =0.12.0 (rust-bitcoin) | bbc-crypto | MIT | BIP 350 reference-quality implementation |

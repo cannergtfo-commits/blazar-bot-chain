@@ -18,6 +18,7 @@ use bbc_vm::{CallContext, CallRequest, GasMeter, Vm, VmError, VmLimits, WasmiVm,
 const TOKEN: &[u8] = include_bytes!("fixtures/token.wasm");
 const NFT: &[u8] = include_bytes!("fixtures/nft.wasm");
 const GAME: &[u8] = include_bytes!("fixtures/game.wasm");
+const HTLC: &[u8] = include_bytes!("fixtures/htlc.wasm");
 
 const C: Address = Address([0xC0; 32]);
 const ALICE: Address = Address([1; 32]);
@@ -96,6 +97,11 @@ fn fixtures_pass_the_validator() {
             "game",
             GAME,
             &["init", "join", "step", "attack", "player"][..],
+        ),
+        (
+            "htlc",
+            HTLC,
+            &["lock", "claim", "refund", "get", "next_nonce", "swap_id"][..],
         ),
     ] {
         let info = validate(code, &VmLimits::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -252,4 +258,11 @@ fn game_defeat_mints_trophy_through_native_hook_atomically() {
     let bob = run(&mut h, GAME, ALICE, "player", &BOB.0).unwrap();
     assert_eq!(&bob[2..4], &[0, 0]); // hp 0, dead
     assert!(h.events.iter().any(|e| e.topic.0[..8] == *b"Defeated"));
+}
+
+#[test]
+fn htlc_fixture_denies_reentrancy() {
+    // The HTLC relies on CEI and on the VM refusing re-entry; pin the second layer.
+    let info = validate(HTLC, &VmLimits::default()).unwrap();
+    assert_eq!(info.reentrancy, bbc_vm::Reentrancy::Deny);
 }
