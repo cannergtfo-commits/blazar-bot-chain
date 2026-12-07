@@ -267,6 +267,21 @@ impl LogCollector {
         true
     }
 
+    /// Stop early on a backend budget (bytes / time): unless the page already ended, the
+    /// cursor resumes at the start of block `height` (the first block not scanned).
+    pub fn resume_at(&mut self, height: u64) {
+        if self.next.is_none() {
+            let pos = LogPos {
+                height,
+                tx: 0,
+                log: 0,
+            };
+            if pos > self.q.start {
+                self.next = Some(pos);
+            }
+        }
+    }
+
     /// The page; `scanned_to` is the last height actually examined.
     pub fn finish(self, scanned_to: u64) -> LogsPage {
         LogsPage {

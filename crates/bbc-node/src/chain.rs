@@ -228,6 +228,30 @@ fn tx_error_is_permanent(e: &TxError) -> bool {
     )
 }
 
+/// Authenticate a block's events file against its header: decode `raw` (absent = no
+/// events), attach each transaction's events to its stored receipt and recompute the
+/// receipts root. Pure (no chain state), so callers can run it without the chain lock.
+pub fn verify_block_events(
+    b: &bbc_types::Block,
+    receipts: Vec<bbc_runtime::Receipt>,
+    raw: Option<&[u8]>,
+) -> Option<Vec<Vec<bbc_runtime::Event>>> {
+    let mut per_tx = match raw {
+        Some(raw) => crate::events::decode(raw)?,
+        None => vec![Vec::new(); b.txs.len()],
+    };
+    if per_tx.len() != b.txs.len() || receipts.len() != b.txs.len() {
+        return None;
+    }
+    let mut leaves = Vec::with_capacity(b.txs.len());
+    for (mut r, evs) in receipts.into_iter().zip(per_tx.iter_mut()) {
+        r.events = core::mem::take(evs);
+        leaves.push(bbc_runtime::block::receipt_leaf(&r));
+        *evs = r.events;
+    }
+    (bbc_crypto::hash::merkle_root(&leaves) == b.header.receipts_root).then_some(per_tx)
+}
+
 impl ChainManager {
     /// New chain at genesis (allocations regtest-only, enforced by config).
     #[allow(clippy::too_many_arguments)]
@@ -330,29 +354,30 @@ impl ChainManager {
     /// chain or its events are missing, corrupt or do not match.
     pub fn block_events(&self, id: &Hash32) -> Option<Vec<Vec<bbc_runtime::Event>>> {
         let b = self.store.get_block(id)?;
-        if self.active_at(b.header.height) != Some(*id) {
+        let txids: Vec<Hash32> = b.txs.iter().map(|t| t.body.txid()).collect();
+        let receipts = self.block_receipts(id, b.header.height, &txids)?;
+        verify_block_events(&b, receipts, self.store.get_events(id).as_deref())
+    }
+
+    /// The stored receipts (without events) of the active block `id` at `height`, in the
+    /// order of `txids`. `None` if the block is not active or the index disagrees. Cheap
+    /// (in-memory); used to authenticate events outside the chain lock.
+    pub fn block_receipts(
+        &self,
+        id: &Hash32,
+        height: u64,
+        txids: &[Hash32],
+    ) -> Option<Vec<bbc_runtime::Receipt>> {
+        if self.active_at(height) != Some(*id) {
             return None;
         }
-        let mut per_tx = match self.store.get_events(id) {
-            Some(raw) => crate::events::decode(&raw)?,
-            None => vec![Vec::new(); b.txs.len()],
-        };
-        if per_tx.len() != b.txs.len() {
-            return None;
-        }
-        let mut leaves = Vec::with_capacity(b.txs.len());
-        for (t, evs) in b.txs.iter().zip(per_tx.iter_mut()) {
-            let txid = t.body.txid();
-            let loc = self.txs.get(&txid)?;
-            if loc.block != *id {
-                return None;
-            }
-            let mut r = loc.receipt.to_receipt(txid);
-            r.events = core::mem::take(evs);
-            leaves.push(bbc_runtime::block::receipt_leaf(&r));
-            *evs = r.events;
-        }
-        (bbc_crypto::hash::merkle_root(&leaves) == b.header.receipts_root).then_some(per_tx)
+        txids
+            .iter()
+            .map(|txid| {
+                let loc = self.txs.get(txid)?;
+                (loc.block == *id).then(|| loc.receipt.to_receipt(*txid))
+            })
+            .collect()
     }
 
     /// Best header tip height.

@@ -26,15 +26,32 @@ pub fn server_config(cfg: &crate::NodeConfig) -> bbc_rpc::server::ServerConfig {
     sc
 }
 
+/// Max bytes of events files one `bbc_getLogs` call reads (review W3-A).
+pub const LOGS_EVENT_BYTES_BUDGET: usize = 64 << 20;
+/// Max wall time one `bbc_getLogs` call spends scanning (review W3-A).
+pub const LOGS_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Backend wrapping a node.
 pub struct NodeBackend {
     node: Arc<Node>,
+    logs_bytes: usize,
+    logs_time: std::time::Duration,
 }
 
 impl NodeBackend {
     /// Wrap.
     pub fn new(node: Arc<Node>) -> Self {
-        NodeBackend { node }
+        NodeBackend {
+            node,
+            logs_bytes: LOGS_EVENT_BYTES_BUDGET,
+            logs_time: LOGS_TIME_BUDGET,
+        }
+    }
+    /// Override the per-call `bbc_getLogs` budgets (tests, tuning).
+    pub fn with_logs_budget(mut self, bytes: usize, time: std::time::Duration) -> Self {
+        self.logs_bytes = bytes;
+        self.logs_time = time;
+        self
     }
 }
 
@@ -147,29 +164,53 @@ impl StateBackend for NodeBackend {
         })
     }
 
+    /// `bbc_getLogs` (review W3-A): the chain lock is held only to snapshot the active
+    /// block ids and, per block, to copy its receipts (in-memory). Block and events reads,
+    /// decoding and receipts-root authentication run without the lock. Each call stops
+    /// after [`LOGS_EVENT_BYTES_BUDGET`] bytes of events files or [`LOGS_TIME_BUDGET`]
+    /// (whichever first, at least one block) and returns a cursor at the next block.
     fn logs(&self, q: &LogQuery) -> Result<LogsPage, BackendError> {
-        let c = lock(&self.node.chain);
-        let best = c.tip_height();
-        let mut col = LogCollector::new(q.clone(), c.params().network);
+        let (best, network, store, ids) = {
+            let c = lock(&self.node.chain);
+            let best = c.tip_height();
+            let first = q.start.height.max(1);
+            let last = q.to_height.min(best);
+            let ids: Vec<(u64, Hash32)> = (first..=last)
+                .map(|h| c.active_at(h).map(|id| (h, id)))
+                .collect::<Option<_>>()
+                .ok_or(BackendError::Unavailable)?;
+            (best, c.params().network, c.store().clone(), ids)
+        };
+        let mut col = LogCollector::new(q.clone(), network);
         let mut scanned = q.from_height.min(best);
-        let mut h = q.start.height.max(1);
-        while h <= q.to_height.min(best) {
-            let id = c.active_at(h).ok_or(BackendError::Unavailable)?;
-            let b = c.store().get_block(&id).ok_or(BackendError::Unavailable)?;
-            // Never serve unauthenticated or partial logs: a block whose events cannot
-            // be verified fails the whole call.
-            let per_tx = c.block_events(&id).ok_or(BackendError::Unavailable)?;
-            let view: Vec<(Hash32, &[bbc_runtime::Event])> = b
-                .txs
-                .iter()
-                .zip(&per_tx)
-                .map(|(t, e)| (t.body.txid(), e.as_slice()))
-                .collect();
-            scanned = h;
-            if !col.push_block(h, &id, &view) {
+        let started = std::time::Instant::now();
+        let mut bytes: usize = 0;
+        for (i, (h, id)) in ids.iter().enumerate() {
+            if i > 0 && (bytes >= self.logs_bytes || started.elapsed() >= self.logs_time) {
+                col.resume_at(*h);
                 break;
             }
-            h = h.saturating_add(1);
+            let b = store.get_block(id).ok_or(BackendError::Unavailable)?;
+            let txids: Vec<Hash32> = b.txs.iter().map(|t| t.body.txid()).collect();
+            // Re-checks that the block is still active (a reorg mid-scan fails the call).
+            let receipts = lock(&self.node.chain)
+                .block_receipts(id, *h, &txids)
+                .ok_or(BackendError::Unavailable)?;
+            let raw = store.get_events(id);
+            bytes = bytes.saturating_add(raw.as_ref().map_or(0, Vec::len));
+            // Never serve unauthenticated or partial logs: a block whose events cannot
+            // be verified fails the whole call.
+            let per_tx = crate::chain::verify_block_events(&b, receipts, raw.as_deref())
+                .ok_or(BackendError::Unavailable)?;
+            let view: Vec<(Hash32, &[bbc_runtime::Event])> = txids
+                .iter()
+                .zip(&per_tx)
+                .map(|(t, e)| (*t, e.as_slice()))
+                .collect();
+            scanned = *h;
+            if !col.push_block(*h, id, &view) {
+                break;
+            }
         }
         Ok(col.finish(scanned))
     }

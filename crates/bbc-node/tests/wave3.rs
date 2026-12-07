@@ -454,3 +454,51 @@ async fn mcp_on_a_live_node_mirrors_rpc_reads_and_has_no_signing_tools() {
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 }
+
+/// Review W3-A: a call stops at its byte budget (here: one events file) and hands back a
+/// cursor at the next block; following the cursors yields exactly the full result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_logs_stops_at_its_budget_and_resumes_by_cursor() {
+    let n = node(64);
+    let (contract, ids) = token_chain(&n, 3).await;
+    let full = call(
+        &api(&n),
+        "bbc_getLogs",
+        json!({"from_height": 1, "to_height": 10}),
+    )["result"]
+        .clone();
+    let tight = Api::new(
+        Arc::new(
+            NodeBackend::new(n.clone()).with_logs_budget(1, std::time::Duration::from_secs(60)),
+        ),
+        ApiConfig::default(),
+    );
+    let mut got = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut calls = 0;
+    loop {
+        let mut p = json!({"from_height": 1, "to_height": 10, "contract": contract.encode(Network::Regtest)});
+        if let Some(c) = &cursor {
+            p["cursor"] = json!(c);
+        }
+        let r = call(&tight, "bbc_getLogs", p)["result"].clone();
+        assert!(!r.is_null());
+        calls += 1;
+        got.extend(r["items"].as_array().unwrap().iter().cloned());
+        match r["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+        assert!(calls < 20, "cursor loop");
+    }
+    assert!(calls >= 3, "budget must split the scan: {calls}");
+    let want: Vec<Value> = full["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["contract"] == contract.encode(Network::Regtest))
+        .cloned()
+        .collect();
+    assert_eq!(got, want);
+    assert!(want.len() >= ids.len());
+}
