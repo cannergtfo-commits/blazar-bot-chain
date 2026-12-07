@@ -176,14 +176,42 @@ overturn any of these before launch.
   needs ordinary account-signed txs (CANCEL_OFFER, APPROVE 0, UNLOCK by the locker or
   expiry). Wallets should offer that next to REVOKE. Pinned by
   `revoke_leaves_session_made_offers_and_approvals_live`.
+* **Ships with a testnet/regtest regenesis, no fork height** (review d3d39c7 W3R3-a).
+  09cbbdf changes transaction validity: scope tag 5 is new (old nodes reject such
+  GRANTs), and NFT ops / token MINT through a session now need a cap scope (new nodes
+  reject txs old nodes accepted). Records stay byte-compatible (old grants carry no
+  `ItemCap`, so `cap_spent` has the same length), but replaying a history that contains
+  session item ops or session MINTs is **invalid** under the new rules. We do not add
+  an activation height: the only networks are private regtest/testnet devnets, and the
+  rule set is defined from genesis. Deploying 09cbbdf (wave3-r2) means a **chain reset**
+  of every long-lived devnet (new genesis, fresh data dirs); a network that must keep
+  its history would need a fork height first, which is a new decision and a new review.
+* Caps are **fixed windows** (`height / period_blocks`; the BBC cap, every `TokenCap`
+  and every `ItemCap` reset together), so a session can spend up to **2× a cap** in two
+  adjacent blocks across a boundary (review W3R3-e). Size caps for twice the per-period
+  figure, or use a long `period_blocks`. Documented in NATIVE-MODULES.
 
 ### W3-13 bbc_simulate gas cap (review d1a1606 R2-4)
 * `rpc_simulate_gas_cap` (default 5,000,000, range 100,000-30,000,000), same style as
   `rpc_call_gas_cap`. The dry run holds the chain lock. The tx is signed, so its gas
   can't be clamped: a tx with `gas_limit` above the cap is **refused**, not simulated
   (`ok: false`, reason `GasAboveSimulateCap`, detail with both numbers). The same applies
-  to the simulation inside `bbc_estimateFee` (its `storage_deposit_needed` is then "0",
-  as for any failed simulation). Admission and block building are unaffected.
+  to the simulation inside `bbc_estimateFee`. Admission and block building are
+  unaffected.
+* Review d3d39c7 W3R3-b/c (not consensus): `bbc_estimateFee` **with a `tx`** runs the same
+  chain-lock dry run, so it is charged the rate-limit weight of `bbc_simulate` (10
+  tokens; without a `tx` it stays 1). The weight is computed from the request
+  (`bbc_rpc::api::call_cost`), for named and positional params and for every item of a
+  batch. And when that dry run is refused (`GasAboveSimulateCap`) or fails validation,
+  the estimate no longer says `storage_deposit_needed: "0"`: that field is **absent**
+  and `storage_deposit_error` carries the same typed `Rejection` as `bbc_simulate`'s
+  `error`. A wallet must not sign `max_storage_deposit` from an estimate that has it.
+  (A *valid* tx that needs no deposit still reports `"0"`.)
+* Review d3d39c7 W3R3-f: `transfer_gas` assumes ML-DSA-65's fixed-width key and signature.
+  It is pinned to the executed gas of real transfers by `estimate_transfer_gas_is_exact`
+  (tests/adversarial, run by `scripts/ci.sh`) and, in the default `cargo test
+  --workspace`, by exact figures in `estimate_covers_a_first_spend_transfer`
+  (bbc-node). A new signature scheme or a variable-width field must update both.
 
 ### W3-14 RPC for indexers and wallets: full headers, coinbase, contract_address, transfer gas
 * Not consensus. `bbc_getBlock` adds `header` (every field, `pow_preimage`, canonical

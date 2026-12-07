@@ -606,12 +606,12 @@ mod node_rpc {
         r.get("result").unwrap_or_else(|| panic!("{r}")).clone()
     }
 
-    /// FINDING W3R3-c (LOW): `bbc_estimateFee` with a `tx` above `rpc_simulate_gas_cap`
-    /// returns `storage_deposit_needed: "0"` with no error, although the dry run was
-    /// refused (`bbc_simulate` says `GasAboveSimulateCap`). A wallet trusting it under-
-    /// sets `max_storage_deposit`; the same tx under the cap reports a non-zero deposit.
+    /// W3R3-c (fixed; was a LOW finding): `bbc_estimateFee` with a `tx` above
+    /// `rpc_simulate_gas_cap` returns the refusal (`storage_deposit_error`, no
+    /// `storage_deposit_needed`) instead of a silent `"0"`; under the cap it still
+    /// reports a non-zero deposit and no error.
     #[tokio::test]
-    async fn finding_estimate_fee_over_cap_reports_zero_deposit_silently() {
+    async fn estimate_fee_over_cap_returns_the_refusal_not_zero_deposit() {
         let kp = MlDsa65Keypair::from_seed(&[41; 32]);
         let addr = Address::from_public_key(SigScheme::MlDsa65, &kp.public_key());
         let cfg = NodeConfig {
@@ -645,17 +645,35 @@ mod node_rpc {
         let s_over = rpc(&api, "bbc_simulate", json!({"tx": hex_of(&over)}));
         assert_eq!(s_over["error"]["reason"], "GasAboveSimulateCap", "{s_over}");
         let e_over = rpc(&api, "bbc_estimateFee", json!({"tx": hex_of(&over)}));
-        assert_eq!(e_over["storage_deposit_needed"], "0", "{e_over}");
-        assert!(e_over.get("error").is_none(), "{e_over}");
+        assert!(e_over.get("storage_deposit_needed").is_none(), "{e_over}");
+        assert_eq!(
+            e_over["storage_deposit_error"]["reason"], "GasAboveSimulateCap",
+            "{e_over}"
+        );
+        assert!(e_under.get("storage_deposit_error").is_none(), "{e_under}");
     }
 
-    /// FINDING W3R3-b (LOW-MED, pre-existing): `bbc_estimateFee` with `tx` runs the same
-    /// dry run as `bbc_simulate` (under the chain lock, up to the simulate cap) but is
-    /// weighted 1 token instead of 10.
+    /// W3R3-b (fixed; was a LOW-MED finding): `bbc_estimateFee` with a `tx` runs the same
+    /// dry run as `bbc_simulate`, so it is charged the same 10 rate tokens (a request
+    /// without `tx` stays 1). Named and positional params, REST-style batches.
     #[test]
-    fn finding_estimate_fee_dry_run_is_10x_cheaper_than_simulate() {
+    fn estimate_fee_with_tx_costs_like_simulate() {
         let est = bbc_rpc::method("bbc_estimateFee").unwrap().cost;
         let sim = bbc_rpc::method("bbc_simulate").unwrap().cost;
         assert_eq!((est, sim), (1, 10));
+        let cost = |v: Value| {
+            let body = v.to_string();
+            jsonrpc::cost(&jsonrpc::parse(body.as_bytes()).unwrap())
+        };
+        let req = |params: Value| json!({"jsonrpc":"2.0","id":1,"method":"bbc_estimateFee","params":params});
+        assert_eq!(cost(req(json!({}))), 1);
+        assert_eq!(cost(req(json!({"gas_limit": 21000}))), 1);
+        assert_eq!(cost(req(json!({"tx": "00"}))), sim);
+        assert_eq!(cost(req(json!([null, "00"]))), sim);
+        assert_eq!(cost(req(json!([21000]))), 1);
+        assert_eq!(
+            cost(json!([req(json!({"tx": "00"})), req(json!({}))])),
+            sim + 1
+        );
     }
 }
