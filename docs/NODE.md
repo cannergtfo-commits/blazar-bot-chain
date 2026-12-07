@@ -327,6 +327,16 @@ side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
   acceptance run).
 * In-memory reorg snapshots are still full state clones (HoS L6); the JMT store replaces
   them.
+* Found by the wave2-node-ops soak (logs made it visible; not changed here, P2P DoS
+  policy needs HoS review): at regtest burst rates (~40 blocks/s from an un-throttled
+  local miner) an honest relaying peer exceeds `peer_msgs_per_sec` (200) and is banned
+  for 24 h with `RateLimited` (each over-limit message scores 5, so ~20 drops ban). Fix
+  options: do not charge solicited replies (blocks we asked for, `Headers` answering our
+  `GetHeaders`) to the message bucket, or drop without scoring until a sustained
+  overrun. Testnet's 30 s target makes this unreachable there; regtest soaks set
+  `peer_msgs_per_sec = 2000`.
+* The dial loop re-dials a manual (`connect`) peer every tick even when that peer has
+  banned us (handshake ok, then refused); now visible as budgeted log lines.
 * ASN-based netgroups, anchors and feeler connections; compact blocks.
 * Per-identity (rather than per-connection) build budgets; the global budget bounds
   reconnect churn.
