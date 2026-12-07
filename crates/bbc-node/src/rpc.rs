@@ -346,6 +346,8 @@ impl StateBackend for NodeBackend {
                         "rpc_simulate_gas_cap": cap,
                     })),
                 }),
+                status: None,
+                revert_data: None,
                 state_diff: Vec::new(),
             };
         }
