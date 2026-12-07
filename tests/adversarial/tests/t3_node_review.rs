@@ -47,13 +47,19 @@ fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
 
 #[test]
 fn tx_root_leaf0_binds_coinbase_height_and_chain() {
-    let cb = vec![CoinbaseOutput { address: Address([1; 32]), amount: 50 }];
+    let cb = vec![CoinbaseOutput {
+        address: Address([1; 32]),
+        amount: 50,
+    }];
     let txs = vec![tx(2, 0, 10)];
     let r = tx_root(7, 10, &cb, &txs);
     let mut cb2 = cb.clone();
     cb2[0].amount = 51;
     assert_ne!(tx_root(7, 10, &cb2, &txs), r, "amount");
-    cb2[0] = CoinbaseOutput { address: Address([3; 32]), amount: 50 };
+    cb2[0] = CoinbaseOutput {
+        address: Address([3; 32]),
+        amount: 50,
+    };
     assert_ne!(tx_root(7, 10, &cb2, &txs), r, "address");
     assert_ne!(tx_root(7, 11, &cb, &txs), r, "height");
     assert_ne!(tx_root(8, 10, &cb, &txs), r, "chain id");
@@ -127,7 +133,10 @@ fn finding_handshake_frames_use_post_auth_cap() {
 #[test]
 fn netgroup_v4_mapped_v6_and_v6_prefix() {
     let m = IpAddr::V6(Ipv4Addr::new(10, 1, 2, 3).to_ipv6_mapped());
-    assert_eq!(netgroup(&m), netgroup(&IpAddr::V4(Ipv4Addr::new(10, 1, 9, 9))));
+    assert_eq!(
+        netgroup(&m),
+        netgroup(&IpAddr::V4(Ipv4Addr::new(10, 1, 9, 9)))
+    );
     let a = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6));
     let b = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1));
     let c = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb9, 1, 2, 3, 4, 5, 6));
@@ -157,14 +166,22 @@ fn inbound_eviction_protects_oldest_per_group_and_useful() {
         });
     }
     let k = select_inbound_eviction(&peers, 4).unwrap();
-    assert!(k < 10, "evicts from the crowded attacker group, not an honest peer");
+    assert!(
+        k < 10,
+        "evicts from the crowded attacker group, not an honest peer"
+    );
 }
 
 // ---------------------------------------------------------------- addrman
 
 #[test]
 fn addrman_caps_hold_under_flood() {
-    let lim = AddrManLimits { per_group: 4, per_source: 16, max_new: 64, max_tried: 8 };
+    let lim = AddrManLimits {
+        per_group: 4,
+        per_source: 16,
+        max_new: 64,
+        max_tried: 8,
+    };
     let mut am = AddrMan::new(lim, 1);
     for s in 0..50u8 {
         let list: Vec<PeerAddr> = (0..200u16)
@@ -185,17 +202,34 @@ fn addrman_caps_hold_under_flood() {
 fn finding_addrman_new_table_first_come_no_eviction() {
     // FINDING T3R-M3: once `new` is full nothing is ever admitted again (no bucket eviction,
     // no secret-keyed bucketing, per-source quotas never decay). Flip when fixed.
-    let lim = AddrManLimits { per_group: 32, per_source: 256, max_new: 64, max_tried: 16 };
+    let lim = AddrManLimits {
+        per_group: 32,
+        per_source: 256,
+        max_new: 64,
+        max_tried: 16,
+    };
     let mut am = AddrMan::new(lim, 1);
     let flood: Vec<PeerAddr> = (0..64u8).map(|i| PeerAddr(v4(i, 0, 0, 1))).collect();
     assert_eq!(am.add(&flood, &v4(200, 0, 0, 1)), 64);
     let honest = [PeerAddr(v4(150, 1, 1, 1))];
-    assert_eq!(am.add(&honest, &v4(201, 0, 0, 1)), 0, "honest addr locked out");
+    assert_eq!(
+        am.add(&honest, &v4(201, 0, 0, 1)),
+        0,
+        "honest addr locked out"
+    );
     // Per-source quota is spent forever even after its addresses are dropped.
-    let lim = AddrManLimits { per_group: 32, per_source: 2, max_new: 64, max_tried: 16 };
+    let lim = AddrManLimits {
+        per_group: 32,
+        per_source: 2,
+        max_new: 64,
+        max_tried: 16,
+    };
     let mut am = AddrMan::new(lim, 1);
     let src = v4(9, 9, 9, 9);
-    assert_eq!(am.add(&[PeerAddr(v4(1, 0, 0, 1)), PeerAddr(v4(2, 0, 0, 1))], &src), 2);
+    assert_eq!(
+        am.add(&[PeerAddr(v4(1, 0, 0, 1)), PeerAddr(v4(2, 0, 0, 1))], &src),
+        2
+    );
     am.mark_bad(&v4(1, 0, 0, 1));
     am.mark_bad(&v4(2, 0, 0, 1));
     assert_eq!(am.add(&[PeerAddr(v4(3, 0, 0, 1))], &src), 0);
@@ -205,13 +239,21 @@ fn finding_addrman_new_table_first_come_no_eviction() {
 
 #[test]
 fn mempool_rejected_insert_changes_nothing_and_caps_hold() {
-    let lim = PoolLimits { max_txs: 4, max_bytes: usize::MAX, max_per_sender: 2 };
+    let lim = PoolLimits {
+        max_txs: 4,
+        max_bytes: usize::MAX,
+        max_per_sender: 2,
+    };
     let mut p = Mempool::new(lim);
     for s in 0..4u8 {
         p.insert(tx(s, 0, 100)).unwrap();
     }
     let before = (p.len(), p.total_bytes());
-    assert_eq!(p.insert(tx(9, 0, 105)), Err(PoolError::PoolFull), "below the 10% bump");
+    assert_eq!(
+        p.insert(tx(9, 0, 105)),
+        Err(PoolError::PoolFull),
+        "below the 10% bump"
+    );
     assert_eq!((p.len(), p.total_bytes()), before);
     assert!(p.check_invariants());
     let _ = p.insert(tx(0, 1, 100));
@@ -224,12 +266,19 @@ fn finding_mempool_eviction_leaves_nonce_gaps() {
     // evicting a sender's lowest nonce leaves its higher-rate descendants stranded
     // (unminable, still occupying space until expiry). Flip when eviction is
     // descendant-aware (evict highest nonce first / package rate).
-    let lim = PoolLimits { max_txs: 3, max_bytes: usize::MAX, max_per_sender: 8 };
+    let lim = PoolLimits {
+        max_txs: 3,
+        max_bytes: usize::MAX,
+        max_per_sender: 8,
+    };
     let mut p = Mempool::new(lim);
     p.insert(tx(1, 0, 10)).unwrap(); // low-rate parent
     p.insert(tx(1, 1, 1_000)).unwrap(); // high-rate child
     p.insert(tx(2, 0, 500)).unwrap();
     p.insert(tx(3, 0, 100)).unwrap(); // evicts sender 1 nonce 0
     assert!(p.at_nonce(&Address([1; 32]), 0).is_none());
-    assert!(p.at_nonce(&Address([1; 32]), 1).is_some(), "stranded nonce-1 child remains");
+    assert!(
+        p.at_nonce(&Address([1; 32]), 1).is_some(),
+        "stranded nonce-1 child remains"
+    );
 }

@@ -94,22 +94,10 @@ fn plant_path(d: &Path, prelude: &str) {
 #[test]
 fn check_unsafe_still_sees_path_after_raw_bytes_chars_and_lifetimes() {
     let cases: [(&str, &str); 11] = [
-        (
-            "raw-hash-quotes",
-            "pub const S: &str = r#\" \" // /* \"#;",
-        ),
-        (
-            "raw-hash2",
-            "pub const S: &str = r##\"foo\"#bar\"##;",
-        ),
-        (
-            "raw-embed-hash",
-            "pub const S: &str = r#\"foo#\"#;",
-        ),
-        (
-            "byte-raw",
-            "pub const S: &[u8] = br#\"// /* \" \"#;",
-        ),
+        ("raw-hash-quotes", "pub const S: &str = r#\" \" // /* \"#;"),
+        ("raw-hash2", "pub const S: &str = r##\"foo\"#bar\"##;"),
+        ("raw-embed-hash", "pub const S: &str = r#\"foo#\"#;"),
+        ("byte-raw", "pub const S: &[u8] = br#\"// /* \" \"#;"),
         ("byte-string", "pub const S: &[u8] = b\"//\";"),
         ("char-escaped-quote", "pub const C: char = '\\'';"),
         ("byte-char-dquote", "pub const C: u8 = b'\"';"),
@@ -127,7 +115,10 @@ fn check_unsafe_still_sees_path_after_raw_bytes_chars_and_lifetimes() {
     // cfg(windows) modules are still text-scanned on Linux.
     assert!(!passes_after("cfg-windows-include", |d| {
         write(&d.join("tools/x.rs"), OUTSIDE);
-        append(&d.join(GPU).join("src/lib.rs"), "#[cfg(windows)] pub mod win;\n");
+        append(
+            &d.join(GPU).join("src/lib.rs"),
+            "#[cfg(windows)] pub mod win;\n",
+        );
         write(
             &d.join(GPU).join("src/win.rs"),
             "include!(\"../../../../tools/x.rs\");\n",
@@ -195,7 +186,11 @@ fn depinfo_allowlist_is_narrow_and_realpath_resolves_dotdot_and_symlinks() {
             .current_dir(&d)
             .output()
             .unwrap();
-        assert!(o.status.success(), "{tag}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(
+            o.status.success(),
+            "{tag}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
         let ok = Command::new("python3")
             .arg(&check)
             .arg(&d)

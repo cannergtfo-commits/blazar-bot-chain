@@ -123,14 +123,23 @@ fn check_unsafe_rejects_out_of_workspace_path_deps() {
     let add_dep = |d: &Path, line: &str| {
         let t = d.join(GPU).join("Cargo.toml");
         let s = std::fs::read_to_string(&t).unwrap();
-        std::fs::write(&t, s.replacen("[dependencies]\n", &format!("[dependencies]\n{line}\n"), 1))
-            .unwrap();
+        std::fs::write(
+            &t,
+            s.replacen("[dependencies]\n", &format!("[dependencies]\n{line}\n"), 1),
+        )
+        .unwrap();
     };
     for (tag, line) in [
         ("pathdep", "evil = { path = \"../../tools/evil\" }"),
-        ("pathdep-quoted", "evil = { \"path\" = \"../../tools/evil\" }"),
+        (
+            "pathdep-quoted",
+            "evil = { \"path\" = \"../../tools/evil\" }",
+        ),
         ("pathdep-dotted", "evil.path = \"../../tools/evil\""),
-        ("pathdep-ml", "evil = { path = \"\"\"../../tools/evil\"\"\" }"),
+        (
+            "pathdep-ml",
+            "evil = { path = \"\"\"../../tools/evil\"\"\" }",
+        ),
         ("pathdep-lit", "evil = { path = '../../tools/evil' }"),
     ] {
         assert!(
@@ -180,9 +189,18 @@ fn check_unsafe_rejects_out_of_workspace_path_deps() {
         );
     }));
     for (tag, patch) in [
-        ("patch", "\n[patch.crates-io]\nsha3 = { path = \"tools/sha3\" }\n"),
-        ("patch-git", "\n[patch.'https://github.com/x/y']\nsha3 = { path = \"tools/sha3\" }\n"),
-        ("replace", "\n[replace]\n\"sha3:0.12.0\" = { path = \"tools/sha3\" }\n"),
+        (
+            "patch",
+            "\n[patch.crates-io]\nsha3 = { path = \"tools/sha3\" }\n",
+        ),
+        (
+            "patch-git",
+            "\n[patch.'https://github.com/x/y']\nsha3 = { path = \"tools/sha3\" }\n",
+        ),
+        (
+            "replace",
+            "\n[replace]\n\"sha3:0.12.0\" = { path = \"tools/sha3\" }\n",
+        ),
     ] {
         assert!(
             !passes_after(tag, |d| append(&d.join("Cargo.toml"), patch)),
@@ -203,9 +221,18 @@ fn check_unsafe_rejects_out_of_workspace_path_deps() {
 #[test]
 fn check_unsafe_rejects_aliased_include() {
     for (tag, code) in [
-        ("alias-include", "use core::include as inc;\ninc!(\"../../../tools/x.rs\");\n"),
-        ("alias-std", "use std::include as i2;\ni2!(\"../../../tools/x.rs\");\n"),
-        ("alias-group", "use core::{include as i3};\ni3!(\"../../../tools/x.rs\");\n"),
+        (
+            "alias-include",
+            "use core::include as inc;\ninc!(\"../../../tools/x.rs\");\n",
+        ),
+        (
+            "alias-std",
+            "use std::include as i2;\ni2!(\"../../../tools/x.rs\");\n",
+        ),
+        (
+            "alias-group",
+            "use core::{include as i3};\ni3!(\"../../../tools/x.rs\");\n",
+        ),
         ("raw-ident", "r#include!(\"../../../tools/x.rs\");\n"),
         ("path-call", "core::include ! (\"../../../tools/x.rs\");\n"),
     ] {
@@ -261,7 +288,10 @@ fn check_unsafe_scans_module_dirs_named_target() {
     }));
     // A clean module directory named target is fine.
     assert!(passes_after("target-clean", |d| {
-        write(&d.join(FFI).join("src/target/mod.rs"), "//! m\n/// x\npub fn x() {}\n");
+        write(
+            &d.join(FFI).join("src/target/mod.rs"),
+            "//! m\n/// x\npub fn x() {}\n",
+        );
         append(&d.join(FFI).join("src/lib.rs"), "/// m\npub mod target;\n");
     }));
 }
