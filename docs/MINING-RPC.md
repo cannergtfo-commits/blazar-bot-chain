@@ -1,10 +1,10 @@
 # Mining RPC: getwork / submit (v2)
 
 Status: **spec for testnet/regtest**. The methods exist in `bbc-rpc` (`bbc_getWork`,
-`bbc_submitWork`) against a backend trait; the real node backend is track T3 and is not
-built yet, so `bbc-miner` is tested against a mock node that serves this exact interface
-and verifies submissions with `bbc-pow` (`crates/bbc-miner/tests/mock_node.rs`). Stratum
-over TLS (pools) is a later T6 item and is **not** implemented. v2 (this document)
+`bbc_submitWork`). The real node backend in `bbc-node` serves this exact v2 interface
+(loopback-only; writes must be enabled for submit). `bbc-miner` is also tested against a
+mock node (`crates/bbc-miner/tests/mock_node.rs`) that verifies submissions with `bbc-pow`.
+Stratum over TLS (pools) is a later T6 item and is **not** implemented. v2 (this document)
 replaces v1: a v1 node's work is refused (`version` is mandatory).
 
 ## Transport
@@ -67,7 +67,7 @@ Before mining, the miner rebuilds the header (`nonce` = 0, `mix_hash` = 0), reco
 odd-leaf rule as `merkle_root`). A node can therefore not make the miner work for a block
 that pays someone else, sits on another chain, or does not match the header it claims.
 
-**Coinbase id (proposal; T3/T4 must adopt it, or v2 changes):**
+**Coinbase id (adopted as consensus by T3):**
 
 ```
 coinbase_id = tagged_hash("BBC/v1/coinbase",
@@ -75,8 +75,10 @@ coinbase_id = tagged_hash("BBC/v1/coinbase",
 ```
 
 (`bbc_types::coinbase_id`). It is leaf 0 of `tx_root`; the other leaves are the block's
-transaction ids in block order. Amounts are not checked against the emission schedule by
-the miner (the node and consensus do that); the miner checks only *who* is paid.
+transaction **wtxids** (witness-committing, R27-M2) in block order. The miner checks only
+leaf 0 (who is paid) via `merkle_root_from_first` and does not inspect the other leaves.
+Amounts are not checked against the emission schedule by the miner (the node and consensus
+do that).
 Hex fields accept an optional `0x` prefix, either case, hex digits only (`+`/`-` signs are
 refused). Proposed optional later fields: `period`, `expires_ms`.
 

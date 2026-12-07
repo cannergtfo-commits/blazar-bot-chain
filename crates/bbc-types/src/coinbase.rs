@@ -1,17 +1,16 @@
-//! Coinbase commitment for getwork v2 (R-T6-M3).
+//! Coinbase commitment (getwork v2, R-T6-M3; adopted by T3 as consensus, see
+//! [`crate::block`]).
 //!
-//! **Proposal from T6, not yet consensus.** No block-body format exists yet; getwork v2
-//! needs one so a miner can check that the header it mines pays it. The coinbase is
-//! committed as leaf 0 of the header's `tx_root` ([`bbc_crypto::hash::merkle_root`] over
-//! `[coinbase_id, tx_id_1, ...]`), and
+//! The coinbase is committed as leaf 0 of the header's `tx_root`
+//! ([`bbc_crypto::hash::merkle_root`] over `[coinbase_id, wtxid_1, ...]`), and
 //!
 //! ```text
 //! coinbase_id = H("BBC/v1/coinbase", chain_id u32 LE || height u64 LE || n u64 LE ||
 //!                 (address 32 bytes || amount u128 LE) * n)
 //! ```
 //!
-//! T3/T4 must adopt (or replace, updating T6) this before a node serves getwork v2 for
-//! real blocks.
+//! A miner checks only leaf 0 (who is paid) via `merkle_root_from_first`; the other
+//! leaves are the block's transactions by **wtxid** (T3 choice, see `block`).
 
 use crate::encode::put;
 use crate::{Address, Hash32, Height};

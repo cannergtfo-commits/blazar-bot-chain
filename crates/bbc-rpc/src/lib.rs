@@ -178,19 +178,27 @@ pub const METHODS: &[Method] = &[
         rest: "GET /v1/fees",
         kind: Kind::Read,
         summary: "Exact next-block base fee plus suggested tips and the no-burn 50/50 miner/vault split of gas_limit × base fee; deterministic from the head header.",
-        params: &[p(
-            "gas_limit",
-            T::U64,
-            false,
-            "Optional gas limit to price a whole tx.",
-        )],
+        params: &[
+            p(
+                "gas_limit",
+                T::U64,
+                false,
+                "Optional gas limit to price a whole tx.",
+            ),
+            p(
+                "tx",
+                T::Hex,
+                false,
+                "Optional signed tx (hex): adds storage_deposit_needed (the max_storage_deposit to sign) from a dry run.",
+            ),
+        ],
         cost: 1,
     },
     Method {
         name: "bbc_simulate",
         rest: "POST /v1/simulate",
         kind: Kind::Read,
-        summary: "Dry-run a signed tx against head state: gas used, base_fee_to_miner_pool (alias base_fee_to_miner) / base_fee_to_vault / tip_to_miner, state diff, typed error. Never broadcasts.",
+        summary: "Dry-run a signed tx against head state: gas used, base_fee_to_miner_pool (alias base_fee_to_miner) / base_fee_to_vault / tip_to_miner, storage_deposit_needed, state diff, typed error. Never broadcasts.",
         params: &[p(
             "tx",
             T::Hex,
@@ -234,15 +242,35 @@ pub const METHODS: &[Method] = &[
         name: "bbc_getWork",
         rest: "GET /v1/mining/work",
         kind: Kind::Read,
-        summary: "Mining template: pow pre-image hash, height (epoch), target, for a payout address.",
-        params: &[p("address", T::Address, true, "Payout address.")],
+        summary: "Mining template v2 (docs/MINING-RPC.md): network, chain_id, genesis_hash, algo, epoch, header fields, coinbase paying the address, coinbase_branch. Loopback callers only.",
+        params: &[
+            p("address", T::Address, true, "Payout address."),
+            p(
+                "network",
+                T::Str,
+                false,
+                "If given, must equal the node's network.",
+            ),
+            p(
+                "chain_id",
+                T::U64,
+                false,
+                "If given, must equal the node's chain id.",
+            ),
+            p(
+                "genesis_hash",
+                T::Hash,
+                false,
+                "If given, must equal the node's genesis id.",
+            ),
+        ],
         cost: 2,
     },
     Method {
         name: "bbc_submitWork",
         rest: "POST /v1/mining/submit",
         kind: Kind::Write,
-        summary: "Submit nonce + mix for a template; returns accepted/stale/invalid. Off by default (allow_writes).",
+        summary: "Submit nonce + mix for a template; returns accepted/stale/invalid. Off by default (allow_writes). Loopback callers only.",
         params: &[
             p("template", T::Hash, true, "Template id from bbc_getWork."),
             p("nonce", T::U64, true, "Nonce."),

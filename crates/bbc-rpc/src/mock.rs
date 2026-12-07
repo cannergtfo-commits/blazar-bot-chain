@@ -56,7 +56,7 @@ pub struct MockBackend {
     inner: Mutex<Inner>,
 }
 
-pub(crate) fn network_name(n: Network) -> &'static str {
+fn network_name(n: Network) -> &'static str {
     match n {
         Network::Mainnet => "mainnet",
         Network::Testnet => "testnet",
@@ -313,6 +313,7 @@ impl MockBackend {
         touched.sort();
         touched.dedup();
         let before: Vec<_> = touched.iter().map(|a| sandbox.account(a)).collect();
+        let needed = bbc_runtime::storage_deposit_needed(&mut sandbox, &env, tx).unwrap_or(0);
         match apply_tx(&mut sandbox, &env, tx) {
             Ok(r) => {
                 let state_diff = touched
@@ -335,6 +336,7 @@ impl MockBackend {
                     gas_used: r.gas_used,
                     fees: TxFees::from_receipt(&r, self.params.network),
                     height: env.height,
+                    storage_deposit_needed: needed.to_string(),
                     error: None,
                     state_diff,
                 }
@@ -345,6 +347,7 @@ impl MockBackend {
                 gas_used: 0,
                 fees: TxFees::zero(self.params.network),
                 height: env.height,
+                storage_deposit_needed: "0".to_string(),
                 error: Some(rejection(&e)),
                 state_diff: Vec::new(),
             },
@@ -539,31 +542,46 @@ impl StateBackend for MockBackend {
     }
 
     fn work(&self, payout: &Address) -> Result<Work, BackendError> {
+        // A self-consistent v2 template (the mock has no PoW, so submissions are refused).
+        if bbc_consensus::miner_pool::is_reserved_address(payout) {
+            return Err(BackendError::Rejected(Rejection {
+                reason: "ReservedAddress".to_string(),
+                detail: None,
+            }));
+        }
         let head = self.head();
-        let template = tagged_hash("BBC/v1/mock-template", &[head.id.as_bytes(), &payout.0]);
+        let height = head.height.saturating_add(1);
+        let outputs = [(
+            *payout,
+            bbc_consensus::emission::block_reward(&self.params, height),
+        )];
+        let leaves = [bbc_types::coinbase_id(
+            self.params.chain_id,
+            height,
+            &outputs,
+        )];
         let header = bbc_types::BlockHeader {
             version: bbc_types::header::HEADER_VERSION,
             chain_id: self.params.chain_id,
-            height: head.height.saturating_add(1),
+            height,
             prev_id: head.id,
             timestamp: head
                 .timestamp
                 .saturating_add(self.params.target_block_time_secs),
-            tx_root: Hash32::ZERO,
+            tx_root: bbc_crypto::hash::merkle_root(&leaves),
             state_root: Hash32::ZERO,
-            receipts_root: Hash32::ZERO,
+            receipts_root: bbc_crypto::hash::merkle_root(&[]),
             target: self.params.pow_limit,
-            base_fee: head.base_fee,
+            base_fee: next_base_fee(&self.params, head.base_fee, head.gas_used),
             gas_used: 0,
             gas_limit: self.params.block_gas_limit,
             nonce: 0,
             mix_hash: Hash32::ZERO,
         };
-        // Mock: one output paying the whole (illustrative) reward to the payout address.
-        let outputs = [(*payout, bbc_types::BASE_UNITS_PER_BBC)];
+        let template = tagged_hash("BBC/v1/mock-template", &[header.id().as_bytes()]);
         Ok(Work::build(
             &self.params,
-            &self.genesis,
+            &self.genesis_id(),
             &template,
             header,
             &outputs,

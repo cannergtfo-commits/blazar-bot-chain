@@ -1604,3 +1604,32 @@ fn l3_second_unstake_restarts_unbonding() {
         TxStatus::Failed(ExecFailure::Vault(VaultError::NotMatured))
     );
 }
+
+/// T3: simulate reports the deposit a tx needs even when its signed cap is too low,
+/// and the dry run never touches state.
+#[test]
+fn storage_deposit_needed_reports_uncapped_charge_without_mutating() {
+    let a = user(1);
+    let mut s = funded(&[&a]);
+    let c = deployed_probe(&mut s, &a);
+    let slot = deposit::for_bytes(deposit::slot_bytes(1, 100).unwrap()).unwrap();
+    let root = s.state_root();
+    let tx = capped(&a, 1, put_action(c, vec![7; 100]), 0, false);
+    assert_eq!(
+        crate::storage_deposit_needed(&mut s, &env(), &tx).unwrap(),
+        slot
+    );
+    assert_eq!(s.state_root(), root);
+    // Signing exactly that cap then succeeds.
+    let tx = capped(&a, 1, put_action(c, vec![7; 100]), slot, false);
+    assert_eq!(
+        apply_tx(&mut s, &env(), &tx).unwrap().status,
+        TxStatus::Success
+    );
+    // Invalid txs report the same error as apply_tx.
+    let bad = capped(&a, 9, put_action(c, vec![7; 1]), 0, false);
+    assert!(matches!(
+        crate::storage_deposit_needed(&mut s, &env(), &bad),
+        Err(TxError::BadNonce { .. })
+    ));
+}

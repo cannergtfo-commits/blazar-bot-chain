@@ -77,10 +77,16 @@ pub mod tags {
     pub const STATE_CODE: &str = "BBC/v1/state-code";
     /// Receipt leaf for the block receipts root.
     pub const RECEIPT: &str = "BBC/v1/receipt";
-    /// Coinbase commitment (chain id, height, payout outputs): leaf 0 of `tx_root`.
-    /// PROPOSAL from T6 (getwork v2, R-T6-M3); T3/T4 must adopt or replace it before a
-    /// node serves getwork v2 for real blocks.
+    /// Coinbase commitment `coinbase_id` (chain id, height, payout outputs): leaf 0 of
+    /// the block `tx_root` (getwork v2 / R-T6-M3, adopted by T3; see `bbc_types::coinbase`).
     pub const COINBASE: &str = "BBC/v1/coinbase";
+    /// P2P identity transcript signed by the ML-DSA node key over the TLS exporter
+    /// (SPEC §3.4, track T3).
+    pub const P2P_IDENTITY: &str = "BBC/v1/p2p-identity";
+    /// P2P node id: `H(NODE_ID, scheme_id || public key)`.
+    pub const NODE_ID: &str = "BBC/v1/node-id";
+    /// Mining template id served by `bbc_getWork` (node-local, not consensus).
+    pub const WORK_TEMPLATE: &str = "BBC/v1/work-template";
 }
 
 /// `SHA3-256(len(tag) || tag || part_0 || part_1 || ...)`.

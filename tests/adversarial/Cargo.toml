@@ -23,6 +23,8 @@ bbc-mempool = { path = "../../crates/bbc-mempool" }
 bbc-vm = { path = "../../crates/bbc-vm" }
 bbc-rpc = { path = "../../crates/bbc-rpc" }
 bbc-mcp = { path = "../../crates/bbc-mcp" }
+# Added by security review 5c6527c (security/t3-node).
+bbc-p2p = { path = "../../crates/bbc-p2p" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 tower = { version = "0.5", features = ["util"] }

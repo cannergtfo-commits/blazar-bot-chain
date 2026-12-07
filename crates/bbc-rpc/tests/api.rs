@@ -230,7 +230,14 @@ fn writes_can_be_disabled_and_admin_is_hidden() {
     let r = rpc(&a, json!({"jsonrpc":"2.0","id":1,"method":"admin_peers"}));
     assert_eq!(r["error"]["code"], errors::METHOD_NOT_FOUND);
     let ok = a
-        .call("admin_peers", &Value::Null, Caller { admin: true })
+        .call(
+            "admin_peers",
+            &Value::Null,
+            Caller {
+                admin: true,
+                loopback: true,
+            },
+        )
         .unwrap();
     assert_eq!(ok["peers"], json!([]));
 }

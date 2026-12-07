@@ -1,0 +1,231 @@
+//! `StateBackend` over a live [`Node`].
+
+use crate::node::{Node, lock};
+use bbc_rpc::backend::*;
+use bbc_rpc::fees::TxFees;
+use bbc_rpc::mock::{receipt_status, rejection};
+use bbc_state::StateView;
+use bbc_types::encode::Canonical;
+use bbc_types::params::ChainParams;
+use bbc_types::{Address, Hash32, SignedTx};
+use std::sync::Arc;
+
+/// Backend wrapping a node.
+pub struct NodeBackend {
+    node: Arc<Node>,
+}
+
+impl NodeBackend {
+    /// Wrap.
+    pub fn new(node: Arc<Node>) -> Self {
+        NodeBackend { node }
+    }
+}
+
+impl StateBackend for NodeBackend {
+    fn params(&self) -> ChainParams {
+        lock(&self.node.chain).params().clone()
+    }
+
+    fn chain_info(&self) -> ChainInfo {
+        let c = lock(&self.node.chain);
+        ChainInfo {
+            chain_id: c.params().chain_id,
+            network: network_name(c.params().network).to_string(),
+            genesis_id: c.genesis_id().to_hex(),
+            best_height: c.tip_height(),
+            best_id: c.tip_id().to_hex(),
+            ticker: bbc_types::TICKER.to_string(),
+            decimals: bbc_types::DECIMALS,
+            block_gas_limit: c.params().block_gas_limit,
+            target_block_time_secs: c.params().target_block_time_secs,
+        }
+    }
+
+    fn head(&self) -> Head {
+        let c = lock(&self.node.chain);
+        let h = c.tip_header();
+        Head {
+            height: h.height,
+            id: h.id(),
+            base_fee: h.base_fee,
+            gas_used: h.gas_used,
+            timestamp: h.timestamp,
+        }
+    }
+
+    fn block(&self, r: BlockRef) -> Result<BlockInfo, BackendError> {
+        let c = lock(&self.node.chain);
+        let id = match r {
+            BlockRef::Id(id) => id,
+            BlockRef::Height(h) => c.active_at(h).ok_or(BackendError::NotFound)?,
+        };
+        let b = c.store().get_block(&id).ok_or(BackendError::NotFound)?;
+        Ok(BlockInfo {
+            id: id.to_hex(),
+            height: b.header.height,
+            prev_id: b.header.prev_id.to_hex(),
+            timestamp: b.header.timestamp,
+            base_fee: b.header.base_fee.to_string(),
+            gas_used: b.header.gas_used,
+            tx_ids: b.txs.iter().map(|t| t.body.txid().to_hex()).collect(),
+        })
+    }
+
+    fn transaction(&self, txid: &Hash32) -> Result<TxInfo, BackendError> {
+        let c = lock(&self.node.chain);
+        if let Some(loc) = c.tx(txid) {
+            return Ok(TxInfo {
+                txid: txid.to_hex(),
+                height: Some(loc.height),
+                confirmations: c.tip_height().saturating_sub(loc.height).saturating_add(1),
+                raw: hex::encode(&loc.raw),
+            });
+        }
+        if let Some(t) = c.mempool.get_by_txid(txid) {
+            return Ok(TxInfo {
+                txid: txid.to_hex(),
+                height: None,
+                confirmations: 0,
+                raw: hex::encode(t.to_canonical_bytes()),
+            });
+        }
+        Err(BackendError::NotFound)
+    }
+
+    fn receipt(&self, txid: &Hash32) -> Result<ReceiptInfo, BackendError> {
+        let c = lock(&self.node.chain);
+        let loc = c.tx(txid).ok_or(BackendError::NotFound)?;
+        Ok(ReceiptInfo {
+            txid: txid.to_hex(),
+            status: receipt_status(&loc.receipt.status).to_string(),
+            gas_used: loc.receipt.gas_used,
+            fees: TxFees::from_receipt(&loc.receipt, c.params().network),
+            events: Vec::new(),
+        })
+    }
+
+    fn account(&self, addr: &Address) -> AccountInfo {
+        let c = lock(&self.node.chain);
+        let a = c.state().account(addr);
+        AccountInfo {
+            address: addr.encode(c.params().network),
+            balance: a.balance.0.to_string(),
+            nonce: a.nonce,
+            next_nonce: a
+                .nonce
+                .saturating_add(u64::try_from(c.mempool.sender_len(addr)).unwrap_or(u64::MAX)),
+            key_scheme: a.auth_key.as_ref().map(|(s, _)| *s),
+            storage_deposit: a.storage_deposit.0.to_string(),
+        }
+    }
+
+    fn holdings(
+        &self,
+        _addr: &Address,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<HoldingsPage, BackendError> {
+        Ok(HoldingsPage {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+
+    fn simulate(&self, tx: &SignedTx) -> Simulation {
+        let mut c = lock(&self.node.chain);
+        let (env, r, needed) = c.simulate(tx);
+        let txid = tx.body.txid().to_hex();
+        match r {
+            Ok(rc) => Simulation {
+                ok: true,
+                txid,
+                gas_used: rc.gas_used,
+                fees: TxFees::from_receipt(&rc, c.params().network),
+                height: env.height,
+                storage_deposit_needed: needed.to_string(),
+                error: None,
+                state_diff: Vec::new(),
+            },
+            Err(e) => Simulation {
+                ok: false,
+                txid,
+                gas_used: 0,
+                fees: TxFees::zero(c.params().network),
+                height: env.height,
+                storage_deposit_needed: "0".to_string(),
+                error: Some(rejection(&e)),
+                state_diff: Vec::new(),
+            },
+        }
+    }
+
+    fn call(
+        &self,
+        _contract: &Address,
+        _entry: &str,
+        _args: &[u8],
+        _gas_limit: u64,
+    ) -> Result<CallResult, BackendError> {
+        Err(BackendError::Unavailable)
+    }
+
+    fn submit(&self, tx: &SignedTx) -> Result<Hash32, BackendError> {
+        self.node.submit_tx(tx.clone(), None).map_err(|e| match e {
+            crate::chain::AdmitError::Invalid(te) => BackendError::Rejected(rejection(&te)),
+            crate::chain::AdmitError::Pool(_) | crate::chain::AdmitError::Known => {
+                BackendError::Unavailable
+            }
+        })
+    }
+
+    fn work(&self, payout: &Address) -> Result<Work, BackendError> {
+        let (id, t) = self
+            .node
+            .work(*payout)
+            .map_err(|_| BackendError::Unavailable)?;
+        let c = lock(&self.node.chain);
+        let w = Work::build(
+            c.params(),
+            &c.genesis_id(),
+            &id,
+            t.block.header.clone(),
+            &t.block.coinbase_pairs(),
+            t.leaves.get(1..).unwrap_or(&[]),
+        );
+        // Work::build recomputes tx_root from the coinbase and tx leaves; it must equal
+        // the template block's own root, or the miner would mine a header we never accept.
+        if w.header.tx_root != t.block.header.tx_root.to_hex() {
+            return Err(BackendError::Unavailable);
+        }
+        Ok(w)
+    }
+
+    fn submit_work(
+        &self,
+        template: &Hash32,
+        nonce: u64,
+        mix: &Hash32,
+    ) -> Result<WorkResult, BackendError> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let node = self.node.clone();
+        let t = *template;
+        let m = *mix;
+        let handle =
+            tokio::runtime::Handle::try_current().map_err(|_| BackendError::Unavailable)?;
+        handle.spawn(async move {
+            let s = node.submit_work(&t, nonce, &m).await;
+            let _ = tx.send(s);
+        });
+        let status = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or("stale");
+        Ok(WorkResult {
+            status: status.to_string(),
+        })
+    }
+
+    fn peers(&self) -> Vec<String> {
+        crate::net::peer_list(&self.node)
+    }
+}

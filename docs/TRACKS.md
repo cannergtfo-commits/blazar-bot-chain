@@ -104,6 +104,37 @@ received within one block interval, decide with T3 relay data).
   in ≥99% of runs.
 * Mempool memory stays bounded under a 10^6-tx flood.
 
+**Status (branch `wave2-t3-node`):** implemented; acceptance tests: `bbc-p2p`
+`mitm_relay_of_identity_proof_is_rejected`, `non_hybrid_groups_rejected`,
+`eclipse_simulation_keeps_an_honest_outbound_peer`; adversarial `million_tx_flood_stays_bounded`;
+codec fuzz targets `p2p_decode` and `p2p_handshake`. 1 h acceptance runs (2026-12-06,
+18:25:54–19:25:55 America/Los_Angeles, in parallel, one process each, address sanitizer,
+binaries from HEAD 5c6527c, corpus and artifacts under `/var/tmp/bbc-t3-1hfuzz`; seeded
+from the 45 s smoke corpora). Both clean: no crashes, no timeouts (`slowest_unit_time_sec`
+0), no artifacts.
+
+| Target | Runs | Time | cov | ft | corp | exec/s | peak RSS | new units |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| `p2p_decode` | 231,321,880 | 3601 s | 1267 | 3810 | 530 / 107 KiB | 64,238 | 556 MiB | 368 |
+| `p2p_handshake` | 216,696 | 3601 s | 1325 | 2936 | 300 / 30 KiB | 60 | 397 MiB | 241 |
+
+`p2p_handshake` is slower because 1 in 8 inputs signs an ML-DSA-65 proof. A leftover
+`crash-bcdeee15…` artifact from 16:59 PT on an older binary (15 bytes) does not reproduce
+on 5c6527c.
+Node wiring, limits and deferrals: [NODE.md](NODE.md).
+
+**Merging with `wave2-t6-miner` (getwork v2 / coinbase).** This branch adopted T6's
+c440ab5 proposal as consensus: `coinbase_id` (tag `BBC/v1/coinbase`, chain_id u32 ‖ height
+u64 ‖ n u64 ‖ (addr ‖ amount u128)*), `merkle_branch_first` / `merkle_root_from_first` and
+`PowKind::algo_name` are byte-identical; `Work::build` keeps T6's call shape (header by
+value, tx leaves without the coinbase; it recomputes `tx_root`). The only semantic
+difference: `tx_root` leaves after the coinbase are **wtxids** (R27-M2), not txids, which
+the miner never checks. At merge keep this branch's side of `hash.rs` (tag docs),
+`bbc-types/{coinbase,lib}.rs`, `bbc-rpc/{backend,mock}.rs` and `build-contracts.sh`; union
+`fuzz/Cargo.toml`; regenerate both `Cargo.lock`s; update T6's `docs/MINING-RPC.md`
+(coinbase id no longer a proposal; leaves are wtxids; the real node now exists).
+This merge applies that resolution.
+
 ## T4 State + Runtime (`bbc-state`, `bbc-runtime`)
 **Interfaces:**
 * ✅ `StateView`/`StateWrite`, `Account`, `MemoryState`.
@@ -308,6 +339,13 @@ thresholds:
 **Acceptance:**
 * A 4-node devnet in CI mines 100 blocks, survives the kill/restart of one node and a
   network partition, and converges.
+
+**Status (branch `wave2-t3-node`):** `crates/bbc-node/tests/devnet.rs` (in-process, real
+QUIC, file stores; runs in `scripts/ci.sh`). R-FE-M1 / R-FE-M1b items below: epoch window,
+max reorg depth and checkpoint floor, side-branch bound with least-work eviction plus IBD
+headers presync under `min_chain_work`, per-peer and global off-window build budgets,
+bounded verifier pool, separate pinned lane, `pin_tip_epoch` wired; tests listed in
+[NODE.md](NODE.md). Metrics and structured logs are deferred.
 
 **Header/PoW DoS requirements (security review R-FE-M1; T2 delivered the `bbc-pow` half:
 claimed-mix pre-check, single-flight builds, LRU with a pinned tip window). The node must

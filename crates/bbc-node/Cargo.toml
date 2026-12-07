@@ -1,24 +1,47 @@
 [package]
 name = "bbc-node"
-description = "Blazar Bot Chain full node binary"
+description = "Blazar Bot Chain full node: headers-first sync over PQ-hybrid QUIC, fork choice, execution, mempool, agent API and getwork v2"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "bbc-node"
 path = "src/main.rs"
 
 [dependencies]
+bbc-crypto = { workspace = true, features = ["signing"] }
 bbc-types.workspace = true
+bbc-state.workspace = true
 bbc-consensus.workspace = true
 bbc-pow.workspace = true
 bbc-runtime.workspace = true
 bbc-mempool.workspace = true
 bbc-p2p.workspace = true
 bbc-rpc.workspace = true
+quinn.workspace = true
+tokio.workspace = true
+serde.workspace = true
+toml.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+bbc-crypto = { workspace = true, features = ["signing"] }
+bbc-state.workspace = true
+bbc-p2p.workspace = true
+quinn.workspace = true
+tokio.workspace = true
+bbc-rpc.workspace = true
+bbc-pow.workspace = true
+serde_json.workspace = true
+hex.workspace = true
 
 [lints]
 workspace = true

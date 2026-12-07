@@ -142,6 +142,10 @@ pub struct FeeEstimate {
     /// `bytes × storage_deposit_per_byte` for every byte it adds (slot overhead included)
     /// and must sign `max_storage_deposit` at least that high or it fails (fee-paying).
     pub storage_deposit_per_byte: String,
+    /// When a `tx` was given: storage deposit (decimal base units) that tx would lock,
+    /// i.e. the `max_storage_deposit` to sign (T3). From a dry run on head state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_deposit_needed: Option<String>,
     /// See [`fee_split_live`]: while `false` the split fields are a preview.
     pub fee_split_live: bool,
 }
@@ -177,6 +181,7 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         base_fee_to_vault: split.as_ref().map(|s| s.1.clone()),
         tip_to_miner: split.as_ref().map(|s| s.2.clone()),
         storage_deposit_per_byte: bbc_runtime::deposit::PER_BYTE.to_string(),
+        storage_deposit_needed: None,
         fee_split_live: fee_split_live(params.network),
     }
 }

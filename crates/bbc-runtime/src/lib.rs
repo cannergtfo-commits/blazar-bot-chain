@@ -285,17 +285,36 @@ pub fn apply_tx<S: StateWrite>(
 ) -> Result<Receipt, TxError> {
     let mut j = Journaled::new(state);
     let mark = j.checkpoint();
-    let r = apply_tx_inner(&mut j, env, tx);
+    let r = apply_tx_inner(&mut j, env, tx, tx.body.max_storage_deposit);
     if r.is_err() {
         j.rollback(mark);
     }
     r
 }
 
+/// Dry run for `bbc_simulate` / `bbc_estimateFee` (T3): how much storage deposit `tx`
+/// would lock if its signed `max_storage_deposit` were unlimited, so a client can sign a
+/// cap that is high enough. Everything else (signature, nonce, fees, gas) is checked as
+/// in [`apply_tx`]; the signed cap itself is not changed, only ignored for this count.
+/// **`state` is always left unchanged** (every write is rolled back). Returns 0 when the
+/// action fails for another reason (revert, out of gas), since nothing is then locked.
+pub fn storage_deposit_needed<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    tx: &SignedTx,
+) -> Result<u128, TxError> {
+    let mut j = Journaled::new(state);
+    let mark = j.checkpoint();
+    let r = apply_tx_inner(&mut j, env, tx, u128::MAX);
+    j.rollback(mark);
+    r.map(|r| r.storage_deposit_charged)
+}
+
 fn apply_tx_inner<S: StateWrite>(
     j: &mut Journaled<'_, S>,
     env: &BlockEnv,
     tx: &SignedTx,
+    deposit_cap: u128,
 ) -> Result<Receipt, TxError> {
     let encoded_len = tx.to_canonical_bytes().len();
     if encoded_len > MAX_TX_BYTES {
@@ -413,7 +432,7 @@ fn apply_tx_inner<S: StateWrite>(
     let exec_limit = body.gas_limit.saturating_sub(intrinsic);
     let mut meter = GasMeter::new(exec_limit);
     let exec_mark = j.checkpoint();
-    let mut deposits = deposit::DepositMeter::new(body.max_storage_deposit);
+    let mut deposits = deposit::DepositMeter::new(deposit_cap);
     let mut contract_address_out = None;
     let mut events = Vec::new();
     let status = match &body.action {

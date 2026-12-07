@@ -1,13 +1,15 @@
 //! Security review of 5af7a67 (R-FE-M2 miner smoothing pool): settlement, keyless address
 //! and dust properties that the builder's own tests do not pin.
 
-use bbc_consensus::coinbase::{BlockFees, COINBASE_DUST_FLOOR, CoinbaseError, CoinbaseSettlement, max_coinbase};
+use bbc_consensus::coinbase::{
+    BlockFees, COINBASE_DUST_FLOOR, CoinbaseError, CoinbaseSettlement, max_coinbase,
+};
 use bbc_consensus::emission::block_reward;
 use bbc_consensus::miner_pool::{MinerPool, is_reserved_address, miner_pool_address, pool_release};
 use bbc_crypto::hash::{tagged_hash, tags};
 use bbc_crypto::sig::SigScheme;
-use bbc_types::params::ChainParams;
 use bbc_types::Address;
+use bbc_types::params::ChainParams;
 use proptest::prelude::*;
 
 fn miner(i: u8) -> Address {
@@ -23,7 +25,9 @@ fn settle_coinbase(
     f: &BlockFees,
     pool: u128,
 ) -> Result<CoinbaseSettlement, CoinbaseError> {
-    MinerPool::restore(pool, h - 1, pool, 0)?.settle(p, h, outs, f).map(|(s, _)| s)
+    MinerPool::restore(pool, h - 1, pool, 0)?
+        .settle(p, h, outs, f)
+        .map(|(s, _)| s)
 }
 
 /// Every domain tag in the tree: distinct, and the length-prefixed preimages are distinct,
@@ -47,6 +51,10 @@ fn miner_pool_tag_is_unique_among_domain_tags() {
         tags::STATE_STORAGE,
         tags::STATE_CODE,
         tags::RECEIPT,
+        tags::COINBASE,
+        tags::P2P_IDENTITY,
+        tags::NODE_ID,
+        tags::WORK_TEMPLATE,
         "BBC/v1/contract-code",
         "BBC/v1/progpow-epoch-seed",
         "BBC/v1/contract-hash",
@@ -66,7 +74,12 @@ fn miner_pool_tag_is_unique_among_domain_tags() {
     }
     for id in 0..=255u8 {
         if let Ok(s) = SigScheme::from_id(id) {
-            for pk in [&b""[..], tags::MINER_POOL.as_bytes(), &[0u8; 32], &[0xffu8; 1952]] {
+            for pk in [
+                &b""[..],
+                tags::MINER_POOL.as_bytes(),
+                &[0u8; 32],
+                &[0xffu8; 1952],
+            ] {
                 assert_ne!(Address::from_public_key(s, pk), pool);
             }
         }
@@ -91,7 +104,10 @@ fn blocks() -> impl Strategy<Value = Vec<B>> {
             proptest::collection::vec((0u128..(1u128 << 96), 0u128..(1u128 << 90)), 0..5),
             0u16..=1000,
         )
-            .prop_map(|(txs, claim_permille)| B { txs, claim_permille }),
+            .prop_map(|(txs, claim_permille)| B {
+                txs,
+                claim_permille,
+            }),
         1..80,
     )
 }
@@ -104,7 +120,11 @@ fn apply(p: &ChainParams, mut st: MinerPool, bs: &[B]) -> (MinerPool, u128, u128
         let f = BlockFees::from_txs(b.txs.iter().copied()).unwrap();
         let max = max_coinbase(p, h, &f, st.balance()).unwrap();
         let want = max / 1000 * u128::from(b.claim_permille);
-        let outs = if want >= COINBASE_DUST_FLOOR { vec![(miner(1), want)] } else { vec![] };
+        let outs = if want >= COINBASE_DUST_FLOOR {
+            vec![(miner(1), want)]
+        } else {
+            vec![]
+        };
         let (s, next) = st.settle(p, h, &outs, &f).unwrap();
         assert!(s.minted <= block_reward(p, h));
         assert_eq!(s.minted + s.subsidy_forgone, block_reward(p, h));
@@ -115,7 +135,11 @@ fn apply(p: &ChainParams, mut st: MinerPool, bs: &[B]) -> (MinerPool, u128, u128
         fee_paid += s.paid_to_outputs - s.minted;
         minted += s.minted;
         st = next;
-        assert_eq!(st.balance() + vault + fee_paid, fees_in + start, "conservation");
+        assert_eq!(
+            st.balance() + vault + fee_paid,
+            fees_in + start,
+            "conservation"
+        );
     }
     (st, fees_in, vault, fee_paid, minted)
 }
@@ -182,7 +206,9 @@ proptest! {
 fn stranded_pool_floor_when_subsidy_is_zero() {
     let p = ChainParams::mainnet();
     // A height with zero subsidy (past the schedule).
-    let h = (1u64..).map(|i| i * 50_000_000).find(|h| block_reward(&p, *h) == 0);
+    let h = (1u64..)
+        .map(|i| i * 50_000_000)
+        .find(|h| block_reward(&p, *h) == 0);
     let Some(h) = h.filter(|h| *h < 4_000_000_000) else {
         // Tail emission keeps the subsidy positive on this schedule: nothing to strand.
         return;

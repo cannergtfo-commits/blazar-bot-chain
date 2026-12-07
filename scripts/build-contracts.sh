@@ -17,11 +17,10 @@ mkdir -p "$out"
 export RUSTFLAGS="-C link-arg=--max-memory=4194304"
 export RUSTC_WRAPPER="${root}/scripts/wasm-rustc-wrapper.sh"
 export BBC_BUILD_ROOT="${root}"
-# Target dir: BBC_CONTRACTS_TARGET_DIR wins (T6 override, e.g. to keep build output off a
-# small /workspace disk). Otherwise honour a caller's CARGO_TARGET_DIR (CI boxes keep
-# targets off the source disk); the wasm build gets its own sub-directory so its
-# RUSTC_WRAPPER/RUSTFLAGS never invalidate the host workspace's cache. The output bytes do
-# not depend on this path (see above).
+# Honour a caller's CARGO_TARGET_DIR (CI boxes keep targets off the source disk). The wasm
+# build gets its own sub-directory so its RUSTC_WRAPPER/RUSTFLAGS never invalidate the
+# host workspace's cache. The output bytes do not depend on this path (see above).
+# BBC_CONTRACTS_TARGET_DIR (the T6 branch's override) wins if set.
 if [[ -n "${BBC_CONTRACTS_TARGET_DIR:-}" ]]; then
   target="${BBC_CONTRACTS_TARGET_DIR}"
 elif [[ -n "${CARGO_TARGET_DIR:-}" ]]; then

@@ -752,15 +752,26 @@ struct CacheState {
 /// copy (N peers = N x 1.5 s and N x 48 MiB) and the FIFO policy let four cycling epochs
 /// evict the tip epoch on every switch. Now:
 /// * one build per (epoch, seed, parents, params) at a time; waiters share the result;
-/// * at most **one build at all** runs at once (global build lock), so a flood of distinct
-///   old epochs cannot multiply CPU and memory;
+/// * at most **one off-window build** runs at once (off-window build lane), so a flood of
+///   distinct old epochs cannot multiply CPU and memory;
 /// * hits refresh recency (LRU), and epochs in the pinned tip window are never evicted by
 ///   other requests.
+///
+/// Security review R-FE-M1b: builds for epochs in the pinned tip window use their **own**
+/// lane ([`EpochCache::pinned_lane`]), which off-window builds never take. A pinned-window
+/// miss (tip+1 at an epoch boundary, node start) therefore never queues behind a flood of
+/// off-window builds; at most one pinned build and one off-window build run at once (two
+/// contexts in flight, ~96 MiB at launch sizes). The lane is chosen when the build
+/// *starts*, from the pinned set at that moment.
 pub struct EpochCache {
     state: Mutex<CacheState>,
+    /// Lane for epochs outside the pinned window.
     build_lock: Mutex<()>,
+    /// Lane for epochs inside the pinned window (R-FE-M1b).
+    pinned_lock: Mutex<()>,
     slots: usize,
     builds: AtomicU64,
+    pinned_builds: AtomicU64,
 }
 
 impl EpochCache {
@@ -769,9 +780,64 @@ impl EpochCache {
         Self {
             state: Mutex::new(CacheState::default()),
             build_lock: Mutex::new(()),
+            pinned_lock: Mutex::new(()),
             slots: slots.max(1),
             builds: AtomicU64::new(0),
+            pinned_builds: AtomicU64::new(0),
         }
+    }
+
+    /// Builds that ran on the pinned-window lane (subset of [`Self::builds`]).
+    pub fn pinned_builds(&self) -> u64 {
+        self.pinned_builds.load(Ordering::Relaxed)
+    }
+
+    /// The pinned tip window (empty until [`Self::pin_tip_window`] is called).
+    pub fn pinned_window(&self) -> Vec<u32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pinned
+            .clone()
+    }
+
+    /// Whether `epoch` is in the pinned tip window.
+    pub fn is_pinned(&self, epoch: u32) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pinned
+            .contains(&epoch)
+    }
+
+    /// Whether a context for `epoch` under `cfg` is built (or being built) right now.
+    /// Lets the node count cache **misses** against per-peer budgets before calling
+    /// [`Self::get`] (R-FE-M1 per-peer build budgets).
+    pub fn contains(&self, cfg: &ProgPowConfig, epoch: u32) -> bool {
+        let g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        g.entries.iter().any(|e| {
+            e.epoch == epoch
+                && e.seed == cfg.seed
+                && e.parents == cfg.variant.dataset_parents
+                && e.params == cfg.params
+                && e.cell.get().is_some_and(Result::is_ok)
+        })
+    }
+
+    /// The lock a build of `epoch` must hold: the pinned lane for pinned-window epochs,
+    /// the off-window lane otherwise. Off-window builds can never hold the pinned lane.
+    fn lane(&self, epoch: u32) -> (&Mutex<()>, bool) {
+        if self.is_pinned(epoch) {
+            (&self.pinned_lock, true)
+        } else {
+            (&self.build_lock, false)
+        }
+    }
+
+    /// Test hook: hold the off-window lane as if a slow off-window build were running.
+    #[cfg(test)]
+    fn hold_off_window_lane(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.build_lock.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Number of context builds started so far (for tests and metrics).
@@ -851,10 +917,15 @@ impl EpochCache {
             }
         };
         // Outside the state lock: slow work never blocks hits on other epochs. Only one
-        // thread runs the closure per cell; the global build lock serialises distinct cells.
+        // thread runs the closure per cell; each lane serialises distinct cells, and
+        // pinned-window builds never wait for off-window ones (R-FE-M1b).
         cell.get_or_init(|| {
-            let _one_at_a_time = self.build_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (lock, pinned) = self.lane(epoch);
+            let _one_at_a_time = lock.lock().unwrap_or_else(|p| p.into_inner());
             self.builds.fetch_add(1, Ordering::Relaxed);
+            if pinned {
+                self.pinned_builds.fetch_add(1, Ordering::Relaxed);
+            }
             EpochContext::build_with(cfg.seed, epoch, cfg.variant.dataset_parents, cfg.params)
                 .map(Arc::new)
         })
@@ -875,6 +946,17 @@ pub fn pin_tip_epoch(tip_epoch: u32) {
 /// Epochs held by the process-wide cache (LRU order, most recent last).
 pub fn cached_epochs() -> Vec<u32> {
     global_cache().cached_epochs()
+}
+
+/// The pinned tip window of the process-wide cache (empty until [`pin_tip_epoch`]).
+pub fn pinned_epochs() -> Vec<u32> {
+    global_cache().pinned_window()
+}
+
+/// Whether the process-wide cache already holds a built context for `epoch` under `cfg`
+/// (a lookup would be a hit, not a build).
+pub fn is_cached(cfg: &ProgPowConfig, epoch: u32) -> bool {
+    global_cache().contains(cfg, epoch)
 }
 
 /// Get (building and caching if needed) the context for `height` from the process-wide
@@ -1037,5 +1119,48 @@ mod cache_tests {
             assert!(c.get(&cfg, e).is_ok());
         }
         assert_eq!(c.builds(), before + 20);
+    }
+
+    /// R-FE-M1b: a pinned-window miss is built on its own lane and completes while the
+    /// off-window lane is held (as by a slow flood build).
+    #[test]
+    fn pinned_miss_does_not_wait_for_off_window_lane() {
+        let c = Arc::new(EpochCache::new(CONTEXT_CACHE_SLOTS));
+        let cfg = tiny();
+        c.pin_tip_window(50);
+        assert!(c.is_pinned(51) && !c.is_pinned(7));
+        let guard = c.hold_off_window_lane();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c2 = Arc::clone(&c);
+        let h = std::thread::spawn(move || {
+            let r = c2.get(&cfg, 51).map(|x| x.epoch());
+            let _ = tx.send(r);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(60));
+        drop(guard);
+        let _ = h.join();
+        assert_eq!(got.ok().and_then(Result::ok), Some(51));
+        assert_eq!(c.pinned_builds(), 1);
+        assert!(c.contains(&cfg, 51));
+        // An off-window epoch takes the off-window lane (and waits for it).
+        let guard = c.hold_off_window_lane();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c3 = Arc::clone(&c);
+        let h = std::thread::spawn(move || {
+            let _ = tx.send(c3.get(&cfg, 7).is_ok());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "off-window build must queue on its own lane"
+        );
+        drop(guard);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(60)).ok(),
+            Some(true)
+        );
+        let _ = h.join();
+        assert_eq!(c.pinned_builds(), 1);
+        assert_eq!(c.builds(), 2);
     }
 }

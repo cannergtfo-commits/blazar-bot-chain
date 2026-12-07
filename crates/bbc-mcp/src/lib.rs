@@ -243,7 +243,15 @@ impl McpServer {
                     Some(_) => return Err((INVALID_PARAMS, "arguments must be an object")),
                 };
                 Ok(
-                    match self.api.call(tool.method.name, &args, Caller::default()) {
+                    match self.api.call(
+                        tool.method.name,
+                        &args,
+                        // MCP is a local transport (stdio, or HTTP bound to loopback only).
+                        Caller {
+                            admin: false,
+                            loopback: true,
+                        },
+                    ) {
                         Ok(v) => wrap_untrusted(&v, false),
                         Err(e) => wrap_untrusted(&json!({ "error": e.to_json() }), true),
                     },
