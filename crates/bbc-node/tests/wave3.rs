@@ -502,3 +502,32 @@ async fn get_logs_stops_at_its_budget_and_resumes_by_cursor() {
     assert_eq!(got, want);
     assert!(want.len() >= ids.len());
 }
+
+/// Review W3-C: the node caps a view call's gas at `rpc_call_gas_cap` (default 5M), below
+/// the block gas limit the API allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_call_gas_is_capped_by_config() {
+    assert_eq!(NodeConfig::default().rpc_call_gas_cap, 5_000_000);
+    for bad in [0, 99_999, 30_000_001] {
+        let c = NodeConfig {
+            rpc_call_gas_cap: bad,
+            ..cfg(65)
+        };
+        assert!(c.validate().is_err(), "{bad}");
+    }
+    let n = Node::new(NodeConfig {
+        rpc_call_gas_cap: 100_000,
+        ..cfg(65)
+    })
+    .unwrap();
+    let (contract, _) = token_chain(&n, 1).await;
+    // A call asking for 30M gas runs with at most the cap.
+    let r = call(
+        &api(&n),
+        "bbc_call",
+        json!({"address": contract.encode(Network::Regtest), "entry": "balance_of",
+               "args": hex::encode(user(1).addr.0), "gas_limit": 30_000_000}),
+    )["result"]
+        .clone();
+    assert!(r["gas_used"].as_u64().unwrap() <= 100_000, "{r}");
+}

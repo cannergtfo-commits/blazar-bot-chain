@@ -159,3 +159,9 @@ overturn any of these before launch.
 * REVOKE writes a one-byte tombstone instead of deleting the record. GRANT on a
   tombstoned id is an included failed tx (`already exists`), so a reused salt can't revive
   EXECUTEs signed for the revoked key. Cost: one byte of deposit per revoked session.
+
+### W3-11 bbc_call gas cap (review W3-C)
+* `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,
+  below the block gas limit that the API allows. The call still runs under the chain lock
+  and shares the simulation concurrency limit. Running it against a lock-free state
+  snapshot comes with the JMT store.

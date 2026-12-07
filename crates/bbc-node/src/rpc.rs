@@ -294,8 +294,10 @@ impl StateBackend for NodeBackend {
         gas_limit: u64,
     ) -> Result<CallResult, BackendError> {
         // Same execution path as a transaction's contract call against the active tip,
-        // rolled back (bbc_runtime::view_call); the API caps gas at the block gas limit
-        // and bounds concurrency (max_concurrent_simulations).
+        // rolled back (bbc_runtime::view_call); the API caps gas at the block gas limit,
+        // the node further at `rpc_call_gas_cap` (W3-C), and concurrency is bounded
+        // (max_concurrent_simulations).
+        let gas_limit = gas_limit.min(self.node.cfg.rpc_call_gas_cap);
         let mut c = lock(&self.node.chain);
         let o = c
             .view_call(contract, entry, args, gas_limit)

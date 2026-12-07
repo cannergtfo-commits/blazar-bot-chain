@@ -92,3 +92,12 @@ message with context `BBC/v1/session-tx`, with a witness that has no public key.
 details (scopes, caps, what is never in scope, failure semantics) are in the
 `bbc_runtime::session` module docs and DECISIONS W3-9. RPC rejections show up as
 `SessionRejected`.
+
+## Notes for clients (review W3-I)
+* Agent names are **not unique** and are not verified: anyone can register any name. Always
+  identify an agent by its owner address, never by its name.
+* Module 5 is the vault, whose account is `vault_address()`. `native_module_address(5)` is
+  not used by any module and is not reserved: it is an ordinary address with no key, so BBC
+  sent there is lost.
+* Session keys (module 6): native token and item methods also need `Recipient` scopes for
+  every counterparty and a `TokenCap` per token (DECISIONS W3-9a).
