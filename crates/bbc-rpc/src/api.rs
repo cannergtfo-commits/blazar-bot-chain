@@ -442,7 +442,8 @@ impl Api {
                         let s = v
                             .as_str()
                             .ok_or(RpcError::param("cursor", "expected a string"))?;
-                        if s.len() > 64 {
+                        // Node cursors are `<module>-<key suffix hex>` (≤ 82 chars).
+                        if s.len() > 96 {
                             return Err(RpcError::param("cursor", "too long"));
                         }
                         Some(s)

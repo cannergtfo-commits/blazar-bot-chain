@@ -5,7 +5,7 @@
 //! * [`apply_tx`]: authorization, replay protection, fees, and the action: native
 //!   `Transfer`, `RotateKey` (with the new key's proof of possession), contract
 //!   `DeployContract`/`CallContract` on the wasmi VM with storage deposits, and the
-//!   holder-vault native module ([`vault`]). Native modules 1-4 return `Unsupported`.
+//!   holder-vault native module ([`vault`]) and native modules 1-4 ([`native`]).
 //! * [`block::apply_block`]: executes a block's transactions, settles the coinbase through
 //!   `MinerPool::settle` (the only settlement entry point), runs the vault `on_block`
 //!   exactly once, and keeps the miner-pool record equal to the pool account.
@@ -33,6 +33,7 @@ mod codec;
 pub mod deposit;
 pub mod genesis;
 pub mod host;
+pub mod native;
 pub mod vault;
 
 use bbc_consensus::fees::{effective_tip, split_base_fee};
@@ -52,13 +53,13 @@ pub use host::Event;
 
 /// Native module ids (consensus-critical).
 pub mod modules {
-    /// Fungible tokens (BBC-20 equivalent, protocol-native). Not implemented yet.
+    /// Fungible tokens ([`crate::native::tokens`]).
     pub const TOKENS: u32 = 1;
-    /// NFTs / multi-tokens (BBC-721 / BBC-1155 equivalent). Not implemented yet.
+    /// NFTs / multi-tokens / game items ([`crate::native::nfts`]).
     pub const NFTS: u32 = 2;
-    /// Game/session payment channels. Not implemented yet.
+    /// Session channels ([`crate::native::channels`]).
     pub const CHANNELS: u32 = 3;
-    /// Agents registry (self-asserted agent profiles; untrusted metadata). Not yet.
+    /// Agents registry ([`crate::native::agents`]; self-asserted, untrusted metadata).
     pub const AGENTS: u32 = 4;
     /// Holder-staking vault ([`crate::vault`]). Transactions only; not callable from
     /// contracts.
@@ -207,7 +208,7 @@ pub enum TxError {
     /// Arithmetic overflow (should be unreachable with capped supply; fail closed).
     #[error("overflow")]
     Overflow,
-    /// Action not supported yet (native modules 1-4).
+    /// Action not supported (a native module id with no transaction entry point).
     #[error("unsupported action")]
     Unsupported,
     /// Sender, recipient, call target or block miner is a protocol-reserved keyless
@@ -223,6 +224,10 @@ pub enum TxError {
     /// Vault module rejected the operation.
     #[error("vault: {0}")]
     Vault(#[from] vault::VaultError),
+    /// A native module (1-4) rejected the call statelessly (malformed arguments, unknown
+    /// method) or found its records inconsistent (fail closed).
+    #[error("native module: {0}")]
+    Native(native::NativeError),
     /// The state is inconsistent (a protocol invariant failed); fail closed.
     #[error("internal state error")]
     Internal,
@@ -340,6 +345,14 @@ fn apply_tx_inner<S: StateWrite>(
     {
         vault::check_static(*method, args)?;
     }
+    if let Action::Native {
+        module: module @ (modules::TOKENS | modules::NFTS | modules::CHANNELS | modules::AGENTS),
+        method,
+        args,
+    } = &body.action
+    {
+        native::Op::parse(*module, *method, args).map_err(TxError::Native)?;
+    }
     if body.chain_id != env.chain_id {
         return Err(TxError::WrongChain);
     }
@@ -447,28 +460,58 @@ fn apply_tx_inner<S: StateWrite>(
             method,
             args,
         } => {
-            if *module != modules::VAULT {
-                return Err(TxError::Unsupported);
-            }
-            meter
-                .charge(gas::VAULT_OP)
-                .map_err(|_| TxError::GasLimitTooLow)?;
-            match vault::call(
-                j,
-                &body.sender,
-                *method,
-                args,
-                env.height,
-                env.vault_warmup_blocks,
-                env.vault_unbonding_blocks,
+            if matches!(
+                *module,
+                modules::TOKENS | modules::NFTS | modules::CHANNELS | modules::AGENTS
             ) {
-                Ok(()) => TxStatus::Success,
-                // L-1: state-dependent failures are included and pay the fee.
-                Err(e) if e.is_state_dependent() => {
-                    j.rollback(exec_mark);
-                    TxStatus::Failed(ExecFailure::Vault(e))
+                let op = native::Op::parse(*module, *method, args).map_err(TxError::Native)?;
+                meter
+                    .charge(op.gas())
+                    .map_err(|_| TxError::GasLimitTooLow)?;
+                let mut ctx = native::Ctx {
+                    state: &mut *j,
+                    deposits: &mut deposits,
+                    payer: body.sender,
+                    caller: body.sender,
+                    env,
+                };
+                let r = op.exec(&mut ctx);
+                match r {
+                    Ok(_) => TxStatus::Success,
+                    Err(_) if deposits.exceeded => {
+                        j.rollback(exec_mark);
+                        TxStatus::Failed(ExecFailure::StorageDepositLimit)
+                    }
+                    Err(e) if e.is_state_dependent() => {
+                        j.rollback(exec_mark);
+                        TxStatus::Failed(ExecFailure::Failed(format!("native {module}: {e}")))
+                    }
+                    Err(e) => return Err(TxError::Native(e)),
                 }
-                Err(e) => return Err(TxError::Vault(e)),
+            } else {
+                if *module != modules::VAULT {
+                    return Err(TxError::Unsupported);
+                }
+                meter
+                    .charge(gas::VAULT_OP)
+                    .map_err(|_| TxError::GasLimitTooLow)?;
+                match vault::call(
+                    j,
+                    &body.sender,
+                    *method,
+                    args,
+                    env.height,
+                    env.vault_warmup_blocks,
+                    env.vault_unbonding_blocks,
+                ) {
+                    Ok(()) => TxStatus::Success,
+                    // L-1: state-dependent failures are included and pay the fee.
+                    Err(e) if e.is_state_dependent() => {
+                        j.rollback(exec_mark);
+                        TxStatus::Failed(ExecFailure::Vault(e))
+                    }
+                    Err(e) => return Err(TxError::Vault(e)),
+                }
             }
         }
         Action::DeployContract {
@@ -726,7 +769,7 @@ fn call_contract<S: StateWrite>(
         // Reserved source/target are refused here too (T4-3: `CallContract.value`).
         host::move_balance(j, caller, contract, value.0)?;
     }
-    let mut host = host::StateHost::new(j, *caller, *deposits);
+    let mut host = host::StateHost::new(j, *caller, *deposits, env.clone());
     let ctx = CallContext {
         caller: *caller,
         contract: *contract,

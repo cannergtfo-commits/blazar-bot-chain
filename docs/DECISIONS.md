@@ -60,3 +60,56 @@ overturn any of these before launch.
   `max_concurrent_simulations` limiter and cost weight with `bbc_simulate`.
   Residual (like `bbc_simulate`): execution holds the chain lock, so a max-gas view
   delays block processing by up to the worst-case block execution time (< 1 s target).
+
+### W3-5 Native modules: storage, reserved accounts, error classes (consensus-critical)
+* Spec: SPEC §5.2 lists the modules and their features; it does not fix byte layouts,
+  storage, gas or error handling. The vault (module 5, T4) is the precedent.
+* Chosen (docs/NATIVE-MODULES.md):
+  * Records are slots of a keyless account per module, `H("BBC/v1/native-module", m)`,
+    written through `deposit::set_slot`: the **tx sender pays** storage deposits (also when
+    a contract calls the module) within the signed `max_storage_deposit`, and freed bytes
+    refund the recorded payer. No new storage mechanism, no unpaid growth.
+  * The module accounts (1, 2, 3, 4 and 6 for session keys) are added to
+    `bbc_consensus::is_reserved_address`, so no tx, coinbase, contract transfer, call
+    value or genesis allocation can touch them; only module code moves the channel escrow.
+    Address `0` and reserved addresses are refused as recipients / roles.
+  * Arguments are parsed completely and strictly (exact length, flags, printable-ASCII
+    names, bounded lengths) **before** gas is charged or state is read. Parse failures make
+    a tx invalid; state-dependent failures are included and pay the fee; malformed stored
+    records (`BadState`) fail closed (tx invalid / contract call aborts).
+  * Gas is a fixed function of the parsed call (no state-dependent gas).
+  * Native modules emit **no receipt events** in this wave (deferred; holders and
+    indexers use the reads and `bbc_getTokenBalances`).
+* Tokens: roles (mint / freeze) can only be the creator and never move; caps are
+  protocol-enforced; per-period mint windows are aligned to `height / period_blocks`;
+  allowances are exact (APPROVE overwrites) and expire after `expires_at`; a frozen
+  account can neither send, receive, burn nor be spent from.
+
+### W3-6 NFT method 1 `MINT(to ‖ id)` and the default collection
+* Spec: silent; the game example (and `MemoryHost`) already call module 2 method 1 with
+  `to[32] ‖ id u64`, "collection = calling contract".
+* Chosen: method 1 mints a **unique** item into the caller's default collection
+  `H("BBC/v1/collection-id", caller ‖ 0^32)`, auto-created on first use with the
+  conservative defaults (unique, transferable, royalty 0, no metadata, empty name). A
+  minted unique id can never be minted again, even after a burn. Locks: the locker can
+  unlock any time, the holder only after its `until` height (a locker cannot trap an item
+  forever). Swaps are escrow-free and re-check everything at acceptance.
+
+### W3-7 Channels: who may participate, signatures, dispute window
+* Spec: SPEC §7.2 (co-signed states, context `BBC/v1/channel-state`, strictly increasing
+  seq, rules hash, dispute window "for example 240 blocks", optional WASM re-execution).
+* Chosen: 2-8 participants, each a **key-holding non-contract account**; each joins and
+  pays its own deposit; the participant's key is committed (`H("BBC/v1/channel-key",
+  scheme ‖ pk)`) at OPEN/JOIN so a later rotation neither invalidates nor forges states.
+  The signed message binds chain id, genesis, channel id, seq, rules, the final flag and
+  every balance; balances must sum to the deposits. Dispute window 20-20,160 blocks
+  (chosen per channel); each higher state restarts it; anyone may settle after it.
+  **Deferred:** on-chain WASM re-execution of a disputed move.
+
+### W3-8 Agents registry: one profile per owner, revocation one-way
+* Spec: SPEC §6.1 item 3 (owner, name, manifest hash, endpoint URL, revocation flag;
+  untrusted).
+* Chosen: the profile key is the owner (caller); endpoint is empty or `https://` printable
+  ASCII ≤ 256 bytes; name 1-64 printable ASCII; revocation is terminal (a revoked profile
+  stays visible as revoked and cannot be updated), so a stolen-key revocation cannot be
+  silently undone and clients never see a revoked identity "come back".

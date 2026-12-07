@@ -191,13 +191,29 @@ impl StateBackend for NodeBackend {
 
     fn holdings(
         &self,
-        _addr: &Address,
-        _cursor: Option<&str>,
-        _limit: usize,
+        addr: &Address,
+        cursor: Option<&str>,
+        limit: usize,
     ) -> Result<HoldingsPage, BackendError> {
+        use bbc_runtime::native::holdings as h;
+        let after = match cursor {
+            None => None,
+            Some(c) => Some(h::parse_cursor(addr, c).ok_or(BackendError::NotFound)?),
+        };
+        let c = lock(&self.node.chain);
+        let (items, next) = h::holdings(c.state(), addr, after.as_ref(), limit)
+            .map_err(|_| BackendError::Unavailable)?;
         Ok(HoldingsPage {
-            items: Vec::new(),
-            next_cursor: None,
+            items: items
+                .into_iter()
+                .map(|x| Holding {
+                    module: x.module,
+                    asset: x.asset,
+                    amount: x.amount.to_string(),
+                    symbol: x.symbol,
+                })
+                .collect(),
+            next_cursor: next.as_ref().map(h::encode_cursor),
         })
     }
 

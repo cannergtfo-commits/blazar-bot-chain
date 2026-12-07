@@ -36,17 +36,38 @@ pub fn miner_pool_address() -> Address {
     Address(tagged_hash(tags::MINER_POOL, &[]).0)
 }
 
-/// Every protocol-reserved keyless address: the miner pool and the holder vault (T4-3).
-pub fn reserved_addresses() -> [Address; 2] {
-    [miner_pool_address(), crate::vault::vault_address()]
+/// Keyless account of native module `module` (wave 3): `H("BBC/v1/native-module",
+/// module u32 LE)`. It holds the module's records and (channels) BBC escrow.
+pub fn native_module_address(module: u32) -> Address {
+    Address(tagged_hash(tags::NATIVE_MODULE, &[&module.to_le_bytes()]).0)
+}
+
+/// Native modules with a keyless account (1 tokens, 2 NFTs/items, 3 channels, 4 agents,
+/// 6 auth / session keys). The vault (5) has its own [`crate::vault::vault_address`].
+pub const NATIVE_MODULE_ACCOUNTS: [u32; 5] = [1, 2, 3, 4, 6];
+
+/// Every protocol-reserved keyless address: the miner pool, the holder vault (T4-3) and
+/// the native-module accounts (wave 3, DECISIONS W3-5).
+pub fn reserved_addresses() -> [Address; 7] {
+    [
+        miner_pool_address(),
+        crate::vault::vault_address(),
+        native_module_address(NATIVE_MODULE_ACCOUNTS[0]),
+        native_module_address(NATIVE_MODULE_ACCOUNTS[1]),
+        native_module_address(NATIVE_MODULE_ACCOUNTS[2]),
+        native_module_address(NATIVE_MODULE_ACCOUNTS[3]),
+        native_module_address(NATIVE_MODULE_ACCOUNTS[4]),
+    ]
 }
 
 /// Protocol-reserved addresses that no transaction, coinbase output, contract transfer,
 /// call value, native-module payout, genesis allocation or derived contract address may
-/// use: the miner pool and the holder vault. Only consensus (the pool release and the
-/// vault module) moves their funds.
+/// use: the miner pool, the holder vault and the native-module accounts. Only consensus
+/// (the pool release and the native modules) moves their funds.
 pub fn is_reserved_address(a: &Address) -> bool {
-    reserved_addresses().contains(a)
+    // Hot path (every transfer); the set is constant, so hash it once.
+    static SET: std::sync::OnceLock<[Address; 7]> = std::sync::OnceLock::new();
+    SET.get_or_init(reserved_addresses).contains(a)
 }
 
 /// Release owed to the miner of a block whose parent state holds `pool_before`:

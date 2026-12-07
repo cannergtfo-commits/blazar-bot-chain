@@ -93,6 +93,19 @@ impl MemoryState {
         self.code.iter().map(|(h, c)| (h, c.as_slice()))
     }
 
+    /// Slots of `contract` with key `>= start`, in key order (RPC holdings scans; not
+    /// consensus).
+    pub fn storage_from<'a>(
+        &'a self,
+        contract: &'a Address,
+        start: &[u8],
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a {
+        self.storage
+            .range((*contract, start.to_vec())..)
+            .take_while(move |((c, _), _)| c == contract)
+            .map(|((_, k), v)| (k.as_slice(), v.as_slice()))
+    }
+
     /// All storage slots of `contract`, in key order (invariant tests, tooling).
     pub fn storage_of<'a>(
         &'a self,

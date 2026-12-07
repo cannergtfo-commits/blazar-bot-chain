@@ -66,7 +66,7 @@ Addresses are 32 bytes, amounts 16-byte little-endian `u128`, topics 32 bytes.
 | `transfer` | `(to_ptr, amount_ptr) -> status` | BBC from this contract |
 | `call` | `(to, value_ptr, ep, el, ap, al, gas: i64) -> status` | sub-call in its own revert scope; the callee gets at most `remaining − ⌊remaining/64⌋` (63/64 rule, charged after `CALL`); `gas ≤ 0` = that maximum; result/revert data via `return_data_*` |
 | `return_data_len` / `return_data_read` | `() -> i32` / `(ptr)` | last call/native result |
-| `native` | `(module, method, ap, al) -> status` | native token (1), NFT/game item (2) modules etc. (`abi::native`); unknown module ⇒ `INVALID` |
+| `native` | `(module, method, ap, al) -> status` | native tokens (1), NFTs/items (2), channels (3), agents registry (4) (`abi::native`, docs/NATIVE-MODULES.md); caller = this contract, storage deposits paid by the tx sender; failure ⇒ `NATIVE_FAILED` / `INSUFFICIENT_FUNDS` with its effects rolled back; result via `return_data_*`; unknown module ⇒ `INVALID` |
 | `hash` | `(p, n, out)` | `H("BBC/v1/contract-hash", data)`, ≤ 64 KiB |
 | `verify_sig` | `(scheme, pk, pkl, msg, ml, ctx, cl, sig, sl) -> i32` | 1 valid / 0 invalid |
 

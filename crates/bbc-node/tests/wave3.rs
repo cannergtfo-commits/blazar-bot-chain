@@ -224,3 +224,122 @@ async fn view_call_reads_contract_state_on_node() {
         .clone();
     assert_eq!(r["ok"], false, "{r}");
 }
+
+fn create_token_args(salt: u8, supply: u128, symbol: &[u8]) -> Vec<u8> {
+    let mut a = vec![salt; 32];
+    a.push(2);
+    a.extend(supply.to_le_bytes());
+    a.extend(supply.to_le_bytes());
+    a.push(0);
+    a.extend(0u64.to_le_bytes());
+    a.extend(0u128.to_le_bytes());
+    a.push(4);
+    a.extend(b"Gold");
+    a.push(symbol.len() as u8);
+    a.extend(symbol);
+    a
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_tokens_and_items_show_in_holdings() {
+    // e2e C7 / I6: native modules on a live node; bbc_getTokenBalances lists them.
+    let n = node(64);
+    let alice = user(1);
+    let bob = user(2);
+    n.submit_tx(
+        signed(
+            &n,
+            &alice,
+            0,
+            Action::Native {
+                module: 1,
+                method: 1,
+                args: create_token_args(1, 500, b"GLD"),
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let id = bbc_runtime::native::tokens::token_id(&alice.addr, &[1; 32]);
+    let mut xfer = id.to_vec();
+    xfer.extend(bob.addr.0);
+    xfer.extend(20u128.to_le_bytes());
+    n.submit_tx(
+        signed(
+            &n,
+            &alice,
+            1,
+            Action::Native {
+                module: 1,
+                method: 4,
+                args: xfer,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let mut mint = bob.addr.0.to_vec();
+    mint.extend(7u64.to_le_bytes());
+    n.submit_tx(
+        signed(
+            &n,
+            &alice,
+            2,
+            Action::Native {
+                module: 2,
+                method: 1,
+                args: mint,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    mine(&n, 1, 1).await;
+    let a = api(&n);
+    let page = |who: &Address, cursor: Option<&str>| {
+        let mut p = json!({"address": who.encode(Network::Regtest), "limit": 1});
+        if let Some(c) = cursor {
+            p["cursor"] = json!(c);
+        }
+        call(&a, "bbc_getTokenBalances", p)["result"].clone()
+    };
+    let al = page(&alice.addr, None);
+    assert_eq!(al["items"][0]["module"], 1, "{al}");
+    assert_eq!(al["items"][0]["asset"], hex::encode(id));
+    assert_eq!(al["items"][0]["amount"], "480");
+    assert_eq!(al["items"][0]["symbol"], "GLD");
+    assert!(al["next_cursor"].is_null(), "{al}");
+    let b1 = page(&bob.addr, None);
+    assert_eq!(b1["items"][0]["amount"], "20", "{b1}");
+    let cur = b1["next_cursor"].as_str().unwrap().to_string();
+    let b2 = page(&bob.addr, Some(&cur));
+    assert_eq!(b2["items"][0]["module"], 2, "{b2}");
+    assert!(b2["items"][0]["asset"].as_str().unwrap().ends_with(":7"));
+    assert_eq!(b2["items"][0]["amount"], "1");
+    // Malformed cursors are refused.
+    let e = call(
+        &a,
+        "bbc_getTokenBalances",
+        json!({"address": alice.addr.encode(Network::Regtest), "cursor": "9-00"}),
+    );
+    assert!(e["error"].is_object(), "{e}");
+    // A failed native tx (transfer more than held) is included and pays its fee.
+    let mut over = id.to_vec();
+    over.extend(bob.addr.0);
+    over.extend(481u128.to_le_bytes());
+    let tx = signed(
+        &n,
+        &alice,
+        3,
+        Action::Native {
+            module: 1,
+            method: 4,
+            args: over,
+        },
+    );
+    let txid = tx.body.txid();
+    n.submit_tx(tx, None).unwrap();
+    mine(&n, 1, 1).await;
+    let r = call(&a, "bbc_getReceipt", json!([txid.to_hex()]))["result"].clone();
+    assert_eq!(r["status"], "failed", "{r}");
+}

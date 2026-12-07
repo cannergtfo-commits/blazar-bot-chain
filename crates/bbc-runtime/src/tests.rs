@@ -337,7 +337,13 @@ fn native_modules_one_to_four_fail_closed() {
             },
             true,
         );
-        assert_eq!(apply_tx(&mut s, &env(), &t), Err(TxError::Unsupported));
+        let want = if module == 99 {
+            TxError::Unsupported
+        } else {
+            // Implemented in wave 3: an unknown method is a stateless, invalid tx.
+            TxError::Native(native::NativeError::UnknownMethod)
+        };
+        assert_eq!(apply_tx(&mut s, &env(), &t), Err(want));
     }
 }
 
@@ -1675,4 +1681,187 @@ fn storage_deposit_needed_reports_uncapped_charge_without_mutating() {
         crate::storage_deposit_needed(&mut s, &env(), &bad),
         Err(TxError::BadNonce { .. })
     ));
+}
+
+// ------------------------------------------------------------------ native modules (wave 3)
+
+const GAME: &[u8] = include_bytes!("../../bbc-vm/tests/fixtures/game.wasm");
+
+fn native_tx(
+    u: &User,
+    nonce: u64,
+    module: u32,
+    method: u32,
+    args: Vec<u8>,
+    with_pk: bool,
+) -> SignedTx {
+    tx(
+        u,
+        nonce,
+        Action::Native {
+            module,
+            method,
+            args,
+        },
+        with_pk,
+    )
+}
+
+#[test]
+fn native_token_transactions_success_failure_and_invalid() {
+    let a = user(1);
+    let mut s = funded(&[&a]);
+    let total = s.total_native().unwrap();
+    let mut args = vec![4; 32];
+    args.push(0);
+    args.extend(1_000u128.to_le_bytes());
+    args.extend(1_000u128.to_le_bytes());
+    args.push(0);
+    args.extend(0u64.to_le_bytes());
+    args.extend(0u128.to_le_bytes());
+    args.extend([3, b'B', b'o', b't']);
+    args.extend([3, b'B', b'O', b'T']);
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 0, modules::TOKENS, 1, args.clone(), true),
+    )
+    .unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
+    assert!(r.storage_deposit_charged > 0);
+    let id = native::tokens::token_id(&a.addr, &[4; 32]);
+    assert_eq!(native::tokens::balance(&s, &id, &a.addr).unwrap(), 1_000);
+    // Same salt again: state-dependent ⇒ included, failed, fee paid, nonce advanced.
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 1, modules::TOKENS, 1, args, false),
+    )
+    .unwrap();
+    assert!(
+        matches!(&r.status, TxStatus::Failed(ExecFailure::Failed(m)) if m.contains("already exists")),
+        "{r:?}"
+    );
+    assert_eq!(s.account(&a.addr).nonce, 2);
+    // Malformed args ⇒ invalid, nothing changes.
+    let root = s.state_root();
+    assert_eq!(
+        apply_tx(
+            &mut s,
+            &env(),
+            &native_tx(&a, 2, modules::TOKENS, 4, vec![1, 2, 3], false)
+        ),
+        Err(TxError::Native(native::NativeError::BadArgs))
+    );
+    assert_eq!(s.state_root(), root);
+    // Only the tips left the state (they go to the coinbase); deposits stay counted.
+    assert!(s.total_native().unwrap() <= total);
+}
+
+#[test]
+fn native_storage_deposit_above_signed_cap_fails_the_tx() {
+    let a = user(1);
+    let mut s = funded(&[&a]);
+    let mut args = Vec::new();
+    args.push(4u8);
+    args.extend(b"name");
+    args.extend([0x11; 32]);
+    args.extend(0u16.to_le_bytes());
+    let mut b = body(
+        a.addr,
+        0,
+        Action::Native {
+            module: modules::AGENTS,
+            method: 1,
+            args,
+        },
+        300_000,
+    );
+    b.max_storage_deposit = 1;
+    let r = apply_tx(&mut s, &env(), &signed(&a, b, true)).unwrap();
+    assert_eq!(r.status, TxStatus::Failed(ExecFailure::StorageDepositLimit));
+    assert!(native::agents::load(&s, &a.addr).unwrap().is_none());
+}
+
+#[test]
+fn game_kill_mints_trophy_through_native_nft_module() {
+    // e2e C3: the defeating attack now mints the trophy instead of reverting.
+    let (a, b) = (user(1), user(2));
+    let mut s = funded(&[&a, &b]);
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &deploy_tx(&a, 0, GAME.to_vec(), vec![], true),
+    )
+    .unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
+    let game = r.contract_address.unwrap();
+    let r = apply_tx(&mut s, &env(), &call_tx(&a, 1, game, 0, "join", vec![])).unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
+    let jb = big_tx(
+        &b,
+        0,
+        Action::CallContract {
+            contract: game,
+            value: Amount::ZERO,
+            entry: b"join".to_vec(),
+            args: vec![],
+        },
+        true,
+    );
+    assert_eq!(
+        apply_tx(&mut s, &env(), &jb).unwrap().status,
+        TxStatus::Success
+    );
+    for (i, want_event) in [false, false, false, true].into_iter().enumerate() {
+        let r = apply_tx(
+            &mut s,
+            &env(),
+            &call_tx(&a, 2 + i as u64, game, 0, "attack", b.addr.0.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(r.status, TxStatus::Success, "attack {i}: {r:?}");
+        assert_eq!(!r.events.is_empty(), want_event);
+    }
+    let coll = native::nfts::collection_id(&game, &[0; 32]);
+    let c = native::nfts::load_collection(&s, &coll).unwrap();
+    assert_eq!(c.creator, game);
+    let h = s
+        .storage(
+            &native::module_address(modules::NFTS),
+            &native::nfts::holding_key(&a.addr, &coll, 1),
+        )
+        .unwrap();
+    assert_eq!(native::nfts::Holding::decode(&h).unwrap().amount, 1);
+    // A dead target cannot be attacked again (no second trophy).
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &call_tx(&a, 6, game, 0, "attack", b.addr.0.to_vec()),
+    )
+    .unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)));
+    assert!(
+        s.storage(
+            &native::module_address(modules::NFTS),
+            &native::nfts::holding_key(&a.addr, &coll, 2),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn contracts_cannot_reach_the_vault_or_unknown_modules() {
+    use bbc_vm::HostApi;
+    let a = user(1);
+    let mut s = funded(&[&a]);
+    let mut j = Journaled::new(&mut s);
+    let mut h = host::StateHost::new(&mut j, a.addr, deposit::DepositMeter::new(u128::MAX), env());
+    let mut g = GasMeter::new(1_000_000);
+    for m in [0, modules::VAULT, 6, 99] {
+        assert_eq!(
+            h.native_call(&mut g, &Address([5; 32]), m, 0, &[]),
+            Err(VmError::NativeFailed)
+        );
+    }
 }

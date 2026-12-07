@@ -102,13 +102,14 @@ pub fn rejection(e: &TxError) -> Rejection {
         TxError::ReservedAddress => (
             "ReservedAddress",
             Some(
-                "the keyless miner pool and vault addresses cannot send, receive, be called or mine"
+                "the keyless miner pool, vault and native-module addresses cannot send, receive, be called or mine"
                     .into(),
             ),
         ),
         TxError::NoContract => ("NoContract", None),
         TxError::BadEntry => ("BadEntry", None),
         TxError::Vault(v) => ("VaultRejected", Some(json!(v.to_string()))),
+        TxError::Native(n) => ("NativeRejected", Some(json!(n.to_string()))),
         TxError::Internal => ("Internal", None),
     };
     Rejection {

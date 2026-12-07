@@ -80,6 +80,24 @@ pub mod tags {
     /// One contract event (log) inside a receipt: `H(EVENT, contract ‖ topic ‖ len u32 LE
     /// ‖ data)`; a receipt commits the Merkle root of its event leaves (wave 3).
     pub const EVENT: &str = "BBC/v1/event";
+    /// Keyless account of native module `m` (1 tokens, 2 NFTs/items, 3 channels,
+    /// 4 agents, 6 auth/session keys): `H(NATIVE_MODULE, m u32 LE)`. Holds the module's
+    /// records (and the channels' BBC escrow); reserved, so no tx or contract moves its
+    /// funds (wave 3).
+    pub const NATIVE_MODULE: &str = "BBC/v1/native-module";
+    /// Native token id: `H(TOKEN_ID, creator ‖ salt)`.
+    pub const TOKEN_ID: &str = "BBC/v1/token-id";
+    /// Native NFT/item collection id: `H(COLLECTION_ID, creator ‖ salt)`.
+    pub const COLLECTION_ID: &str = "BBC/v1/collection-id";
+    /// Native atomic-swap offer id: `H(SWAP_OFFER_ID, maker ‖ salt)`.
+    pub const SWAP_OFFER_ID: &str = "BBC/v1/swap-offer-id";
+    /// Native channel id: `H(CHANNEL_ID, opener ‖ salt)`.
+    pub const CHANNEL_ID: &str = "BBC/v1/channel-id";
+    /// Message digest of a channel state: `H(CHANNEL_STATE_MSG, chain_id ‖ genesis ‖ id ‖
+    /// seq ‖ rules ‖ final ‖ balances)`; signed under the FIPS 204 context `sig::contexts::CHANNEL_STATE`.
+    pub const CHANNEL_STATE_MSG: &str = "BBC/v1/channel-state-msg";
+    /// Participant key commitment in a channel: `H(CHANNEL_KEY, scheme ‖ public key)`.
+    pub const CHANNEL_KEY: &str = "BBC/v1/channel-key";
     /// Coinbase commitment `coinbase_id` (chain id, height, payout outputs): leaf 0 of
     /// the block `tx_root` (getwork v2 / R-T6-M3, adopted by T3; see `bbc_types::coinbase`).
     pub const COINBASE: &str = "BBC/v1/coinbase";
