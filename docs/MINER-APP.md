@@ -37,23 +37,29 @@ the printed address yourself).
 
 Options: `--port N`, `--data-dir PATH`, `--no-browser`, `--help`.
 
-The address the program prints looks like `http://127.0.0.1:41873/#<long key>`. The key
-changes every launch. Anyone who does not have that exact address cannot use the app.
+The address the program prints looks like `http://127.0.0.1:41873/#n=<nonce>`. The nonce
+is single-use and valid for about a minute: the page exchanges it for a session key that
+never appears on the command line or in the console. Anyone who does not open that
+address in time cannot use the app; start the program again to get a fresh one.
 
 ## Using it
 
 1. **Network.** Testnet or Regtest. Mainnet is shown with a lock.
 2. **Wallet.**
-   * *Create a new wallet:* choose a password (10+ characters). The key is generated on
-     this PC and saved to an encrypted file (Argon2id + XChaCha20-Poly1305, the SDK's
-     keystore). The page shows the address and where the file is. It never shows the key.
+   * *Create a new wallet:* choose a password (12+ characters; common or repeated
+     passwords are refused). The key is generated on this PC in a short-lived helper
+     process and saved to an encrypted file (Argon2id + XChaCha20-Poly1305, the SDK's
+     keystore). Confirm the password, tick that you will save the file, then after
+     creation confirm that you have actually saved a copy. The page shows the address
+     and where the file is. It never shows the key.
      **Back the file up and remember the password: there is no recovery.**
    * *Use an address I already have:* paste a `tbbc1…` (testnet) or `rbbc1…` (regtest)
      address. The app then holds **no key** (receive-only); whoever has the key controls
      the coins.
    * A `bbc1…` mainnet address is refused until mainnet exists.
 3. **Node.** *Local node* (`http://127.0.0.1:8645/rpc`) or a *Node URL*. The URL must be a
-   loopback address (the miner refuses anything else; use a tunnel for remote nodes).
+   loopback IP literal or `localhost` (host names that need DNS are refused; use a
+   tunnel for remote nodes).
 4. **Hardware.** *CPU* with a thread count, or a *GPU* (one card at a time; the GPU tabs
    appear only in builds that include them, see below).
 5. **Start mining.** The page shows:
@@ -109,15 +115,18 @@ features) next to the GPU crates.
 * **Only this PC can reach it.** The server listens on `127.0.0.1` only.
 * **Other web pages cannot drive it.** Every request needs the exact `Host`
   (`127.0.0.1:<port>` or `localhost:<port>`; blocks DNS rebinding) and every API call needs
-  the random per-launch key in a header (256 bits, constant-time check, delivered in the
-  URL fragment so the browser never sends it to a server or in `Referer`). POSTs also need
+  a one-time launch nonce (128 bits, ~60 s, single use, in the URL fragment) exchanged
+  for a 256-bit session key in a header (constant-time check; the session key is never
+  printed or put on a command line). POSTs also need
   `Content-Type: application/json` (so browsers must preflight, which is never granted), a
   matching `Origin` and `Sec-Fetch-Site: same-origin` when sent. A strict
   Content-Security-Policy blocks inline script and every remote resource.
 * **No wallet or signing API.** The API can create a wallet (the key goes into the
   encrypted file and is not returned) and choose an address. There is no endpoint that
-  exports a key, signs, spends or reads files. The password is only in the request that
-  creates the wallet; it is never stored, logged or passed to another process.
+  exports a key, signs, spends or reads files. The password is sent only in the create
+  request, then piped to a short-lived helper on stdin and dropped; it is not stored or
+  logged. Brief copies can still exist in memory until the request finishes (and possibly
+  in a crash dump), so treat the password as sensitive while the program is running.
 * **The miner never gets a key.** It runs as a child process of the same program with the
   public address only. If the app is closed or crashes, the child notices (its stdin
   closes) and exits.
@@ -128,6 +137,9 @@ features) next to the GPU crates.
   password, or a weak password. Testnet coins have no value, but build the habit.
 * **Wallet files** live in `%APPDATA%\bbc-miner\wallets` (Windows) or
   `~/.local/share/bbc-miner/wallets` (Linux), created with owner-only permissions on Linux.
+  On Windows, if you pass `--data-dir` outside `%APPDATA%` / `%USERPROFILE%`, the app
+  warns you: that folder may be readable by other accounts unless you tighten the ACL
+  (for example `icacls <dir> /inheritance:r /grant:r %USERNAME%:(OI)(CI)F`).
   The keystore format is documented in `crates/bbc-crypto/src/keystore.rs`.
 
 ## Limits of this first version

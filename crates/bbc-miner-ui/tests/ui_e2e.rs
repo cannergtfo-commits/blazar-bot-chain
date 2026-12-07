@@ -112,10 +112,30 @@ impl Ui {
         });
         let url = url.expect("the program prints its URL");
         let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
-        let (port, token) = rest.split_once("/#").unwrap();
+        let (port, frag) = rest.split_once("/#").unwrap();
+        let port: u16 = port.parse().unwrap();
+        let nonce = frag
+            .strip_prefix("n=")
+            .expect("launch URL must be /#n=<nonce>");
+        let body = json!({ "nonce": nonce }).to_string();
+        let (c, b) = http(
+            port,
+            "POST",
+            "/api/session",
+            &[("Content-Type", "application/json")],
+            Some(&body),
+        );
+        assert_eq!(c, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        let token = v["token"].as_str().expect("token").to_string();
+        assert_eq!(token.len(), 64);
+        assert!(
+            !url.contains(&token),
+            "session token must not be printed on the console"
+        );
         Ui {
-            port: port.parse().unwrap(),
-            token: token.to_string(),
+            port,
+            token,
             child,
             data,
             out,
@@ -432,14 +452,20 @@ fn mines_regtest_blocks_through_the_ui_and_shows_the_balance() {
         json!({"network": "regtest", "node_url": node_url, "threads": 2}),
     );
     assert_eq!(c, 200, "{v}");
-    let (c, v) = ui.post("/api/wallet/create", json!({"password": PASSWORD}));
+    let (c, v) = ui.post(
+        "/api/wallet/create",
+        json!({"password": PASSWORD, "confirm": PASSWORD, "saved": true}),
+    );
     assert_eq!(c, 200, "{v}");
     let address = v["settings"]["address"].as_str().unwrap().to_string();
     assert!(address.starts_with("rbbc1"), "{address}");
     assert_eq!(v["address_mode"], "wallet");
     let file = std::path::PathBuf::from(v["wallet_file"].as_str().unwrap());
     assert!(file.starts_with(&ui.data) && file.exists());
-    let (c, v) = ui.post("/api/wallet/create", json!({"password": "short"}));
+    let (c, v) = ui.post(
+        "/api/wallet/create",
+        json!({"password": "short", "confirm": "short", "saved": true}),
+    );
     assert_eq!(c, 400, "{v}");
     assert_eq!(
         std::fs::read_dir(ui.data.join("wallets")).unwrap().count(),
@@ -472,8 +498,11 @@ fn mines_regtest_blocks_through_the_ui_and_shows_the_balance() {
         "locked while mining"
     );
     assert_eq!(
-        ui.post("/api/wallet/create", json!({"password": PASSWORD}))
-            .0,
+        ui.post(
+            "/api/wallet/create",
+            json!({"password": PASSWORD, "confirm": PASSWORD, "saved": true})
+        )
+        .0,
         409
     );
     let st = ui.wait("14 accepted blocks and a balance", 180, |s| {

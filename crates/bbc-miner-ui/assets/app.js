@@ -1,9 +1,12 @@
 'use strict';
-// BBC Miner page. The per-launch token arrives in the URL fragment (never sent to the
-// server by the browser); it is kept in memory only and removed from the address bar.
+// BBC Miner page. A one-time launch nonce arrives in the URL fragment (`#n=…`) and is
+// exchanged for a session token (kept in memory only). The fragment is stripped first
+// so it is never sent to the server or left in the address bar.
 (function () {
-  const token = location.hash.slice(1);
+  let token = '';
+  const hash = location.hash.slice(1);
   try { history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ }
+  const launchNonce = hash.startsWith('n=') ? hash.slice(2) : '';
   const $ = (id) => document.getElementById(id);
   const DEFAULT_NODE = 'http://127.0.0.1:8645/rpc';
   let S = null;            // last /api/state
@@ -132,6 +135,7 @@
       $('s-est-sub').textContent = running ? 'measuring…' : 'needs a running miner';
     }
 
+    if (st.data_dir_warning) setBanner(st.data_dir_warning, true);
     renderWallet(st, running);
     renderSettings(st, running);
     renderLog(st.logs);
@@ -139,10 +143,12 @@
 
   function renderWallet(st, running) {
     const s = st.settings, n = st.node;
-    const showSetup = !s.address || uiMode === 'setup';
-    $('wallet-view').classList.toggle('hidden', showSetup);
+    const savedMode = uiMode === 'saved';
+    const showSetup = !savedMode && (!s.address || uiMode === 'setup');
+    $('wallet-view').classList.toggle('hidden', showSetup || savedMode);
     $('wallet-setup').classList.toggle('hidden', !showSetup);
-    $('cancelchange').classList.toggle('hidden', !s.address);
+    $('wallet-saved').classList.toggle('hidden', !savedMode);
+    $('cancelchange').classList.toggle('hidden', !s.address || savedMode);
     if (s.address) {
       $('addr').textContent = s.address;
       const b = $('addrmode');
@@ -280,11 +286,37 @@
   });
   $('changeaddr').addEventListener('click', () => { uiMode = 'setup'; render(S); });
   $('cancelchange').addEventListener('click', () => { uiMode = null; render(S); });
+  function pwHint(p) {
+    if (!p) return 'At least 12 characters. A short phrase of several words is strongest.';
+    if (p.length < 12) return 'Too short (12 or more characters).';
+    if (/^(.)\1+$/.test(p) || p === p[0].repeat(p.length)) return 'Too easy to guess.';
+    return '';
+  }
+  $('pw1').addEventListener('input', () => {
+    const h = pwHint($('pw1').value);
+    $('pwhint').textContent = h || 'Looks good. Repeat it below, then tick the box.';
+    $('pwhint').className = 'hint' + (h && $('pw1').value ? ' bad' : ($('pw1').value.length >= 12 ? ' good' : ''));
+  });
   $('createbtn').addEventListener('click', () => {
     const a = $('pw1').value, b = $('pw2').value;
     if (a !== b) { $('walleterr').textContent = 'The two passwords do not match.'; return; }
+    if (!$('pwsaved').checked) { $('walleterr').textContent = 'Tick the box to confirm you will save the key file. There is no recovery.'; return; }
     $('walleterr').textContent = 'Creating… (this takes a second)';
-    act(() => api('/api/wallet/create', { password: a }), 'walleterr', () => { $('pw1').value = ''; $('pw2').value = ''; uiMode = null; });
+    act(async () => {
+      const st = await api('/api/wallet/create', { password: a, confirm: b, saved: true });
+      $('savedaddr').textContent = (st.settings && st.settings.address) || '';
+      $('savedfile').textContent = st.wallet_file || '';
+      $('pwkept').checked = false;
+      $('pw1').value = ''; $('pw2').value = ''; $('pwsaved').checked = false; $('pwhint').textContent = '';
+      uiMode = 'saved';
+      return st;
+    }, 'walleterr');
+  });
+  $('savedbtn').addEventListener('click', () => {
+    if (!$('pwkept').checked) { $('walleterr').textContent = 'Tick the box once you have saved the file.'; return; }
+    $('walleterr').textContent = '';
+    uiMode = null;
+    if (S) render(S);
   });
   $('usebtn').addEventListener('click', () => {
     act(() => api('/api/address', { address: $('pasteaddr').value }), 'walleterr', () => { $('pasteaddr').value = ''; uiMode = null; });
@@ -302,13 +334,35 @@
   $('devsel').addEventListener('change', () => act(() => api('/api/settings', { device: parseInt($('devsel').value, 10) }), 'seterr'));
 
   // ---------------------------------------------------------------- loop
+  async function redeem() {
+    if (!launchNonce) {
+      setBanner('Open the one-time address printed by the BBC Miner program (it is valid for about a minute).', true);
+      return false;
+    }
+    try {
+      const r = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nonce: launchNonce })
+      });
+      let j = {};
+      try { j = await r.json(); } catch (e) { /* not json */ }
+      if (!r.ok || !j.token) throw new Error(j.error || ('Request failed (' + r.status + ')'));
+      token = j.token;
+      return true;
+    } catch (e) {
+      setBanner('Could not start the session: ' + e.message + ' Open a fresh address from the program.', true);
+      return false;
+    }
+  }
   async function tick() {
-    if (!token) { setBanner('Open the private address printed by the BBC Miner program (it ends with a long key after #).', true); return; }
+    if (!token) return;
     try {
       if (!busy) render(await api('/api/state'));
     } catch (e) { setBanner('Lost contact with the BBC Miner program: ' + e.message, true); }
   }
   (async () => {
+    if (!await redeem()) return;
     try { const r = await api('/api/devices'); caps = r.backends || caps; } catch (e) { /* ignore */ }
     await tick();
     if (S && S.settings.backend !== 'cpu') { await loadDevices(S.settings.backend); hwTab = S.settings.backend; }

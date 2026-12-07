@@ -16,14 +16,19 @@ Starts a private web page on 127.0.0.1 (this PC only) and opens it in your brows
   --no-browser      do not open the browser; open the printed address yourself
   --version, --help
 
-The page needs the private address printed at start-up (it carries a random key that
-changes every launch). Nothing is sent anywhere except to the node you choose.";
+The page needs the one-time address printed at start-up (valid for about a minute,
+single use). Nothing is sent anywhere except to the node you choose.";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Internal: the miner child process (same executable, bbc-miner's code).
     if args.first().map(String::as_str) == Some("__miner") {
         std::process::exit(miner::run_child(args.get(1..).unwrap_or(&[])));
+    }
+    if args.first().map(String::as_str) == Some("__wallet") {
+        std::process::exit(bbc_miner_ui::run_wallet_helper(
+            args.get(1..).unwrap_or(&[]),
+        ));
     }
     let mut port: u16 = 0;
     let mut data: Option<PathBuf> = None;

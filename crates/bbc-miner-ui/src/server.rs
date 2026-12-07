@@ -5,9 +5,11 @@
 //! * binds `127.0.0.1` only; nothing on the LAN or internet can connect;
 //! * **DNS rebinding**: every request (pages included) must carry `Host:
 //!   127.0.0.1:<port>` or `localhost:<port>`;
-//! * **CSRF / other web pages**: every `/api/` call needs the random per-launch token in
-//!   the `X-BBC-Token` header (256 random bits, constant-time compare, never in a cookie,
-//!   delivered in the URL *fragment* so it is not sent to the server or in Referer);
+//! * **CSRF / other web pages**: the launch URL carries a single-use 128-bit nonce in the
+//!   fragment (`#n=…`, ~60 s). The page POSTs it to `/api/session` (Host, Origin,
+//!   Content-Type checked; no session token yet) and receives the 256-bit session token,
+//!   kept only in memory. Every other `/api/` call needs that token in `X-BBC-Token`
+//!   (constant-time compare, never in a cookie, never printed or put on a command line).
 //!   POSTs additionally need `Content-Type: application/json` (forces a CORS preflight,
 //!   which this server never grants), a matching `Origin` when one is sent, and
 //!   `Sec-Fetch-Site: same-origin` when the browser sends it;
@@ -27,9 +29,12 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, 
 use bbc_crypto::Network;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -87,12 +92,17 @@ pub fn check_request(
             Err(StatusCode::METHOD_NOT_ALLOWED)
         };
     }
-    let given = h
-        .get("x-bbc-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if token.is_empty() || !ct_eq(given.as_bytes(), token.as_bytes()) {
-        return Err(StatusCode::UNAUTHORIZED);
+    // `/api/session` is the one-time nonce exchange: Host / Origin / Content-Type
+    // still apply, but the session token is the *result* of the call.
+    let is_session = *method == Method::POST && path == "/api/session";
+    if !is_session {
+        let given = h
+            .get("x-bbc-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if token.is_empty() || !ct_eq(given.as_bytes(), token.as_bytes()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
     }
     if !origin_ok(h, port) {
         return Err(StatusCode::FORBIDDEN);
@@ -116,16 +126,27 @@ pub fn check_request(
     Ok(())
 }
 
+struct LaunchNonce {
+    value: String,
+    expires: Instant,
+    used: bool,
+}
+
 /// Shared application state.
 pub struct App {
     token: String,
     port: u16,
     data: PathBuf,
+    exe: PathBuf,
+    launch_nonce: Mutex<LaunchNonce>,
     settings: Mutex<Settings>,
     sup: Supervisor,
     node: Mutex<NodeView>,
     last_seen: Mutex<Option<Instant>>,
     backends: Mutex<Option<Value>>,
+    device_cache: Mutex<HashMap<String, Value>>,
+    device_gate: Mutex<()>,
+    wallet_gate: Mutex<()>,
 }
 
 fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -146,6 +167,14 @@ struct SettingsPatch {
 #[serde(deny_unknown_fields)]
 struct CreateWallet {
     password: String,
+    confirm: String,
+    saved: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionReq {
+    nonce: String,
 }
 
 #[derive(Deserialize)]
@@ -166,19 +195,140 @@ fn bad(msg: impl Into<String>) -> Reply {
     err(StatusCode::BAD_REQUEST, msg)
 }
 
+/// Zero every occurrence of `needle` in this process's readable writable memory.
+/// Used after wallet create to wipe copies the HTTP stack leaves behind (it does
+/// not zero buffers on drop). Linux only; other OS rely on `Zeroizing` alone.
+fn wipe_needles(needles: &[&[u8]]) {
+    #[cfg(target_os = "linux")]
+    wipe_needles_linux(needles);
+    #[cfg(not(target_os = "linux"))]
+    let _ = needles;
+}
+
+#[cfg(target_os = "linux")]
+fn wipe_needles_linux(needles: &[&[u8]]) {
+    use std::os::unix::fs::FileExt;
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    let Ok(mem) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/proc/self/mem")
+    else {
+        return;
+    };
+    for needle in needles {
+        if needle.is_empty() {
+            continue;
+        }
+        let nlen = needle.len();
+        let zeros = vec![0u8; nlen];
+        let mut hits: Vec<u64> = Vec::new();
+        let chunk = 65_536usize.saturating_add(nlen);
+        for l in maps.lines() {
+            let mut f = l.split_whitespace();
+            let (Some(range), Some(perms)) = (f.next(), f.next()) else {
+                continue;
+            };
+            if !perms.starts_with("rw") || l.contains("[vvar]") || l.contains("[vsyscall]") {
+                continue;
+            }
+            // Leftover HTTP bodies live on the anonymous heap/stack, not in file-backed
+            // library mappings (which would make this too slow).
+            let file_backed = l.contains('/') && !l.contains("[stack") && !l.contains("[anon");
+            if file_backed {
+                continue;
+            }
+            let Some((a, b)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(map_start), Ok(map_end)) =
+                (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16))
+            else {
+                continue;
+            };
+            if map_end <= map_start {
+                continue;
+            }
+            let mut off = map_start;
+            let mut buf = vec![0u8; chunk];
+            while off < map_end {
+                let room = map_end.saturating_sub(off);
+                let Some(room_usize) = usize::try_from(room).ok() else {
+                    break;
+                };
+                let want = room_usize.min(buf.len());
+                let Some(read_buf) = buf.get_mut(..want) else {
+                    break;
+                };
+                let Ok(got) = mem.read_at(read_buf, off) else {
+                    break;
+                };
+                if got == 0 {
+                    break;
+                }
+                let Some(view) = buf.get(..got) else {
+                    break;
+                };
+                let Some(first) = needle.first().copied() else {
+                    break;
+                };
+                let mut i = 0usize;
+                while i.saturating_add(nlen) <= view.len() {
+                    let Some(rest) = view.get(i..) else {
+                        break;
+                    };
+                    let Some(pos) = rest.iter().position(|b| *b == first) else {
+                        break;
+                    };
+                    let at = i.saturating_add(pos);
+                    if view.get(at..).is_some_and(|r| r.starts_with(needle)) {
+                        hits.push(off.saturating_add(u64::try_from(at).unwrap_or(u64::MAX)));
+                    }
+                    let Some(next) = at.checked_add(1) else {
+                        break;
+                    };
+                    i = next;
+                }
+                let step = got.saturating_sub(nlen.saturating_sub(1)).max(1);
+                let new_off = off.saturating_add(u64::try_from(step).unwrap_or(1));
+                if new_off <= off {
+                    break;
+                }
+                off = new_off;
+            }
+        }
+        for at in hits {
+            let _ = mem.write_at(&zeros, at);
+        }
+    }
+}
+
 impl App {
-    /// Create the app state. `exe` is the executable the miner child is started from.
-    pub fn new(port: u16, token: String, data: PathBuf, exe: PathBuf) -> Arc<App> {
+    /// Create the app state. `exe` is the executable the miner / wallet children start from.
+    pub fn new(port: u16, token: String, nonce: String, data: PathBuf, exe: PathBuf) -> Arc<App> {
         let s = settings::load(&data);
         Arc::new(App {
             token,
             port,
             data,
+            exe: exe.clone(),
+            launch_nonce: Mutex::new(LaunchNonce {
+                value: nonce,
+                expires: Instant::now()
+                    .checked_add(Duration::from_secs(60))
+                    .unwrap_or_else(Instant::now),
+                used: false,
+            }),
             settings: Mutex::new(s),
             sup: Supervisor::new(exe),
             node: Mutex::new(NodeView::default()),
             last_seen: Mutex::new(None),
             backends: Mutex::new(None),
+            device_cache: Mutex::new(HashMap::new()),
+            device_gate: Mutex::new(()),
+            wallet_gate: Mutex::new(()),
         })
     }
 
@@ -222,12 +372,18 @@ impl App {
                 Ok(b) => b,
                 Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
             };
+            let mut raw = bytes.to_vec();
+            drop(bytes);
             let query = parts.uri.query().unwrap_or("").to_string();
             let me = self.clone();
             let method = parts.method.clone();
-            let r = tokio::task::spawn_blocking(move || me.api(&method, &path, &query, &bytes))
-                .await
-                .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
+            let r = tokio::task::spawn_blocking(move || {
+                let reply = me.api(&method, &path, &query, &mut raw);
+                raw.fill(0);
+                reply
+            })
+            .await
+            .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
             return json_response(r.0, &r.1);
         }
         match path.as_str() {
@@ -239,11 +395,12 @@ impl App {
         }
     }
 
-    fn api(&self, method: &Method, path: &str, query: &str, body: &[u8]) -> Reply {
+    fn api(&self, method: &Method, path: &str, query: &str, body: &mut [u8]) -> Reply {
         let post = *method == Method::POST;
         match (post, path) {
             (false, "/api/state") => ok(self.state_json()),
             (false, "/api/devices") => self.devices(query),
+            (true, "/api/session") => self.open_session(body),
             (true, "/api/settings") => self.update_settings(body),
             (true, "/api/wallet/create") => self.create_wallet(body),
             (true, "/api/address") => self.use_address(body),
@@ -305,6 +462,8 @@ impl App {
         let network_mismatch = node.reachable && node.network != s.network;
         json!({
             "version": VERSION,
+            "data_dir": self.data.display().to_string(),
+            "data_dir_warning": settings::data_dir_warning(&self.data),
             "networks": [
                 { "id": "mainnet", "label": "Mainnet", "enabled": false,
                   "note": "Not launched yet: there is no mainnet genesis." },
@@ -453,11 +612,53 @@ impl App {
         self.set_address(req.address.trim().to_string())
     }
 
-    fn create_wallet(&self, body: &[u8]) -> Reply {
-        let req: CreateWallet = match serde_json::from_slice(body) {
+    fn open_session(&self, body: &[u8]) -> Reply {
+        let req: SessionReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(_) => {
+                return err(
+                    StatusCode::UNAUTHORIZED,
+                    "that start link is invalid or has expired",
+                );
+            }
+        };
+        let mut g = lk(&self.launch_nonce);
+        let accepted = !g.used
+            && Instant::now() <= g.expires
+            && !g.value.is_empty()
+            && ct_eq(g.value.as_bytes(), req.nonce.as_bytes());
+        if !accepted {
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "that start link is invalid or has expired",
+            );
+        }
+        g.used = true;
+        g.value.clear();
+        drop(g);
+        ok(json!({ "token": self.token }))
+    }
+
+    fn create_wallet(&self, body: &mut [u8]) -> Reply {
+        let parsed: Result<CreateWallet, _> = serde_json::from_slice(body);
+        body.fill(0);
+        let req = match parsed {
             Ok(r) => r,
             Err(_) => return bad("could not read the request"),
         };
+        let password = Zeroizing::new(req.password);
+        let confirm = Zeroizing::new(req.confirm);
+        if !req.saved {
+            return bad(
+                "confirm that you will save a copy of the encrypted key file (there is no recovery)",
+            );
+        }
+        if *password != *confirm {
+            return bad("the two passwords do not match");
+        }
+        if let Err(e) = wallet::check_password(&password) {
+            return bad(e);
+        }
         if self.sup.is_running() {
             return err(StatusCode::CONFLICT, "stop mining before creating a wallet");
         }
@@ -465,7 +666,27 @@ impl App {
             Ok(n) => n,
             Err(e) => return bad(e),
         };
-        match wallet::create(&self.data, net, &req.password) {
+        let gate = match self.wallet_gate.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => {
+                return err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "a wallet is already being created; try again in a moment",
+                );
+            }
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        let created = create_wallet_in_helper(&self.exe, &self.data, net, &password);
+        drop(gate);
+        // Drop our copies, then overwrite leftover HTTP / JSON buffers in the heap.
+        let pw_bytes = password.as_bytes().to_vec();
+        drop(password);
+        drop(confirm);
+        wipe_needles(&[&pw_bytes]);
+        // Zero our scratch too (wipe_needles does not touch it if already dropped).
+        let mut pw_bytes = pw_bytes;
+        pw_bytes.fill(0);
+        match created {
             Ok(w) => {
                 self.sup.log(
                     "info",
@@ -528,34 +749,128 @@ impl App {
                 "error": format!("This build of the app does not include {backend} support."),
             }));
         }
-        match run_miner_json(
+        if let Some(v) = lk(&self.device_cache).get(backend).cloned() {
+            return ok(v);
+        }
+        let gate = match self.device_gate.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => {
+                return err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "already looking for devices; try again in a moment",
+                );
+            }
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        if let Some(v) = lk(&self.device_cache).get(backend).cloned() {
+            drop(gate);
+            return ok(v);
+        }
+        let reply = match run_miner_json(
             &["devices", "--backend", backend, "--json"],
             Duration::from_secs(25),
         ) {
-            Some(v) => ok(json!({
+            Some(v) => json!({
                 "backends": caps, "backend": backend,
                 "devices": v.get("devices").cloned().unwrap_or(json!([])),
-            })),
-            None => ok(json!({
+            }),
+            None => json!({
                 "backends": caps, "backend": backend, "devices": [],
                 "error": "No usable device found (driver missing, or the GPU is not supported).",
-            })),
-        }
+            }),
+        };
+        lk(&self.device_cache).insert(backend.to_string(), reply.clone());
+        drop(gate);
+        ok(reply)
     }
+}
+
+/// Spawn `bbc-miner-ui __wallet create ...` with the password on stdin only.
+fn create_wallet_in_helper(
+    exe: &Path,
+    data: &Path,
+    net: bbc_crypto::Network,
+    password: &str,
+) -> Result<wallet::WalletInfo, String> {
+    let network = match net {
+        bbc_crypto::Network::Testnet => "testnet",
+        bbc_crypto::Network::Regtest => "regtest",
+        _ => return Err("that network is not available".into()),
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__wallet")
+        .args(["create", "--data-dir"])
+        .arg(data)
+        .args(["--network", network])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    crate::miner::apply_child_env(&mut cmd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start the wallet helper: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(password.as_bytes());
+        let _ = stdin.flush();
+        drop(stdin);
+    }
+    let start = Instant::now();
+    let timeout = Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("creating the wallet took too long".into());
+            }
+            Err(e) => return Err(format!("wallet helper failed: {e}")),
+        }
+    };
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+    }
+    let v: Value = serde_json::from_str(out.lines().next().unwrap_or(""))
+        .unwrap_or_else(|_| json!({ "error": "the wallet helper returned no result" }));
+    if !status.success() {
+        return Err(v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("could not create the wallet")
+            .to_string());
+    }
+    let address = v
+        .get("address")
+        .and_then(Value::as_str)
+        .ok_or("the wallet helper returned no address")?
+        .to_string();
+    let file = PathBuf::from(
+        v.get("file")
+            .and_then(Value::as_str)
+            .ok_or("the wallet helper returned no file")?,
+    );
+    Ok(wallet::WalletInfo { address, file })
 }
 
 /// Run `bbc-miner-ui __miner <args>` and parse its single JSON stdout line. `None` on a
 /// non-zero exit, a timeout or unparsable output.
 fn run_miner_json(args: &[&str], timeout: Duration) -> Option<Value> {
     let exe = std::env::current_exe().ok()?;
-    let mut child = std::process::Command::new(exe)
-        .arg("__miner")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__miner")
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    crate::miner::apply_child_env(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
@@ -592,6 +907,11 @@ fn secure(mut b: axum::http::response::Builder) -> axum::http::response::Builder
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "no-referrer")
         .header("cross-origin-resource-policy", "same-origin")
+        .header("cross-origin-opener-policy", "same-origin")
+        .header(
+            "permissions-policy",
+            "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(),              magnetometer=(), microphone=(), payment=(), usb=(), interest-cohort=()",
+        )
         .header(header::CACHE_CONTROL, "no-store");
     b
 }
@@ -620,11 +940,21 @@ fn json_response(code: StatusCode, v: &Value) -> Response<Body> {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-/// Random per-launch token: 256 bits from the OS, hex.
-pub fn new_token() -> Result<String, String> {
-    let mut b = [0u8; 32];
+/// Random hex from the OS CSPRNG (`n` bytes).
+fn random_hex(n: usize) -> Result<String, String> {
+    let mut b = vec![0u8; n];
     getrandom::fill(&mut b).map_err(|_| "the system random generator failed".to_string())?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Random per-launch session token: 256 bits from the OS, hex.
+pub fn new_token() -> Result<String, String> {
+    random_hex(32)
+}
+
+/// Single-use launch nonce: 128 bits from the OS, hex.
+pub fn new_nonce() -> Result<String, String> {
+    random_hex(16)
 }
 
 /// Server options.
@@ -641,7 +971,12 @@ pub struct ServeConfig {
 /// interpreted as a command.
 pub fn open_browser(url: &str) {
     let r = if cfg!(windows) {
-        std::process::Command::new("rundll32")
+        let rundll = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("rundll32.exe");
+        std::process::Command::new(rundll)
             .args(["url.dll,FileProtocolHandler", url])
             .spawn()
     } else if cfg!(target_os = "macos") {
@@ -654,7 +989,7 @@ pub fn open_browser(url: &str) {
     }
 }
 
-/// Bind, print the URL (with the token in the fragment) and serve until the process ends.
+/// Bind, print the one-time launch URL and serve until the process ends.
 pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
     settings::ensure_private_dir(&cfg.data)
         .map_err(|e| format!("cannot use the data folder {}: {e}", cfg.data.display()))?;
@@ -663,13 +998,18 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
         .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", cfg.port))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let token = new_token()?;
+    let nonce = new_nonce()?;
     let exe = std::env::current_exe().map_err(|e| format!("cannot find myself: {e}"))?;
-    let app = App::new(port, token.clone(), cfg.data.clone(), exe);
+    let app = App::new(port, token, nonce.clone(), cfg.data.clone(), exe);
     app.spawn_poller();
-    let url = format!("http://127.0.0.1:{port}/#{token}");
-    println!("BBC Miner is running. Open this address (it contains your private session key):");
-    println!("{url}");
+    let url = format!("http://127.0.0.1:{port}/#n={nonce}");
+    println!("BBC Miner is running.");
     println!("Data folder: {}", cfg.data.display());
+    if let Some(w) = settings::data_dir_warning(&cfg.data) {
+        eprintln!("{w}");
+    }
+    println!("Open this one-time address within a minute (it expires after the first use):");
+    println!("{url}");
     println!("Close this window or press Ctrl+C to quit (mining stops with it).");
     if cfg.open_browser {
         open_browser(&url);
@@ -846,6 +1186,16 @@ mod tests {
             check_request(P, T, &Method::POST, "/", &hm(&[("host", "127.0.0.1:4321")])),
             Err(StatusCode::METHOD_NOT_ALLOWED)
         );
+        // session exchange: POST /api/session is allowed without the session token
+        let h = hm(&[
+            ("host", "127.0.0.1:4321"),
+            ("content-type", "application/json"),
+        ]);
+        assert!(check_request(P, T, &Method::POST, "/api/session", &h).is_ok());
+        assert_eq!(
+            check_request(P, T, &Method::GET, "/api/session", &h),
+            Err(StatusCode::UNAUTHORIZED)
+        );
     }
 
     #[test]
@@ -855,6 +1205,10 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+        let n = new_nonce().unwrap();
+        assert_eq!(n.len(), 32);
+        assert!(n.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(n, new_nonce().unwrap());
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"abcd"));

@@ -14,7 +14,7 @@ use bbc_crypto::{Address, Network};
 use std::path::{Path, PathBuf};
 
 /// Shortest accepted password, in characters.
-pub const MIN_PASSWORD_CHARS: usize = 10;
+pub const MIN_PASSWORD_CHARS: usize = 12;
 /// Longest accepted password, in bytes.
 pub const MAX_PASSWORD_BYTES: usize = 256;
 
@@ -32,7 +32,80 @@ pub fn wallet_dir(data: &Path) -> PathBuf {
     data.join("wallets")
 }
 
-/// Password policy.
+/// Common / trivial passwords that must be refused even when they meet the length.
+const DENY_LIST: &[&str] = &[
+    "password",
+    "passwordpassword",
+    "password123",
+    "password1234",
+    "passw0rd",
+    "qwerty",
+    "qwertyuiop",
+    "qwerty123",
+    "asdfghjkl",
+    "zxcvbnm",
+    "123456",
+    "12345678",
+    "123456789",
+    "1234567890",
+    "0123456789",
+    "abcdefghijkl",
+    "letmein",
+    "iloveyou",
+    "admin",
+    "welcome",
+    "monkey",
+    "dragon",
+    "master",
+    "login",
+    "abc123",
+    "111111",
+    "000000",
+    "123123",
+    "qwertyuiopasdf",
+];
+
+fn is_sequential(p: &str) -> bool {
+    let b: Vec<u8> = p.bytes().collect();
+    if b.len() < 10 {
+        return false;
+    }
+    let inc = b.windows(2).all(|w| match (w.first(), w.get(1)) {
+        (Some(a), Some(c)) => *c == a.wrapping_add(1),
+        _ => false,
+    });
+    let dec = b.windows(2).all(|w| match (w.first(), w.get(1)) {
+        (Some(a), Some(c)) => *c == a.wrapping_sub(1),
+        _ => false,
+    });
+    inc || dec
+}
+
+fn is_trivial(p: &str) -> bool {
+    if p.is_empty() {
+        return true;
+    }
+    let mut it = p.chars();
+    if let Some(c) = it.next()
+        && it.all(|x| x == c)
+    {
+        return true;
+    }
+    if is_sequential(p) {
+        return true;
+    }
+    let uniq = p.chars().collect::<std::collections::HashSet<_>>().len();
+    if uniq < 4 {
+        return true;
+    }
+    let lower = p.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    DENY_LIST
+        .iter()
+        .any(|d| lower == *d || compact == *d || compact.contains(d) && d.len() >= 8)
+}
+
+/// Password policy: at least 12 characters, not all-same / sequential / deny-listed.
 pub fn check_password(p: &str) -> Result<(), String> {
     if p.chars().count() < MIN_PASSWORD_CHARS {
         return Err(format!(
@@ -42,21 +115,44 @@ pub fn check_password(p: &str) -> Result<(), String> {
     if p.len() > MAX_PASSWORD_BYTES {
         return Err("password is too long".into());
     }
+    if is_trivial(p) {
+        return Err(
+            "that password is too easy to guess (common word, repeated or sequential characters)"
+                .into(),
+        );
+    }
     Ok(())
 }
 
-fn create_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
+/// Short strength hint for the page (never logs the password).
+pub fn password_hint(p: &str) -> &'static str {
+    if p.is_empty() {
+        return "At least 12 characters. A short phrase of several words is strongest.";
     }
-    let mut f = o.open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    if check_password(p).is_err() {
+        return if p.chars().count() < MIN_PASSWORD_CHARS {
+            "Too short (12 or more characters)."
+        } else if p.len() > MAX_PASSWORD_BYTES {
+            "Too long."
+        } else {
+            "Too easy to guess. Use a longer phrase, not a common word or a keyboard row."
+        };
+    }
+    let classes = [
+        p.chars().any(|c| c.is_ascii_lowercase()),
+        p.chars().any(|c| c.is_ascii_uppercase()),
+        p.chars().any(|c| c.is_ascii_digit()),
+        p.chars().any(|c| !c.is_ascii_alphanumeric()),
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
+    let words = p.split_whitespace().filter(|w| w.len() >= 3).count();
+    if p.chars().count() >= 16 && (classes >= 3 || words >= 3) {
+        "Strong."
+    } else {
+        "Acceptable. A longer phrase would be stronger."
+    }
 }
 
 /// Create a wallet for `network`, encrypted under `password`, with the given KDF cost.
@@ -78,7 +174,8 @@ pub fn create_with(
     let file = dir.join(format!("{address}.keystore"));
     let tmp = dir.join(format!("{address}.keystore.tmp"));
     let _ = std::fs::remove_file(&tmp);
-    create_new_private(&tmp, &blob).map_err(|e| format!("could not write the key file: {e}"))?;
+    crate::settings::write_private_file(&tmp, &blob)
+        .map_err(|e| format!("could not write the key file: {e}"))?;
     // Prove the file decrypts to the same key before anyone is told to use the address.
     let check = std::fs::read(&tmp)
         .map_err(|e| e.to_string())
@@ -102,6 +199,63 @@ pub fn create_with(
 /// Create a wallet with the default (strong) key derivation.
 pub fn create(data: &Path, network: Network, password: &str) -> Result<WalletInfo, String> {
     create_with(data, network, password, KdfParams::DEFAULT)
+}
+
+/// Entry of the short-lived `__wallet` helper: password on stdin (never argv or env),
+/// writes the keystore, prints `{"address":"...","file":"..."}` or `{"error":"..."}`,
+/// then exits so the seed and password do not stay in the long-lived UI process.
+pub fn run_helper(args: &[String]) -> i32 {
+    match run_helper_inner(args) {
+        Ok(info) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "address": info.address,
+                    "file": info.file.display().to_string(),
+                })
+            );
+            0
+        }
+        Err(e) => {
+            println!("{}", serde_json::json!({ "error": e }));
+            1
+        }
+    }
+}
+
+fn run_helper_inner(args: &[String]) -> Result<WalletInfo, String> {
+    let mut data: Option<PathBuf> = None;
+    let mut network: Option<&str> = None;
+    let mut it = args.iter();
+    let cmd = it.next().map(String::as_str).unwrap_or("");
+    if cmd != "create" {
+        return Err("unknown wallet helper command".into());
+    }
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--data-dir" => {
+                data = Some(PathBuf::from(it.next().ok_or("--data-dir needs a path")?));
+            }
+            "--network" => {
+                network = Some(it.next().ok_or("--network needs a name")?.as_str());
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    let data = data.ok_or("missing --data-dir")?;
+    let network = crate::settings::parse_network(network.ok_or("missing --network")?)?;
+    let mut password = zeroize::Zeroizing::new(Vec::<u8>::new());
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut password)
+        .map_err(|e| format!("could not read the password: {e}"))?;
+    // Trim a single trailing newline some pipes add; keep other whitespace.
+    if password.last() == Some(&b'\n') {
+        let _ = password.pop();
+        if password.last() == Some(&b'\r') {
+            let _ = password.pop();
+        }
+    }
+    let pass = std::str::from_utf8(&password).map_err(|_| "password is not valid text")?;
+    create(&data, network, pass)
 }
 
 /// Wallets in the data dir that belong to `network` (by their address prefix).
@@ -186,8 +340,8 @@ mod tests {
     #[test]
     fn two_wallets_differ_and_regtest_prefix() {
         let d = tmp("b");
-        let a = create_with(&d, Network::Regtest, "0123456789", FAST).unwrap();
-        let b = create_with(&d, Network::Regtest, "0123456789", FAST).unwrap();
+        let a = create_with(&d, Network::Regtest, "correct horse battery", FAST).unwrap();
+        let b = create_with(&d, Network::Regtest, "correct horse battery", FAST).unwrap();
         assert_ne!(a.address, b.address);
         assert!(a.address.starts_with("rbbc1"));
         assert_eq!(list(&d, Network::Regtest).len(), 2);
@@ -198,7 +352,9 @@ mod tests {
     fn password_policy() {
         assert!(check_password("short").is_err());
         assert!(check_password(&"x".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
-        assert!(check_password("long enough pw").is_ok());
+        assert!(check_password("correct horse battery").is_ok());
+        assert!(check_password("aaaaaaaaaaaa").is_err());
+        assert!(check_password("passwordpassword").is_err());
         let d = tmp("c");
         assert!(create_with(&d, Network::Testnet, "short", FAST).is_err());
         assert!(!wallet_dir(&d).exists() || list(&d, Network::Testnet).is_empty());
@@ -208,7 +364,7 @@ mod tests {
     #[test]
     fn debug_of_wallet_info_has_no_key() {
         let d = tmp("d");
-        let w = create_with(&d, Network::Testnet, "0123456789", FAST).unwrap();
+        let w = create_with(&d, Network::Testnet, "correct horse battery", FAST).unwrap();
         let blob = std::fs::read(&w.file).unwrap();
         let dbg = format!("{w:?}");
         assert!(!dbg.contains(&hex_of(&blob[57..])));

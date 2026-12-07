@@ -48,6 +48,16 @@
   <section class="grid two">
     <div class="card" id="walletcard">
       <h2>Wallet</h2>
+      <div id="wallet-saved" class="hidden">
+        <h3>Save your key file</h3>
+        <p class="hint">The wallet has been written on this PC. Copy the file somewhere safe, then confirm below. There is no recovery if the file or the password is lost.</p>
+        <div class="label">Payout address</div>
+        <code id="savedaddr"></code>
+        <div class="label">Key file</div>
+        <code id="savedfile"></code>
+        <label class="check"><input type="checkbox" id="pwkept"> I have saved a copy of this file and written down the address.</label>
+        <button class="btn primary" id="savedbtn">Continue</button>
+      </div>
       <div id="wallet-view" class="hidden">
         <div class="label">Payout address</div>
         <div class="addr-row"><code id="addr"></code><button class="btn small" id="copybtn">Copy</button></div>
@@ -65,8 +75,10 @@
         <div class="setup-block">
           <h3>Create a new wallet</h3>
           <p class="hint">Your key is made on this PC and saved in an encrypted file. It is never shown or sent anywhere. <b>Remember the password</b>: it cannot be recovered.</p>
-          <input id="pw1" type="password" placeholder="Password (10+ characters)" autocomplete="new-password">
+          <input id="pw1" type="password" placeholder="Password (12+ characters, or a short phrase)" autocomplete="new-password">
           <input id="pw2" type="password" placeholder="Repeat password" autocomplete="new-password">
+          <div id="pwhint" class="hint"></div>
+          <label class="check"><input type="checkbox" id="pwsaved"> I will save a copy of the encrypted key file. The password cannot be recovered.</label>
           <button class="btn primary" id="createbtn">Create wallet</button>
         </div>
         <div class="setup-or">or</div>

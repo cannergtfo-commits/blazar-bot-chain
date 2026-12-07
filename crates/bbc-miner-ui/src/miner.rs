@@ -10,7 +10,7 @@
 use crate::settings::Settings;
 use crate::stats::{Stats, clean, exit_message};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -103,6 +103,50 @@ impl Inner {
     }
 }
 
+/// Environment allowed through to a miner / helper child after `env_clear`.
+pub(crate) fn apply_child_env(cmd: &mut Command) {
+    cmd.env_clear();
+    const KEEP: &[&str] = &[
+        "PATH",
+        "Path",
+        "SystemRoot",
+        "windir",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "ComSpec",
+        "COMSPEC",
+        "HOME",
+        "USERPROFILE",
+        "USERNAME",
+        "USER",
+        "LOGNAME",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ];
+    for k in KEEP {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    for (k, v) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        if name.starts_with("BBC_")
+            || name.starts_with("CUDA_")
+            || name.starts_with("NVIDIA_")
+            || name.starts_with("OCL_")
+            || name.starts_with("OPENCL_")
+            || name.starts_with("XDG_")
+        {
+            cmd.env(k, v);
+        }
+    }
+}
+
 impl Supervisor {
     /// New supervisor that spawns `exe` (normally `std::env::current_exe()`).
     pub fn new(exe: std::path::PathBuf) -> Self {
@@ -149,6 +193,7 @@ impl Supervisor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        apply_child_env(&mut cmd);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -188,13 +233,10 @@ impl Supervisor {
     }
 
     fn read_stdout(&self, run_id: u64, out: std::process::ChildStdout) {
-        for line in BufReader::new(out.take(1 << 24))
-            .lines()
-            .map_while(Result::ok)
-        {
+        drain_lines(out, |line| {
             let mut g = lock(&self.inner);
             if g.run_id != run_id {
-                return;
+                return false;
             }
             match serde_json::from_str::<serde_json::Value>(&line) {
                 Ok(v) => {
@@ -204,20 +246,19 @@ impl Supervisor {
                 }
                 Err(_) => g.log("info", &line),
             }
-        }
+            true
+        });
     }
 
     fn read_stderr(&self, run_id: u64, err: std::process::ChildStderr) {
-        for line in BufReader::new(err.take(1 << 22))
-            .lines()
-            .map_while(Result::ok)
-        {
+        drain_lines(err, |line| {
             let mut g = lock(&self.inner);
             if g.run_id != run_id {
-                return;
+                return false;
             }
             g.log("warn", &line);
-        }
+            true
+        });
     }
 
     /// Notice the child exiting by itself.
@@ -250,14 +291,22 @@ impl Supervisor {
     }
 
     /// Stop mining (kills the child). Safe to call when nothing runs.
+    /// The state lock is released before `wait()`, so a child stuck in a driver
+    /// call cannot block the rest of the API.
     pub fn stop(&self) {
-        let mut g = lock(&self.inner);
-        if let Some(mut c) = g.child.take() {
+        let child = {
+            let mut g = lock(&self.inner);
+            let c = g.child.take();
+            if c.is_some() {
+                g.state = RunState::Stopped(None);
+                g.message = Some("Mining stopped.".into());
+                g.log("info", "Mining stopped.");
+            }
+            c
+        };
+        if let Some(mut c) = child {
             let _ = c.kill();
             let _ = c.wait();
-            g.state = RunState::Stopped(None);
-            g.message = Some("Mining stopped.".into());
-            g.log("info", "Mining stopped.");
         }
     }
 
@@ -274,6 +323,36 @@ impl Supervisor {
             },
             stats: g.stats.clone(),
             logs: g.logs.iter().cloned().collect(),
+        }
+    }
+}
+
+fn drain_lines(r: impl Read, mut on_line: impl FnMut(String) -> bool) {
+    let mut reader = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if buf.len() > 4096 {
+                    buf.truncate(4096);
+                }
+                while buf.last() == Some(&b'\n') || buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                if !on_line(line) {
+                    // Keep draining so the child cannot block on a full pipe.
+                    let mut sink = [0u8; 8192];
+                    loop {
+                        match reader.read(&mut sink) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -300,5 +379,3 @@ pub fn run_child(args: &[String]) -> i32 {
     }
     bbc_miner::cli::run(args)
 }
-
-use std::io::Read as _;

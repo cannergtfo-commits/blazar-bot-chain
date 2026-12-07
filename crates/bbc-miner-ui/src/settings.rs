@@ -94,6 +94,58 @@ pub fn check_node_url(url: &str) -> Result<(), String> {
         .map_err(|e| bbc_miner::rpc::sanitize(&e.to_string()))
 }
 
+/// Extract the host of an `http://` URL without resolving it. `None` if the shape is
+/// not a simple http URL (userinfo, backslash, missing host, …).
+fn node_url_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("http://")?;
+    if rest.starts_with('@') || rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('[') {
+        let end = rest.find(']')?;
+        return Some(&rest[..=end]);
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let hostport = &rest[..end];
+    if hostport.is_empty()
+        || hostport.contains('@')
+        || hostport.contains('\\')
+        || hostport.contains(' ')
+    {
+        return None;
+    }
+    let host = match hostport.rsplit_once(':') {
+        Some((h, port))
+            if !port.is_empty() && port.bytes().all(|b| b == b'+' || b.is_ascii_digit()) =>
+        {
+            h
+        }
+        _ => hostport,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(host)
+}
+
+/// `true` if `url` names an IP literal or `localhost` / `localhost.` (no DNS).
+pub fn node_host_is_local_literal(url: &str) -> bool {
+    let Some(host) = node_url_host(url) else {
+        return false;
+    };
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h == "localhost" {
+        return true;
+    }
+    if h.starts_with('[') && h.ends_with(']') {
+        return true;
+    }
+    // IPv4 / inet_aton spellings: digits, dots, and an optional `x` (0x7f.0.0.1).
+    !h.is_empty()
+        && h.bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b'x')
+}
+
 impl Settings {
     /// Offline validation of every field except the node URL's reachability/DNS (see
     /// [`check_node_url`]). The address, when set, must decode for the selected network.
@@ -117,6 +169,15 @@ impl Settings {
         }
         if self.node_url.len() > 2048 || !self.node_url.starts_with("http://") {
             return Err("node URL must start with http:// (a node on this PC)".into());
+        }
+        // Cheap syntactic gate (no DNS): host must be an IP literal or localhost.
+        // start() / poll() still run parse_url, which requires every resolved address
+        // to be loopback.
+        if !node_host_is_local_literal(&self.node_url) {
+            return Err(
+                "node URL must be a loopback address (127.0.0.1, ::1) or localhost, not a host name"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -171,15 +232,92 @@ pub fn default_data_dir() -> Option<PathBuf> {
     }
 }
 
-/// Create `dir` (and parents); on Unix make it private (0700).
+/// Create `dir` (and parents if needed). On Unix, only a directory *this call created*
+/// is chmodded to 0700; a pre-existing directory keeps its mode.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    if dir.exists() {
+        return if dir.is_dir() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "path exists and is not a directory",
+            ))
+        };
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// On Windows, warn when `dir` is outside `%APPDATA%` / `%USERPROFILE%` (those
+/// inherit a user-only ACL; a folder such as `D:\mining` may be readable by
+/// other accounts). `None` on other platforms and when the path is under the profile.
+pub fn data_dir_warning(dir: &Path) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let under = |root: &Path| dir.starts_with(root);
+    let in_profile =
+        env("APPDATA").is_some_and(|p| under(&p)) || env("USERPROFILE").is_some_and(|p| under(&p));
+    if in_profile {
+        None
+    } else {
+        Some(
+            "This data folder is outside your user profile (%APPDATA% / %USERPROFILE%).              On Windows, other accounts on this PC may be able to read the wallet files.              Prefer the default folder, or tighten the ACL, for example:              icacls <dir> /inheritance:r /grant:r %USERNAME%:(OI)(CI)F"
+                .into(),
+        )
+    }
+}
+
+/// Write `bytes` to a new file at `path` (O_EXCL, 0600 on Unix). Does not follow a
+/// pre-existing symlink (create_new fails).
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
     }
-    Ok(())
+    let mut f = o.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Atomically replace `dir/name` via a randomly named 0600 temp file and rename.
+pub(crate) fn atomic_write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let mut rnd = [0u8; 16];
+    getrandom::fill(&mut rnd).map_err(std::io::Error::other)?;
+    let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = dir.join(format!(".{name}.{hex}.tmp"));
+    let dest = dir.join(name);
+    let r = write_private_file(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &dest));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 fn settings_path(dir: &Path) -> PathBuf {
@@ -201,13 +339,11 @@ pub fn load(dir: &Path) -> Settings {
     }
 }
 
-/// Save settings atomically (temp file + rename).
+/// Save settings atomically (random 0600 temp file + rename).
 pub fn save(dir: &Path, s: &Settings) -> std::io::Result<()> {
     ensure_private_dir(dir)?;
-    let tmp = dir.join("settings.json.tmp");
     let body = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, settings_path(dir))
+    atomic_write_private(dir, "settings.json", &body)
 }
 
 #[cfg(test)]
@@ -267,6 +403,35 @@ mod tests {
         s.network = "regtest".into();
         s.backend = "cuda".into();
         assert!(s.validate().unwrap_err().contains("CPU"));
+        // MU-g: host names other than localhost are refused without DNS.
+        let s = Settings {
+            node_url: "http://evil.example/rpc".into(),
+            ..Settings::default()
+        };
+        assert!(s.validate().is_err());
+        let s = Settings {
+            node_url: "http://127.0.0.1.nip.io/rpc".into(),
+            ..Settings::default()
+        };
+        assert!(s.validate().is_err());
+        let s = Settings {
+            node_url: "http://localhost:8645/rpc".into(),
+            ..Settings::default()
+        };
+        assert!(s.validate().is_ok());
+        let s = Settings {
+            node_url: "http://127.0.0.1:8645/rpc".into(),
+            ..Settings::default()
+        };
+        assert!(s.validate().is_ok());
+        // IP literals (including non-loopback) pass the syntactic check; parse_url
+        // still refuses them at start / poll.
+        let s = Settings {
+            node_url: "http://8.8.8.8/rpc".into(),
+            ..Settings::default()
+        };
+        assert!(s.validate().is_ok());
+        assert!(check_node_url(&s.node_url).is_err());
     }
 
     #[test]
