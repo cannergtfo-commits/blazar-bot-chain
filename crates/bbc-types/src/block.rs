@@ -4,9 +4,13 @@
 //! The header's `tx_root` commits to the body:
 //!
 //! ```text
-//! tx_root = merkle_root([coinbase_commitment, wtxid_0, wtxid_1, ...])
-//! coinbase_commitment = H("BBC/v1/coinbase", height_le64 || count_le32 || (addr || amount_le128)*)
+//! tx_root = merkle_root([coinbase_id, wtxid_0, wtxid_1, ...])
+//! coinbase_id = H("BBC/v1/coinbase", chain_id u32 LE || height u64 LE || n u64 LE ||
+//!                 (address 32 B || amount u128 LE)*)
 //! ```
+//!
+//! `coinbase_id` is exactly the getwork v2 commitment (docs/MINING-RPC.md, [`crate::coinbase`]),
+//! so a miner can check its payout from `coinbase_branch` alone.
 //!
 //! Transactions are committed by **wtxid** (witness included), so a block's witness bytes
 //! cannot be swapped after the fact (SPEC §6, review R27-M2).
@@ -18,7 +22,7 @@
 use crate::encode::{Canonical, DecodeError, Reader, put};
 use crate::tx::MAX_TX_BYTES;
 use crate::{Address, BlockHeader, Hash32, SignedTx};
-use bbc_crypto::hash::{merkle_root, tagged_hash, tags};
+use bbc_crypto::hash::merkle_root;
 
 /// Max coinbase outputs (must equal `bbc_consensus::coinbase::MAX_COINBASE_OUTPUTS`).
 pub const MAX_COINBASE_OUTPUTS: usize = 1_024;
@@ -48,24 +52,33 @@ pub struct Block {
     pub txs: Vec<SignedTx>,
 }
 
-/// Coinbase commitment (first `tx_root` leaf).
-pub fn coinbase_commitment(height: u64, outputs: &[CoinbaseOutput]) -> Hash32 {
-    let mut v = Vec::with_capacity(outputs.len().saturating_mul(48).saturating_add(12));
-    put::u64(&mut v, height);
-    put::u32(&mut v, u32::try_from(outputs.len()).unwrap_or(u32::MAX));
-    for o in outputs {
-        put::b32(&mut v, &o.address.0);
-        put::u128(&mut v, o.amount);
-    }
-    tagged_hash(tags::COINBASE, &[&v])
+/// Coinbase commitment (first `tx_root` leaf): [`crate::coinbase_id`].
+pub fn coinbase_commitment(chain_id: u32, height: u64, outputs: &[CoinbaseOutput]) -> Hash32 {
+    let pairs: Vec<(Address, u128)> = outputs.iter().map(|o| (o.address, o.amount)).collect();
+    crate::coinbase_id(chain_id, height, &pairs)
 }
 
-/// `tx_root` for a body at `height`.
-pub fn tx_root(height: u64, coinbase: &[CoinbaseOutput], txs: &[SignedTx]) -> Hash32 {
+/// `tx_root` leaves for a body: `[coinbase_id, wtxid...]`.
+pub fn tx_root_leaves(
+    chain_id: u32,
+    height: u64,
+    coinbase: &[CoinbaseOutput],
+    txs: &[SignedTx],
+) -> Vec<Hash32> {
     let mut leaves = Vec::with_capacity(txs.len().saturating_add(1));
-    leaves.push(coinbase_commitment(height, coinbase));
+    leaves.push(coinbase_commitment(chain_id, height, coinbase));
     leaves.extend(txs.iter().map(SignedTx::wtxid));
-    merkle_root(&leaves)
+    leaves
+}
+
+/// `tx_root` for a body at `height` on `chain_id`.
+pub fn tx_root(
+    chain_id: u32,
+    height: u64,
+    coinbase: &[CoinbaseOutput],
+    txs: &[SignedTx],
+) -> Hash32 {
+    merkle_root(&tx_root_leaves(chain_id, height, coinbase, txs))
 }
 
 impl Block {
@@ -76,7 +89,12 @@ impl Block {
 
     /// `tx_root` recomputed from this body.
     pub fn computed_tx_root(&self) -> Hash32 {
-        tx_root(self.header.height, &self.coinbase, &self.txs)
+        tx_root(
+            self.header.chain_id,
+            self.header.height,
+            &self.coinbase,
+            &self.txs,
+        )
     }
 
     /// Coinbase outputs as `(address, amount)` pairs for `apply_block`.
@@ -241,6 +259,27 @@ mod tests {
         let mut o = b.clone();
         o.txs.swap(0, 1);
         assert_ne!(o.computed_tx_root(), r);
+        let mut k = b.clone();
+        k.header.chain_id += 1;
+        assert_ne!(k.computed_tx_root(), r);
+    }
+
+    /// The getwork v2 miner check (MINING-RPC.md): leaf 0 + branch folds to `tx_root`.
+    #[test]
+    fn coinbase_branch_folds_to_tx_root() {
+        use bbc_crypto::hash::{merkle_branch_first, merkle_root_from_first};
+        let b = block();
+        let leaves = tx_root_leaves(b.header.chain_id, b.header.height, &b.coinbase, &b.txs);
+        let pairs: Vec<_> = b.coinbase.iter().map(|o| (o.address, o.amount)).collect();
+        assert_eq!(
+            leaves[0],
+            crate::coinbase_id(b.header.chain_id, b.header.height, &pairs)
+        );
+        let branch = merkle_branch_first(&leaves);
+        assert_eq!(
+            merkle_root_from_first(&leaves[0], &branch, leaves.len() as u64),
+            Some(b.computed_tx_root())
+        );
     }
 
     #[test]
