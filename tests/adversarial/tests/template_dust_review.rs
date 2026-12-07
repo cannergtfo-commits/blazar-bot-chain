@@ -453,9 +453,8 @@ fn miner_accepts_honest_empty_template_but_not_a_disguised_payout() {
 
 /// TD-2: the miner accepts an honest empty coinbase only when the official subsidy
 /// at `height` is below the dust floor (testnet slow-start blocks 1–3). A consistent
-/// empty template at a height that should pay is BadWork. Non-empty output amounts
-/// are still not checked against the schedule (a sub-dust payout to `--address`
-/// remains accepted by the miner; consensus would refuse the block).
+/// empty template at a height that should pay is BadWork. A non-empty output below
+/// the dust floor is also refused (TD2-a).
 #[test]
 fn finding_miner_refuses_empty_coinbase_when_subsidy_meets_dust() {
     let who = pay(7);
@@ -489,13 +488,13 @@ fn finding_miner_refuses_empty_coinbase_when_subsidy_meets_dust() {
         "{e:?}"
     );
 
-    // A sub-dust *paying* output is still accepted by the miner (amounts of
-    // non-empty outputs are not checked).
+    // TD2-a: a non-empty sub-dust output is refused by the miner.
     let dust1 = [out(who, 1)];
     let w = work_json(&r, &t, &dust1);
+    let e = Job::from_work(&w, &pol).expect_err("sub-dust output must be refused");
     assert!(
-        Job::from_work(&w, &pol).is_ok(),
-        "miner does not check non-empty amounts"
+        matches!(e, MinerError::BadWork(ref m) if m.contains("dust floor")),
+        "{e:?}"
     );
 }
 

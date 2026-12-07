@@ -45,7 +45,7 @@ USAGE:
 The miner needs only a payout ADDRESS. It never asks for, reads or stores a private key.
 --rpc must be a loopback address (plain HTTP); tunnel a remote node to localhost.
 Every template is checked: network, chain id, genesis, algorithm, the header fields and
-that every coinbase output (if any) pays --address. An empty coinbase is accepted only when the block subsidy is below the dust floor. --nvrtc: absolute path to the CUDA 12 NVRTC
+that every coinbase output (if any) pays --address. Height 0 is refused. An empty coinbase is accepted only when the block subsidy is below the dust floor, and any non-empty output below that floor (including zero) is refused. --nvrtc: absolute path to the CUDA 12 NVRTC
 library or its directory (else BBC_NVRTC_PATH, then CUDA_PATH; see docs/MINING.md).
 Exit codes: 0 ok, 2 usage, 3 config, 4 node unreachable, 5 node rejected, 6 pow/self-test,
 7 backend unavailable.";

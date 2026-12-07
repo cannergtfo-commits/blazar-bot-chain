@@ -178,9 +178,10 @@ impl Job {
     /// must name the miner's network, chain id, genesis (when known) and algorithm; the
     /// miner rebuilds the header from the sent fields, recomputes the PoW pre-image, and
     /// checks that every coinbase output (if any) pays `policy.payout` and that the
-    /// coinbase is leaf 0 of the header's `tx_root`. An empty coinbase is accepted
-    /// only when `block_reward(params, height)` is below [`COINBASE_DUST_FLOOR`];
-    /// otherwise it is [`MinerError::BadWork`]. Chain or payout mismatches are
+    /// coinbase is leaf 0 of the header's `tx_root`. Height 0 is refused. An empty
+    /// coinbase is accepted only when `block_reward(params, height)` is below
+    /// [`COINBASE_DUST_FLOOR`]; a non-empty output below that floor (including
+    /// zero) is also [`MinerError::BadWork`]. Chain or payout mismatches are
     /// [`MinerError::Config`] (fatal); malformed or inconsistent templates are
     /// [`MinerError::BadWork`]. Unknown fields are ignored.
     pub fn from_work(v: &Value, policy: &WorkPolicy<'_>) -> Result<CheckedWork, MinerError> {
@@ -261,6 +262,11 @@ impl Job {
                 "header chain_id/height/target differ from the template",
             ));
         }
+        // TD2-b: genesis is not a getwork height. block_reward(_, 0) == 0 would
+        // otherwise let an empty coinbase through the below-dust rule.
+        if height == 0 {
+            return Err(bad("height 0 is genesis, not a mining template"));
+        }
         let pow_preimage = header.pow_preimage_hash();
         if hash_field(v, "pow_preimage")? != pow_preimage {
             return Err(bad("pow_preimage does not match the header fields"));
@@ -284,6 +290,16 @@ impl Job {
                 ));
             }
             outputs.push((addr, u128_dec(o, "amount")?));
+        }
+        // TD2-a: consensus settle_coinbase rejects any output below the dust
+        // floor, including zero. Checked after the payout-address loop so a
+        // template that pays someone else stays a fatal Config error even when
+        // the amount is also below dust.
+        if outputs
+            .iter()
+            .any(|(_, amount)| *amount < COINBASE_DUST_FLOOR)
+        {
+            return Err(bad("coinbase output amount is below the dust floor"));
         }
         if outputs.is_empty() {
             let params = official_params(policy.network)
@@ -402,7 +418,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn work() -> Value {
-        work_with(&[(payout(), 5)], 3)
+        work_with(&[(payout(), COINBASE_DUST_FLOOR)], 3)
     }
 
     #[test]
@@ -412,7 +428,19 @@ pub(crate) mod tests {
         assert_eq!(c.job.template, Hash32([0x11; 32]));
         assert_eq!(c.genesis, Hash32([0xab; 32]));
         // Two outputs both paying us, no other txs.
-        assert!(Job::from_work(&work_with(&[(payout(), 1), (payout(), 2)], 0), &policy()).is_ok());
+        assert!(
+            Job::from_work(
+                &work_with(
+                    &[
+                        (payout(), COINBASE_DUST_FLOOR),
+                        (payout(), COINBASE_DUST_FLOOR)
+                    ],
+                    0,
+                ),
+                &policy(),
+            )
+            .is_ok()
+        );
         // Regtest pays a full subsidy from height 1, so an empty coinbase at
         // height 5 is refused even when the tx_root is consistent (TD-2).
         assert!(
@@ -605,7 +633,7 @@ pub(crate) mod tests {
         // A paying template at a height that meets the floor is still accepted.
         assert!(
             Job::from_work(
-                &testnet_work_with(&[(payout(), 1)], 0, 4),
+                &testnet_work_with(&[(payout(), COINBASE_DUST_FLOOR)], 0, 4),
                 &testnet_policy()
             )
             .is_ok()

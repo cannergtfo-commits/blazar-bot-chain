@@ -139,10 +139,15 @@ fn empty_coinbase_follows_official_subsidy_boundaries() {
     assert!(block_reward(&tn, 3) < DUST);
     assert!(block_reward(&tn, 4) >= DUST);
     assert!(block_reward(&rt, 1) >= DUST);
-    // Height 0 (genesis, not a getwork height): subsidy is 0, so the current rule
-    // accepts an empty coinbase on every official network.
-    Job::from_work(&work(&tn, 0, &[]), &pol_tn).expect("testnet h0 empty (subsidy 0)");
-    Job::from_work(&work(&rt, 0, &[]), &pol_rt).expect("regtest h0 empty (subsidy 0)");
+    // TD2-b: height 0 is genesis, not a getwork height. Refuse it even though
+    // block_reward(_, 0) == 0 (which would otherwise accept an empty coinbase).
+    for (pol, label, params) in [(&pol_tn, "testnet", &tn), (&pol_rt, "regtest", &rt)] {
+        let e = Job::from_work(&work(params, 0, &[]), pol).expect_err("height 0");
+        assert!(
+            matches!(e, MinerError::BadWork(ref m) if m.contains("height 0")),
+            "{label} h0: {e:?}"
+        );
+    }
 
     for h in [1u64, 2, 3] {
         assert!(
@@ -185,17 +190,19 @@ fn empty_coinbase_follows_official_subsidy_boundaries() {
     );
 }
 
-/// Residual (INFO): a non-empty output below the dust floor still passes the miner;
-/// consensus would refuse the block. Pinned so a future miner-side check is deliberate.
+/// TD2-a: a non-empty output below the dust floor (including zero) is refused by
+/// the miner. Consensus `settle_coinbase` already rejects those outputs.
 #[test]
 fn finding_miner_still_accepts_non_empty_sub_dust_amounts() {
     let tn = ChainParams::testnet();
     let pol = policy_for(&tn);
-    let e = Job::from_work(&work(&tn, 4, &[(pay(), 1)]), &pol)
-        .expect("miner still accepts a 1-base-unit output at a height that should pay");
-    assert_eq!(e.job.height, 4);
-    Job::from_work(&work(&tn, 4, &[(pay(), DUST - 1)]), &pol).expect("miner still accepts DUST-1");
-    // A zero amount is also a consensus-invalid non-empty output, and is likewise accepted.
-    Job::from_work(&work(&tn, 4, &[(pay(), 0)]), &pol)
-        .expect("miner still accepts a 0-amount output");
+    for amount in [0u128, 1, DUST - 1] {
+        let e = Job::from_work(&work(&tn, 4, &[(pay(), amount)]), &pol).unwrap_err();
+        assert!(
+            matches!(e, MinerError::BadWork(ref m) if m.contains("dust floor")),
+            "amount {amount}: {e:?}"
+        );
+    }
+    // Exactly the floor is accepted (consensus allows it).
+    Job::from_work(&work(&tn, 4, &[(pay(), DUST)]), &pol).expect("dust-floor output accepted");
 }

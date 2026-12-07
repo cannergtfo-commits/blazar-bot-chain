@@ -6,6 +6,7 @@
 //! overflow / LAN getwork findings and the INFO hex '+' finding).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use bbc_consensus::coinbase::COINBASE_DUST_FLOOR;
 use bbc_crypto::Hash32;
 use bbc_crypto::address::{Address, Network};
 use bbc_miner::MinerError;
@@ -418,7 +419,10 @@ fn work_paying(outs: &[(Address, u128)], target: U256) -> serde_json::Value {
 }
 
 fn work() -> serde_json::Value {
-    work_paying(&[(me(), 5)], U256::from_be_bytes([0x7f; 32]))
+    work_paying(
+        &[(me(), COINBASE_DUST_FLOOR)],
+        U256::from_be_bytes([0x7f; 32]),
+    )
 }
 
 #[test]
@@ -550,7 +554,7 @@ fn hex_rejects_plus_signs() {
 fn candidates_are_reverified_before_submit() {
     let mut t = [0xff; 32];
     t[0] = 0;
-    let w = work_paying(&[(me(), 5)], U256::from_be_bytes(t));
+    let w = work_paying(&[(me(), COINBASE_DUST_FLOOR)], U256::from_be_bytes(t));
     let job = Job::from_work(&w, &policy()).unwrap().job;
     // Find a real DevSha3 solution, then check verify() rejects tampering.
     let mut found = None;

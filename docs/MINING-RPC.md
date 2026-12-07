@@ -52,7 +52,7 @@ Result (every field is **mandatory**; unknown fields are ignored):
 | `height` | u64 (number or decimal string) | Must equal `header.height`. |
 | `target` | hex32 | 256-bit big-endian target, non-zero; must equal `header.target`. |
 | `header` | object | The header fields that feed the PoW preimage (below). |
-| `coinbase` | object | `{"outputs":[{"address":"tbbc1…","amount":"<u128 decimal>"}]}`. Zero outputs when the claim is below the dust floor; otherwise at least one. **Every** output must pay the miner's `--address` (config error otherwise: the node tried to pay someone else). The miner accepts an empty list only when `block_reward(params, height)` is below the dust floor (`COINBASE_DUST_FLOOR`); a consistent empty coinbase at a height that should pay is refused. |
+| `coinbase` | object | `{"outputs":[{"address":"tbbc1…","amount":"<u128 decimal>"}]}`. Zero outputs when the claim is below the dust floor; otherwise at least one. **Every** output must pay the miner's `--address` (config error otherwise: the node tried to pay someone else). The miner refuses `height` 0. It accepts an empty list only when `block_reward(params, height)` is below the dust floor (`COINBASE_DUST_FLOOR`); a consistent empty coinbase at a height that should pay is refused. Any non-empty output amount below `COINBASE_DUST_FLOOR` (including zero) is refused. |
 | `coinbase_branch` | [hex32] | Merkle branch from the coinbase leaf (leaf 0) to `header.tx_root`. |
 | `tx_count` | u64 | Number of tx_root leaves, ≥ 1 (coinbase included). |
 
@@ -77,9 +77,11 @@ coinbase_id = tagged_hash("BBC/v1/coinbase",
 (`bbc_types::coinbase_id`). It is leaf 0 of `tx_root`; the other leaves are the block's
 transaction **wtxids** (witness-committing, R27-M2) in block order. The miner checks only
 leaf 0 (who is paid) via `merkle_root_from_first` and does not inspect the other leaves.
-Non-empty output *amounts* are not checked against the emission schedule by the miner
-(the node and consensus do that). An empty output list is accepted only when the
-official subsidy at `height` is below the coinbase dust floor.
+The miner refuses `height` 0 (genesis). It refuses any non-empty output whose amount
+is below `COINBASE_DUST_FLOOR`, including zero (consensus `settle_coinbase` does the
+same). It does not otherwise check non-empty amounts against the emission schedule.
+An empty output list is accepted only when the official subsidy at `height` is below
+the coinbase dust floor.
 Hex fields accept an optional `0x` prefix, either case, hex digits only (`+`/`-` signs are
 refused). Proposed optional later fields: `period`, `expires_ms`.
 
