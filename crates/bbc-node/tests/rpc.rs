@@ -183,3 +183,72 @@ async fn getwork_waits_while_chain_time_is_near_the_future_limit() {
     .unwrap();
     assert!(ok.work(payout(1)).is_ok());
 }
+
+/// e2e BUG-2/3/4: `bbc_sendRawTransaction` answers the txid (the id getTransaction and
+/// getReceipt look up, not the wtxid), is idempotent for the same tx, refuses a gas limit
+/// no block can hold, and `bbc_getBlock` serves the genesis block at height 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_raw_returns_txid_idempotently_and_genesis_is_served() {
+    use bbc_crypto::sig::contexts;
+    use bbc_types::encode::Canonical;
+    let n = node(41);
+    let api = Arc::new(Api::new(
+        Arc::new(NodeBackend::new(n.clone())),
+        ApiConfig {
+            allow_writes: true,
+            ..ApiConfig::default()
+        },
+    ));
+    let u = user(1);
+    let tx = transfer(&n, &u, 0, Address([9; 32]), 5);
+    let raw = hex::encode(tx.to_canonical_bytes());
+    let mut huge = transfer(&n, &u, 0, Address([9; 32]), 5);
+    let (limit, g) = {
+        let c = n.chain.lock().unwrap();
+        (c.params().block_gas_limit, c.genesis_id())
+    };
+    huge.body.gas_limit = limit + 1;
+    huge.body.max_fee_per_gas = 4_000_000_000;
+    huge.witness.signature =
+        u.kp.sign_deterministic(huge.body.signing_message(&g).as_bytes(), contexts::TX)
+            .unwrap();
+    let huge_raw = hex::encode(huge.to_canonical_bytes());
+    let a = api.clone();
+    let want = tx.body.txid().to_hex();
+    let gid = g.to_hex();
+    let wtxid = tx.wtxid().to_hex();
+    tokio::task::spawn_blocking(move || {
+        let r = call(&a, "bbc_sendRawTransaction", json!([raw]));
+        assert_eq!(r["result"]["txid"], want.as_str(), "{r}");
+        assert_ne!(want, wtxid);
+        let again = call(&a, "bbc_sendRawTransaction", json!([raw]));
+        assert_eq!(again["result"]["txid"], want.as_str(), "{again}");
+        let e = call(&a, "bbc_sendRawTransaction", json!([huge_raw]));
+        assert_eq!(e["error"]["code"], -32010, "{e}");
+        assert_eq!(
+            e["error"]["data"]["reason"], "GasLimitAboveBlockLimit",
+            "{e}"
+        );
+        let g0 = call(&a, "bbc_getBlock", json!([0]));
+        assert_eq!(g0["result"]["id"], gid.as_str(), "{g0}");
+        assert_eq!(g0["result"]["height"], 0);
+        assert_eq!(g0["result"]["tx_ids"], json!([]));
+        let by_id = call(&a, "bbc_getBlock", json!([gid]));
+        assert_eq!(by_id["result"], g0["result"]);
+    })
+    .await
+    .unwrap();
+    // Mined, the tx is found by the returned id; a resubmission still answers that id.
+    n.mine_one(payout(3)).await.unwrap();
+    let a = api.clone();
+    let want = tx.body.txid().to_hex();
+    let raw = hex::encode(tx.to_canonical_bytes());
+    tokio::task::spawn_blocking(move || {
+        let rc = call(&a, "bbc_getReceipt", json!([want]));
+        assert_eq!(rc["result"]["status"], "success", "{rc}");
+        let again = call(&a, "bbc_sendRawTransaction", json!([raw]));
+        assert_eq!(again["result"]["txid"], want.as_str(), "{again}");
+    })
+    .await
+    .unwrap();
+}

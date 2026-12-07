@@ -396,7 +396,26 @@ miner-influenced, so contracts must not use them for randomness or tight deadlin
 * No consensus-level "max reorg depth" rule: it can split the network permanently. Nodes
   **alert** on reorgs deeper than 20 blocks, and release binaries may embed **hard-coded
   checkpoints** (as Bitcoin once did) with no online signing key. See decision D3.
-* Coinbase maturity is 120 blocks (1 h).
+* Coinbase maturity is `coinbase_maturity` blocks: 120 (1 h) on mainnet and testnet, 10
+  on regtest (§13.1). Exact rule (consensus, `bbc-runtime::maturity`):
+  * every coinbase output paid by the block at height `h` is recorded in a per-address
+    ledger (protocol storage of the miner-pool account, so it is in the state root and
+    is rolled back with its block) and unlocks at `h + coinbase_maturity`: transactions
+    in block `h + coinbase_maturity` and later may spend it (Bitcoin's rule);
+  * at height `H` an address's *locked* amount is the sum of its outputs with unlock
+    height `> H`. Accounts have one balance, so the lock is on the amount: a tx is
+    invalid (`ImmatureCoinbase`, never included, sender's nonce unchanged) if
+    `balance - locked < gas_limit × max_fee_per_gas + value`, and any later debit
+    during execution (vault stake, contract value moves including contracts that
+    received a coinbase, storage deposits) that would take the balance below `locked`
+    fails like an insufficient-funds debit (tx included as failed, fee paid);
+  * `coinbase_maturity = 0` disables the ledger.
+  Nodes refuse such txs at mempool admission with reason `ImmatureCoinbase` and data
+  `{locked, spendable_from_height}`. After a reorg, pending txs of every account the
+  reorg touched (senders, transfer recipients and coinbase recipients of the
+  disconnected and connected blocks) are re-run at the next height; a tx that no longer
+  passes (e.g. its coinbase is immature on the new branch) is evicted with its
+  higher-nonce successors.
 
 ### 4.7 Emission (BBC)
 | Parameter | Value |
@@ -1192,7 +1211,7 @@ testnet by the tracks and do not need the owner.
 | Block time | 30 s | 30 s | 30 s |
 | ASERT half-life | 2 h | 2 h | 2 h |
 | Future drift / MTP | 120 s / 11 | same | same |
-| Coinbase maturity | 120 | 120 | 10 |
+| Coinbase maturity (blocks; spendable from `h + n`, §4.6) | 120 | 120 | 10 |
 | Reward / halving | 2.5 BBC / 4.2 M blocks | same | same |
 | Slow start | 86,400 blocks | 86,400 | 0 |
 | Gas limit / block bytes | 30 M / 2 MiB | same | same |

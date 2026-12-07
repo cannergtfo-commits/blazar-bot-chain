@@ -211,6 +211,14 @@ path = "fuzz_targets/config_seed_redaction.rs"
 test = false
 doc = false
 
+# Security review of e2e-suite (5e650aa, security/e2e-maturity): coinbase maturity ledger.
+[[bin]]
+name = "maturity_ledger"
+path = "fuzz_targets/maturity_ledger.rs"
+test = false
+doc = false
+bench = false
+
 # Added by wave3-features.
 [[bin]]
 name = "events_file"

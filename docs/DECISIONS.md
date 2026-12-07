@@ -165,3 +165,10 @@ overturn any of these before launch.
   below the block gas limit that the API allows. The call still runs under the chain lock
   and shares the simulation concurrency limit. Running it against a lock-free state
   snapshot comes with the JMT store.
+
+### W3M-1 Coinbase maturity covers native BBC moves (review 03e28a6, post-merge)
+* **Consensus-critical.** `native::Ctx::move_bbc` (NFT swap BBC legs, channel escrow)
+  refuses to take `from` below `maturity::locked_at(from, height)`. This is a
+  state-dependent `InsufficientFunds`, so the tx is included as failed. The post-execution
+  backstop in `apply_tx` now re-checks **every account whose balance fell** during
+  execution (`Journaled::accounts_since(exec_mark)`), not only the sender.

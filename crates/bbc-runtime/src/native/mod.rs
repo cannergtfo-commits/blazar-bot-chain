@@ -184,8 +184,9 @@ impl<S: StateWrite> Ctx<'_, S> {
         )
         .map_err(from_vm)
     }
-    /// Move BBC between accounts (escrow and swap legs). `from` must be the caller or a
-    /// module account; callers guarantee that.
+    /// Move BBC between accounts (escrow and swap legs). `from` must be the caller, an
+    /// offer maker, or a module account; callers guarantee that. Never dips into `from`'s
+    /// immature coinbase outputs.
     pub(crate) fn move_bbc(
         &mut self,
         from: &Address,
@@ -200,6 +201,11 @@ impl<S: StateWrite> Ctx<'_, S> {
             .balance
             .checked_sub(Amount(amount))
             .ok_or(NativeError::InsufficientFunds)?;
+        // Immature coinbase outputs cannot be moved (SPEC §4.6; review W3M-1: an NFT swap's
+        // BBC leg debits the maker inside the taker's transaction).
+        if f.balance.0 < crate::maturity::locked_at(self.state, from, self.env.height) {
+            return Err(NativeError::InsufficientFunds);
+        }
         self.state.set_account(*from, f);
         let mut t = self.state.account(to);
         t.balance = t

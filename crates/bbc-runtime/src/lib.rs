@@ -33,6 +33,7 @@ mod codec;
 pub mod deposit;
 pub mod genesis;
 pub mod host;
+pub mod maturity;
 pub mod native;
 pub mod session;
 pub mod vault;
@@ -209,6 +210,17 @@ pub enum TxError {
     /// Balance cannot cover max fee + value.
     #[error("insufficient funds")]
     InsufficientFunds,
+    /// The balance covers max fee + value only by spending coinbase outputs that are not
+    /// mature yet (SPEC §4.6, `coinbase_maturity`). Not permanent: the same tx becomes
+    /// valid at `spendable_from` if nothing else changes.
+    #[error("immature coinbase: {locked} locked, enough spendable from height {spendable_from}")]
+    ImmatureCoinbase {
+        /// Amount of the balance still locked at this height.
+        locked: u128,
+        /// Earliest height at which the balance minus the locked amount covers the tx
+        /// (`u64::MAX` if never).
+        spendable_from: u64,
+    },
     /// Arithmetic overflow (should be unreachable with capped supply; fail closed).
     #[error("overflow")]
     Overflow,
@@ -444,6 +456,13 @@ fn apply_tx_inner<S: StateWrite>(
     if sender.balance.0 < needed {
         return Err(TxError::InsufficientFunds);
     }
+    let locked = maturity::locked_at(j, &body.sender, env.height);
+    if sender.balance.0.saturating_sub(locked) < needed {
+        return Err(TxError::ImmatureCoinbase {
+            locked,
+            spendable_from: maturity::spendable_from(j, &body.sender, sender.balance.0, needed),
+        });
+    }
     let session_update = match &session_rec {
         None => None,
         Some((id, rec)) => {
@@ -663,6 +682,23 @@ fn apply_tx_inner<S: StateWrite>(
                 }
             }
         }
+    };
+
+    // Defence in depth: whatever path moved funds, no account debited by this tx (the
+    // sender, an offer maker, a contract) may end below its immature coinbase outputs
+    // (every debit site checks this already; review W3M-1).
+    let status = if matches!(status, TxStatus::Success)
+        && (j.account(&body.sender).balance.0 < maturity::locked_at(j, &body.sender, env.height)
+            || j.accounts_since(exec_mark).iter().any(|(a, before)| {
+                let now = j.account(a).balance;
+                now < before.balance && now.0 < maturity::locked_at(j, a, env.height)
+            })) {
+        j.rollback(exec_mark);
+        events = Vec::new();
+        contract_address_out = None;
+        TxStatus::Failed(ExecFailure::Failed("immature coinbase".into()))
+    } else {
+        status
     };
 
     // --- settle gas: refund the unused prepay, split the base fee, hold the tip ---

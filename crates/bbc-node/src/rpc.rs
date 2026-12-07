@@ -93,6 +93,20 @@ impl StateBackend for NodeBackend {
             BlockRef::Id(id) => id,
             BlockRef::Height(h) => c.active_at(h).ok_or(BackendError::NotFound)?,
         };
+        // Genesis has no stored block body (no transactions); serve it from its header so
+        // height 0 / the genesis id resolve like any other block (e2e BUG-4).
+        if id == c.genesis_id() {
+            let g = c.genesis();
+            return Ok(BlockInfo {
+                id: id.to_hex(),
+                height: g.height,
+                prev_id: g.prev_id.to_hex(),
+                timestamp: g.timestamp,
+                base_fee: g.base_fee.to_string(),
+                gas_used: g.gas_used,
+                tx_ids: Vec::new(),
+            });
+        }
         let b = c.store().get_block(&id).ok_or(BackendError::NotFound)?;
         Ok(BlockInfo {
             id: id.to_hex(),
@@ -328,12 +342,53 @@ impl StateBackend for NodeBackend {
     }
 
     fn submit(&self, tx: &SignedTx) -> Result<Hash32, BackendError> {
-        self.node.submit_tx(tx.clone(), None).map_err(|e| match e {
-            crate::chain::AdmitError::Invalid(te) => BackendError::Rejected(rejection(&te)),
-            crate::chain::AdmitError::Pool(_) | crate::chain::AdmitError::Known => {
-                BackendError::Unavailable
+        // The API returns the txid (signature-independent), the id that bbc_getTransaction
+        // and bbc_getReceipt look up; `submit_tx` returns the wtxid (e2e BUG-2).
+        let txid = tx.body.txid();
+        match self.node.submit_tx(tx.clone(), None) {
+            Ok(_) => Ok(txid),
+            // Idempotent like the backend contract says: the same tx again (pending or
+            // included) answers its txid; a cached rejection stays unavailable.
+            Err(crate::chain::AdmitError::Known) => {
+                let c = lock(&self.node.chain);
+                if c.tx(&txid).is_some() || c.mempool.get_by_txid(&txid).is_some() {
+                    Ok(txid)
+                } else {
+                    // The same wtxid failed a permanent check recently (reject cache).
+                    Err(BackendError::Rejected(Rejection {
+                        reason: "RecentlyRejected".into(),
+                        detail: None,
+                    }))
+                }
             }
-        })
+            Err(crate::chain::AdmitError::Invalid(te)) => {
+                Err(BackendError::Rejected(rejection(&te)))
+            }
+            Err(crate::chain::AdmitError::GasAboveBlockLimit {
+                gas_limit,
+                block_gas_limit,
+            }) => Err(BackendError::Rejected(Rejection {
+                reason: "GasLimitAboveBlockLimit".into(),
+                detail: Some(serde_json::json!({
+                    "gas_limit": gas_limit,
+                    "block_gas_limit": block_gas_limit,
+                })),
+            })),
+            Err(crate::chain::AdmitError::Pool(bbc_mempool::PoolError::Duplicate)) => {
+                // Same body pending under another witness: idempotent.
+                let c = lock(&self.node.chain);
+                if c.mempool.get_by_txid(&txid).is_some() {
+                    Ok(txid)
+                } else {
+                    Err(BackendError::Rejected(pool_rejection(
+                        &bbc_mempool::PoolError::Duplicate,
+                    )))
+                }
+            }
+            Err(crate::chain::AdmitError::Pool(pe)) => {
+                Err(BackendError::Rejected(pool_rejection(&pe)))
+            }
+        }
     }
 
     fn work(&self, payout: &Address) -> Result<Work, BackendError> {
@@ -384,5 +439,38 @@ impl StateBackend for NodeBackend {
 
     fn peers(&self) -> Vec<String> {
         crate::net::peer_list(&self.node)
+    }
+}
+
+/// Mempool policy refusals as stable RPC reasons (BUG-5). Only public policy goes into
+/// `detail` (the replacement bump); never pool sizes, other senders or fee levels.
+pub fn pool_rejection(e: &bbc_mempool::PoolError) -> Rejection {
+    use bbc_mempool::PoolError as P;
+    let (reason, detail) = match e {
+        P::ReplacementUnderpriced => (
+            "ReplacementUnderpriced",
+            Some(serde_json::json!({
+                "min_bump_percent": bbc_mempool::MIN_BUMP_PERCENT,
+                "hint": "a pending tx with this sender and nonce exists; raise max_fee_per_gas and max_priority_fee_per_gas by at least min_bump_percent to replace it",
+            })),
+        ),
+        P::SenderLimit => (
+            "SenderLimit",
+            Some(serde_json::json!({
+                "hint": "this sender has too many pending txs; wait for some to be mined",
+            })),
+        ),
+        P::PoolFull => (
+            "PoolFull",
+            Some(serde_json::json!({
+                "hint": "the mempool is full and this tx's fee rate is too low to enter; raise max_priority_fee_per_gas or retry later",
+            })),
+        ),
+        P::TooLarge => ("TooLargeForPool", None),
+        P::Duplicate => ("AlreadyPending", None),
+    };
+    Rejection {
+        reason: reason.into(),
+        detail,
     }
 }

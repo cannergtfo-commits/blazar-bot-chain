@@ -83,6 +83,10 @@ pub(crate) fn move_balance<S: StateWrite>(
         .balance
         .checked_sub(Amount(amount))
         .ok_or(VmError::InsufficientFunds)?;
+    // Immature coinbase outputs cannot be moved (SPEC §4.6; covers contract recipients).
+    if f.balance.0 < crate::maturity::locked_at(s, from, crate::maturity::current_height(s)) {
+        return Err(VmError::InsufficientFunds);
+    }
     s.set_account(*from, f);
     let mut t = s.account(to);
     t.balance = t.balance.checked_add(Amount(amount)).ok_or(VmError::Host)?;

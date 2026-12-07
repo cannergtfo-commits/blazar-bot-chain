@@ -49,6 +49,10 @@ step "contracts workspace (guest wasm)"
     && cargo clippy --workspace --all-targets --locked -- -D warnings \
     && cargo test --workspace --locked )
 step "contract fixtures reproducible"; scripts/build-contracts.sh --check
+step "e2e harness (tests/e2e, own workspace): fmt + clippy"
+( cd tests/e2e && cargo fmt -- --check \
+    && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../../target}/harness" \
+       cargo clippy --locked --all-targets -- -D warnings )
 
 if [[ "${1:-}" != "--quick" ]]; then
   if command -v cargo-deny >/dev/null; then
@@ -61,6 +65,10 @@ if [[ "${1:-}" != "--quick" ]]; then
   else echo "cargo-audit missing: cargo install --locked cargo-audit --version $CARGO_AUDIT_VERSION"; exit 1; fi
   step "adversarial suite (tests/adversarial, own workspace)"
   (cd tests/adversarial && cargo test --release --locked)
+  # Real multi-node regtest network on loopback (~1 min after the release build); exits
+  # non-zero only on unexpected failures (known open bugs are listed, see tests/e2e).
+  step "e2e multi-node regtest suite (scripts/e2e.sh)"
+  CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" scripts/e2e.sh
 fi
 step "secret scan"; scripts/secret-scan.sh
 printf '\nCI OK\n'

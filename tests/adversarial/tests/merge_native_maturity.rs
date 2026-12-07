@@ -1,6 +1,7 @@
 //! Post-merge check (wave3 03e28a6 merged into e2e-suite): does the coinbase maturity
 //! lock cover BBC moved by native modules? Defense-in-depth only, no exploit payloads.
 //! `finding_*` tests PASS while the documented gap exists; flip them when it is fixed.
+//! Enabled after the merge; W3M-1 fixed (flipped by the builder).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -12,17 +13,16 @@
 use bbc_adversarial::*;
 use bbc_consensus::coinbase::COINBASE_DUST_FLOOR;
 use bbc_consensus::emission::block_reward;
-use bbc_consensus::miner_pool_address;
-use bbc_consensus::vault::MIN_STAKE;
 use bbc_runtime::block::load_pool;
 use bbc_runtime::genesis::apply_genesis;
 use bbc_runtime::{
     BlockEnv, BlockError, TxError, TxStatus, apply_block, apply_tx, maturity, modules, next_env,
 };
-use bbc_state::{MemoryState, StateView, StateWrite};
+use bbc_state::{MemoryState, StateView};
 use bbc_types::{Action, Address, Amount, ChainParams, SignedTx};
 
 const SINK: Address = Address([9; 32]);
+#[allow(dead_code)]
 const FEE_MONEY: u128 = 1_000_000_000_000_000; // 1e15: gas only, below any deposit
 
 struct Chain {
@@ -53,6 +53,7 @@ impl Chain {
             .sum()
     }
     /// Block paying the claim split over `outs` (shares of 1/100).
+    #[allow(dead_code)]
     fn block_split(
         &mut self,
         outs: &[(Address, u128)],
@@ -81,16 +82,27 @@ impl Chain {
     }
 }
 
-
 fn native(u: &User, nonce: u64, module: u32, method: u32, args: Vec<u8>) -> SignedTx {
-    sign(u, &body(u.addr, nonce, Action::Native { module, method, args }), nonce == 0)
+    sign(
+        u,
+        &body(
+            u.addr,
+            nonce,
+            Action::Native {
+                module,
+                method,
+                args,
+            },
+        ),
+        nonce == 0,
+    )
 }
 
 /// Swap with a BBC give-leg: the BBC leaves the *maker* inside the *taker's* tx. The
 /// e2e backstop re-checks only the tx sender, and `native::Ctx::move_bbc` has no
 /// `locked_at` check, so a maker's immature coinbase can be moved before maturity.
 #[test]
-fn finding_nft_offer_bbc_leg_moves_immature_coinbase() {
+fn nft_offer_bbc_leg_cannot_move_immature_coinbase() {
     let maker = user(71);
     let taker = user(72);
     let g = 10u128.pow(21);
@@ -100,13 +112,30 @@ fn finding_nft_offer_bbc_leg_moves_immature_coinbase() {
     assert!(locked > 0);
     let bal0 = ch.s.account(&maker.addr).balance.0;
     // Direct transfer of more than the unlocked part is refused (control).
-    let direct = sign(&maker, &body(maker.addr, 0, Action::Transfer { to: SINK, amount: Amount(bal0 - locked / 2) }), true);
-    assert!(matches!(ch.probe(&direct), Err(TxError::ImmatureCoinbase { .. })), "control");
+    let direct = sign(
+        &maker,
+        &body(
+            maker.addr,
+            0,
+            Action::Transfer {
+                to: SINK,
+                amount: Amount(bal0 - locked / 2),
+            },
+        ),
+        true,
+    );
+    assert!(
+        matches!(ch.probe(&direct), Err(TxError::ImmatureCoinbase { .. })),
+        "control"
+    );
     // taker mints item 1 in its default collection.
     let coll = bbc_runtime::native::nfts::collection_id(&taker.addr, &[0; 32]);
     let mut a = taker.addr.0.to_vec();
     a.extend_from_slice(&1u64.to_le_bytes());
-    assert_eq!(ch.block(MINER, &[native(&taker, 0, modules::NFTS, 1, a)]), vec![TxStatus::Success]);
+    assert_eq!(
+        ch.block(MINER, &[native(&taker, 0, modules::NFTS, 1, a)]),
+        vec![TxStatus::Success]
+    );
     // maker offers (give = bal0 - locked/2 BBC, want = taker's item 1).
     let give = bal0 - locked / 2 - 10u128.pow(18); // leave gas room for the offer tx
     let salt = [5u8; 32];
@@ -128,8 +157,22 @@ fn finding_nft_offer_bbc_leg_moves_immature_coinbase() {
     let st = ch.block(MINER, &[native(&taker, 1, modules::NFTS, 12, id.to_vec())]);
     let after = ch.s.account(&maker.addr).balance.0;
     eprintln!("accept status={st:?} maker balance {after} locked {locked_now} at h={h}");
-    assert_eq!(st, vec![TxStatus::Success]);
-    assert!(after < locked_now, "GAP: maker balance fell below its immature-coinbase lock");
+    // W3M-1 fixed: the accept is included as failed (state-dependent: the maker's BBC is
+    // locked) and nothing moves.
+    assert!(matches!(st.as_slice(), [TxStatus::Failed(_)]), "{st:?}");
+    assert!(
+        after >= locked_now,
+        "maker balance fell below its immature-coinbase lock"
+    );
+    let item = bbc_runtime::native::nfts::holding_key(&taker.addr, &coll, 1);
+    assert!(
+        ch.s.storage(
+            &bbc_consensus::miner_pool::native_module_address(modules::NFTS),
+            &item
+        )
+        .is_some(),
+        "the taker keeps its item"
+    );
 }
 
 /// Session EXECUTE spends go through the same precheck (`needed` from the inner action)
@@ -154,7 +197,10 @@ fn session_execute_respects_maturity_after_merge() {
     g.push(1);
     g.push(3);
     g.extend(SINK.0);
-    let st = ch.block(m.addr, &[native(&m, 0, modules::AUTH, session::methods::GRANT, g)]);
+    let st = ch.block(
+        m.addr,
+        &[native(&m, 0, modules::AUTH, session::methods::GRANT, g)],
+    );
     assert_eq!(st, vec![TxStatus::Success]);
     let h = ch.env().height;
     let locked = maturity::locked_at(&ch.s, &m.addr, h);
@@ -162,10 +208,33 @@ fn session_execute_respects_maturity_after_merge() {
     assert!(locked > 0 && h < 11);
     let sid = session::session_id(&m.addr, &[1; 32]);
     let mut p = sid.to_vec();
-    p.extend(Action::Transfer { to: SINK, amount: Amount(bal - locked / 2) }.to_canonical_bytes());
-    let b = body(m.addr, 1, Action::Native { module: modules::AUTH, method: session::methods::EXECUTE, args: p });
-    let signature = key.sign_deterministic(b.signing_message(&GENESIS).as_bytes(), contexts::SESSION_TX).unwrap_or_default();
-    let t = SignedTx { body: b, witness: bbc_types::Witness { scheme: 1, public_key: None, signature } };
+    p.extend(
+        Action::Transfer {
+            to: SINK,
+            amount: Amount(bal - locked / 2),
+        }
+        .to_canonical_bytes(),
+    );
+    let b = body(
+        m.addr,
+        1,
+        Action::Native {
+            module: modules::AUTH,
+            method: session::methods::EXECUTE,
+            args: p,
+        },
+    );
+    let signature = key
+        .sign_deterministic(b.signing_message(&GENESIS).as_bytes(), contexts::SESSION_TX)
+        .unwrap_or_default();
+    let t = SignedTx {
+        body: b,
+        witness: bbc_types::Witness {
+            scheme: 1,
+            public_key: None,
+            signature,
+        },
+    };
     let r = ch.probe(&t);
     assert!(matches!(r, Err(TxError::ImmatureCoinbase { .. })), "{r:?}");
 }

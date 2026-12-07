@@ -486,6 +486,14 @@ impl NodeConfig {
         {
             return Err(ConfigError::Range("connect / seeds / genesis_alloc length"));
         }
+        // The RPC server refuses a non-loopback bind (front a public node with a proxy);
+        // refuse it here so the node fails at start-up with a config error instead of
+        // printing its status line and then exiting when the listener is refused (e2e A5).
+        if self.rpc && !self.rpc_bind.ip().is_loopback() {
+            return Err(ConfigError::Range(
+                "rpc_bind must be a loopback address (front a public node with a reverse proxy)",
+            ));
+        }
         if self.network != "regtest" && !self.genesis_alloc.is_empty() {
             return Err(ConfigError::Range("genesis_alloc is regtest-only"));
         }
@@ -608,6 +616,19 @@ mod tests {
         ] {
             assert!(NodeConfig::from_toml(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn non_loopback_rpc_bind_is_a_config_error() {
+        // e2e A5: such a node used to print its status line and then die when the RPC
+        // server refused the public bind.
+        let e = NodeConfig::from_toml("rpc_bind = \"10.0.0.5:8645\"\n").unwrap_err();
+        assert!(e.to_string().contains("loopback"), "{e}");
+        assert!(NodeConfig::from_toml("rpc_bind = \"0.0.0.0:8645\"").is_err());
+        assert!(NodeConfig::from_toml("rpc_bind = \"127.0.0.1:1\"").is_ok());
+        assert!(NodeConfig::from_toml("rpc_bind = \"[::1]:1\"").is_ok());
+        // RPC off: the bind address is unused
+        assert!(NodeConfig::from_toml("rpc = false\nrpc_bind = \"10.0.0.5:1\"").is_ok());
     }
 
     #[test]

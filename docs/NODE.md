@@ -17,14 +17,20 @@ Mainnet is refused (there is none). Example `node.toml` (every key optional):
 network = "regtest"          # regtest | testnet
 data_dir = "/var/lib/bbc"    # omit = in-memory store
 p2p_bind = "0.0.0.0:18645"
-rpc_bind = "127.0.0.1:8645"  # mining methods answer only on a loopback listener
+rpc_bind = "127.0.0.1:8645"  # loopback only: a non-loopback address is a config error
+                             # (no public RPC in this release; see "Public RPC" below)
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds
 checkpoint = [1000, "<block id hex>"]
 min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)
 genesis_timestamp = 1767225600
-genesis_alloc = [["bbcr1...", "1000000000000000000000"]]
+genesis_alloc = [["rbbc1...", "1000000000000000000000"]]   # regtest only (rbbc1 = regtest HRP)
+recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
+rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)
+# mcp_bind = "127.0.0.1:8650" # MCP `POST /mcp` (off when absent; loopback only; read tools)
+mcp_allow_writes = false    # true (also needs rpc_allow_writes): relay already-signed txs
+rpc_call_gas_cap = 5000000  # bbc_call gas cap (100000..=30000000; runs under the chain lock)
 
 [limits]
 max_outbound = 10
@@ -41,12 +47,6 @@ state_snapshot_interval = 500        # persistent state snapshot every N blocks 
 state_snapshots_kept = 2             # newest snapshots on the active chain kept (1..=16)
 # ... see crates/bbc-node/src/config.rs; NodeConfig::validate range-checks every value
 # (NaN and out-of-range values are refused, so no limit can be disabled from the file)
-
-recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
-rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)
-# mcp_bind = "127.0.0.1:8650" # MCP `POST /mcp` (off when absent; loopback only; read tools)
-mcp_allow_writes = false    # true (also needs rpc_allow_writes): relay already-signed txs
-rpc_call_gas_cap = 5000000  # bbc_call gas cap (100000..=30000000; runs under the chain lock)
 
 [rpc_limits]                # per client IP token buckets (bounds in config.rs)
 burst = 100                 # 1..=10000
@@ -210,7 +210,31 @@ full scans: L4), atomic eviction across all indexes (M3) with a 10 % bump, RBF b
 (sender, nonce), expiry by `valid_until`, per-sender cap, a bounded reject cache for
 permanently invalid wtxids (never filled on witness failures). Admission dry-runs the tx in a sandbox on
 top of the sender's lower-nonce pending txs. `bbc-adversarial` `million_tx_flood` keeps
-memory bounded under 10^6 txs.
+memory bounded under 10^6 txs. A tx whose `gas_limit` exceeds the block gas limit is
+refused at admission (`TX_REJECTED`, reason `GasLimitAboveBlockLimit`): it could never be
+mined and would block the sender's later nonces until `valid_until`.
+`bbc_sendRawTransaction` answers the txid (signature-independent; what
+`bbc_getTransaction` / `bbc_getReceipt` take) and is idempotent: resubmitting a pending or
+included tx answers the same txid and never includes it twice.
+
+Refusals are `TX_REJECTED` (-32010) with a stable `data.reason` and an optional
+`data.detail` that carries only public policy, never pool sizes, fee levels or other
+senders:
+
+| reason | meaning | detail |
+|---|---|---|
+| `ImmatureCoinbase` | max fee + value needs coinbase outputs that are not mature yet (SPEC §4.6) | `{locked, spendable_from_height}` (`null` = never with this balance) |
+| `ReplacementUnderpriced` | a tx with this sender and nonce is pending; the replacement bumps the fee rate by less than 10 % | `{min_bump_percent: 10, hint}` |
+| `SenderLimit` | the sender has too many pending txs (`limits.mempool_per_sender`) | `{hint}` |
+| `PoolFull` | the pool is full and the tx's fee rate does not out-bid enough cheaper entries | `{hint}` |
+| `TooLargeForPool` | the tx alone exceeds the pool's byte budget | none |
+| `RecentlyRejected` | the same wtxid failed a permanent check recently (reject cache) | none |
+| others | the runtime's tx checks (`BadNonce`, `FeeTooLow`, `InsufficientFunds`, ...) | per reason |
+
+After a reorg, pending txs of every account the reorg touched are re-run against the new
+tip; one that no longer passes (for example a spend of a coinbase that is immature on the
+new branch) is evicted with its higher-nonce successors (log line `mempool: evicted txs
+invalid after reorg`).
 
 ## Mining (getwork v2)
 
@@ -317,9 +341,8 @@ of the RPC listener (N3).** Loopback privileges (admin with the token, `rpc_peer
 the mining budget for `bbc_getWork` / `bbc_submitWork`, and per-client rate-limit keys)
 are keyed on the TCP peer address; a same-host proxy makes every remote client look like
 `127.0.0.1`. `Forwarded` / `X-Forwarded-For` are deliberately ignored (they can be
-spoofed). To expose read-only RPC, bind a separate public listener
-(`allow_public_bind`) with writes and the peer list off, or proxy from **another host**
-so the node sees a non-loopback peer. Test (pins the behaviour):
+spoofed). There is no supported public RPC topology in this release (see "Public RPC"
+below). Test (pins the behaviour):
 `tests/adversarial/tests/node_ops_review.rs` `finding_loopback_proxy_inherits_loopback_privileges`.
 
 `[rpc_limits]` configures the per-IP token bucket (bounded; `per_sec <= burst`). When
@@ -330,6 +353,25 @@ callers. Everything else, including any remote caller or a mixed batch, uses the
 general budget. Refusals are logged at most once per 10 s with counts (`bbc_rpc` target).
 Tests: `bbc-rpc/tests/api.rs` `loopback_mining_budget_is_separate_and_remote_stays_strict`,
 `read_only_peer_list_flag`; `bbc-node/tests/rpc.rs` `server_config_maps_rpc_limits_and_flags`.
+
+## Public RPC
+
+Not supported in this release. Two rules together leave no safe public topology:
+
+* `rpc_bind` must be loopback: a non-loopback address is a config error at start-up
+  (exit 2, BUG-7). The node does not expose `bbc-rpc`'s `allow_public_bind` /
+  `allowed_hosts`, which a public listener would need. So a proxy on **another host**
+  cannot reach the listener.
+* **No same-host reverse proxy (N3, above).** Through a transparent same-host proxy,
+  every remote caller is `127.0.0.1`. Remote callers then get the loopback-only methods
+  (`bbc_getWork` / `bbc_submitWork` with the mining budget, `admin_peers` with
+  `rpc_peer_list`), and they all share one rate-limit bucket. The `Host` check
+  (DNS-rebinding guard) does not help: a non-browser client sets any `Host` it likes.
+  (e2e A7 / BUG-6, `tests/adversarial/tests/node_ops_review.rs`
+  `finding_loopback_proxy_inherits_loopback_privileges`.)
+
+Operators reach their own node over loopback, or over an SSH tunnel (`ssh -L`). A safe
+public read-only mode is tracked as HoS finding F2 (review-5e650aa).
 
 ## Logging
 
