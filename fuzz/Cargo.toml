@@ -139,3 +139,10 @@ name = "launch_clamp"
 path = "fuzz_targets/launch_clamp.rs"
 test = false
 doc = false
+
+# Added by security re-check 2843932 (security/t6-followup).
+[[bin]]
+name = "launch_throttle"
+path = "fuzz_targets/launch_throttle.rs"
+test = false
+doc = false
