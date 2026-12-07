@@ -1,0 +1,799 @@
+//! Peer-to-peer networking: QUIC endpoint, inbound/outbound slots, per-peer protocol
+//! loop, relay, scoring and bans (T3).
+//!
+//! Every per-peer resource is bounded: one bidi stream, a bounded send queue (relay
+//! messages are dropped, never queued without limit, when it is full), message / byte /
+//! tx token buckets, blocks and txs in flight, and the known-tx filter.
+
+use crate::chain::HeaderReject;
+use crate::config::NodeConfig;
+use crate::node::{Event, HeaderOutcome, Node, lock, unix_now};
+use bbc_p2p::addrman::{AddrMan, AddrManLimits};
+use bbc_p2p::codec::{
+    InvKind, MAX_BLOCKS_PER_REQUEST, MAX_HEADERS_PER_MSG, MAX_INV_PER_MSG, Message, PeerAddr,
+};
+use bbc_p2p::handshake::{NodeId, Role};
+use bbc_p2p::policy::{
+    BAN_THRESHOLD, BanList, InboundCandidate, NetGroup, TokenBucket, Violation, netgroup, penalty,
+    select_inbound_eviction,
+};
+use bbc_p2p::transport::{self, Established, FramedRecv, FramedSend, SERVER_NAME};
+use bbc_types::Hash32;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, mpsc};
+
+/// QUIC idle timeout.
+pub const IDLE: Duration = Duration::from_secs(60);
+/// Handshake deadline.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Protocol tick (sync, stall detection, dialing).
+pub const TICK: Duration = Duration::from_millis(500);
+/// A requested block not delivered in this time is re-requested elsewhere.
+pub const BLOCK_STALL: Duration = Duration::from_secs(20);
+
+/// One connected peer as seen by the registry.
+pub struct PeerInfo {
+    /// Remote address.
+    pub addr: SocketAddr,
+    /// Node id.
+    pub node_id: NodeId,
+    /// Inbound?
+    pub inbound: bool,
+    /// Manual (`connect`) peer?
+    pub manual: bool,
+    /// Connected at.
+    pub since: Instant,
+    /// Last time it gave us something new and valid.
+    pub last_useful: Option<Instant>,
+    /// Misbehavior score.
+    pub score: u32,
+    /// Outgoing queue.
+    pub tx: mpsc::Sender<Message>,
+    /// Close signal.
+    pub close: Arc<Notify>,
+    /// Peer's best height at handshake.
+    pub best_height: u64,
+}
+
+/// Shared network state.
+pub struct NetState {
+    /// Connected peers by key.
+    pub peers: HashMap<u64, PeerInfo>,
+    next_key: u64,
+    /// Ban list.
+    pub bans: BanList,
+    /// Address manager.
+    pub addrman: AddrMan,
+    /// Blocks in flight: id -> (peer, since).
+    pub blocks_in_flight: HashMap<Hash32, (u64, Instant)>,
+    /// Txs in flight: wtxid -> peer.
+    pub txs_in_flight: HashMap<Hash32, u64>,
+    /// Addresses being dialed.
+    pub dialing: HashSet<SocketAddr>,
+    /// Peers banned so far (metrics/tests).
+    pub bans_issued: u64,
+    /// Handshakes refused (metrics/tests).
+    pub handshakes_refused: u64,
+}
+
+impl NetState {
+    /// Empty state.
+    pub fn new(cfg: &NodeConfig, seed: u64) -> Self {
+        let mut addrman = AddrMan::new(AddrManLimits::default(), seed);
+        for s in &cfg.seeds {
+            addrman.add_seed(*s);
+        }
+        NetState {
+            peers: HashMap::new(),
+            next_key: 1,
+            bans: BanList::new(cfg.limits.max_bans),
+            addrman,
+            blocks_in_flight: HashMap::new(),
+            txs_in_flight: HashMap::new(),
+            dialing: HashSet::new(),
+            bans_issued: 0,
+            handshakes_refused: 0,
+        }
+    }
+
+    fn outbound_groups(&self) -> BTreeSet<NetGroup> {
+        self.peers
+            .values()
+            .filter(|p| !p.inbound)
+            .map(|p| netgroup(&p.addr.ip()))
+            .collect()
+    }
+}
+
+/// Peer-facing handle (connected peer list for RPC `admin_peers`).
+pub fn peer_list(node: &Node) -> Vec<String> {
+    let n = lock(&node.net);
+    let mut v: Vec<String> = n
+        .peers
+        .values()
+        .map(|p| {
+            format!(
+                "{} {} {}",
+                p.addr,
+                if p.inbound { "in" } else { "out" },
+                p.node_id.to_hex()
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Score a peer; bans and disconnects at the threshold. Loopback peers are banned by
+/// node id only (an IP ban would block every local process).
+pub fn misbehave(node: &Node, key: u64, v: Violation) {
+    let mut n = lock(&node.net);
+    let Some(p) = n.peers.get_mut(&key) else {
+        return;
+    };
+    p.score = p.score.saturating_add(penalty(v));
+    if p.score < BAN_THRESHOLD {
+        return;
+    }
+    let (ip, id, close) = (p.addr.ip(), p.node_id, p.close.clone());
+    let now = Instant::now();
+    let dur = Duration::from_secs(node.cfg.limits.ban_secs);
+    if ip.is_loopback() {
+        n.bans.ban_id(id, now, dur);
+    } else {
+        n.bans.ban(ip, Some(id), now, dur);
+    }
+    n.bans_issued = n.bans_issued.saturating_add(1);
+    close.notify_one();
+}
+
+fn send(tx: &mpsc::Sender<Message>, m: Message) -> bool {
+    tx.try_send(m).is_ok()
+}
+
+/// Start the endpoint, the accept loop and the dial loop. Returns the bound address.
+pub fn start(node: Arc<Node>) -> Result<(SocketAddr, quinn::Endpoint), String> {
+    let ep = transport::endpoint(node.cfg.p2p_bind, IDLE).map_err(|e| e.to_string())?;
+    let addr = ep.local_addr().map_err(|e| e.to_string())?;
+    if node.cfg.listen {
+        let (n, e) = (node.clone(), ep.clone());
+        tokio::spawn(async move { accept_loop(n, e).await });
+    }
+    let (n, e) = (node.clone(), ep.clone());
+    tokio::spawn(async move { dial_loop(n, e).await });
+    Ok((addr, ep))
+}
+
+async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
+    while let Some(inc) = ep.accept().await {
+        let remote = inc.remote_address();
+        let ip = remote.ip();
+        let now = Instant::now();
+        let admit = {
+            let mut n = lock(&node.net);
+            if n.bans.ip_banned(&ip, now) {
+                false
+            } else {
+                admit_inbound(&node, &mut n, &ip)
+            }
+        };
+        if !admit {
+            inc.refuse();
+            continue;
+        }
+        let node = node.clone();
+        tokio::spawn(async move {
+            let Ok(conn) = inc.await else { return };
+            run_connection(node, conn, Role::Listener, remote, false).await;
+        });
+    }
+}
+
+/// Inbound slot policy: per-netgroup cap, total cap with eviction of a non-protected peer.
+fn admit_inbound(node: &Node, n: &mut NetState, ip: &IpAddr) -> bool {
+    let l = &node.cfg.limits;
+    let g = netgroup(ip);
+    let inbound: Vec<(u64, &PeerInfo)> = n
+        .peers
+        .iter()
+        .filter(|(_, p)| p.inbound)
+        .map(|(k, p)| (*k, p))
+        .collect();
+    let same_group = inbound
+        .iter()
+        .filter(|(_, p)| netgroup(&p.addr.ip()) == g)
+        .count();
+    if same_group >= l.max_inbound_per_netgroup {
+        return false;
+    }
+    if inbound.len() < l.max_inbound {
+        return true;
+    }
+    let cands: Vec<InboundCandidate> = inbound
+        .iter()
+        .map(|(k, p)| InboundCandidate {
+            key: *k,
+            ip: p.addr.ip(),
+            connected: p.since,
+            last_useful: p.last_useful,
+        })
+        .collect();
+    match select_inbound_eviction(&cands, 4) {
+        Some(k) => {
+            if let Some(p) = n.peers.get(&k) {
+                p.close.notify_one();
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
+    let mut tick = tokio::time::interval(TICK);
+    loop {
+        tick.tick().await;
+        let targets: Vec<(SocketAddr, bool)> = {
+            let mut n = lock(&node.net);
+            let connected: HashSet<SocketAddr> = n.peers.values().map(|p| p.addr).collect();
+            let mut t: Vec<(SocketAddr, bool)> = node
+                .cfg
+                .connect
+                .iter()
+                .filter(|a| !connected.contains(a) && !n.dialing.contains(a))
+                .map(|a| (*a, true))
+                .collect();
+            let outbound = n.peers.values().filter(|p| !p.inbound && !p.manual).count();
+            if outbound < node.cfg.limits.max_outbound {
+                let groups = n.outbound_groups();
+                if let Some(a) = n.addrman.select(&groups)
+                    && !connected.contains(&a)
+                    && !n.dialing.contains(&a)
+                    && !n.bans.ip_banned(&a.ip(), Instant::now())
+                {
+                    t.push((a, false));
+                }
+            }
+            for (a, _) in &t {
+                n.dialing.insert(*a);
+            }
+            t
+        };
+        for (addr, manual) in targets {
+            let (node, ep) = (node.clone(), ep.clone());
+            tokio::spawn(async move {
+                let conn = match ep.connect(addr, SERVER_NAME) {
+                    Ok(c) => tokio::time::timeout(HANDSHAKE_TIMEOUT, c).await,
+                    Err(_) => {
+                        lock(&node.net).dialing.remove(&addr);
+                        return;
+                    }
+                };
+                match conn {
+                    Ok(Ok(conn)) => {
+                        run_connection(node.clone(), conn, Role::Dialer, addr, manual).await;
+                    }
+                    _ => {
+                        lock(&node.net).addrman.mark_bad(&addr);
+                    }
+                }
+                lock(&node.net).dialing.remove(&addr);
+            });
+        }
+    }
+}
+
+/// Dial `addr` once (tests / admin).
+pub async fn dial(node: Arc<Node>, ep: &quinn::Endpoint, addr: SocketAddr) -> bool {
+    let Ok(c) = ep.connect(addr, SERVER_NAME) else {
+        return false;
+    };
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, c).await {
+        Ok(Ok(conn)) => {
+            tokio::spawn(async move { run_connection(node, conn, Role::Dialer, addr, true).await });
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn run_connection(
+    node: Arc<Node>,
+    conn: quinn::Connection,
+    role: Role,
+    addr: SocketAddr,
+    manual: bool,
+) {
+    let hello = node.hello();
+    let est =
+        match transport::handshake(&conn, role, &node.identity, &hello, HANDSHAKE_TIMEOUT).await {
+            Ok(e) => e,
+            Err(_) => {
+                let mut n = lock(&node.net);
+                n.handshakes_refused = n.handshakes_refused.saturating_add(1);
+                conn.close(1u32.into(), b"handshake");
+                return;
+            }
+        };
+    let Established {
+        node_id,
+        hello: remote,
+        send: fsend,
+        recv: frecv,
+    } = est;
+    let (tx, rx) = mpsc::channel(node.cfg.limits.peer_send_queue);
+    let close = Arc::new(Notify::new());
+    let key = {
+        let mut n = lock(&node.net);
+        let now = Instant::now();
+        let dup = n.peers.values().any(|p| p.node_id == node_id);
+        if dup || n.bans.id_banned(&node_id, now) || node_id == node.identity.id() {
+            n.handshakes_refused = n.handshakes_refused.saturating_add(1);
+            drop(n);
+            conn.close(2u32.into(), b"refused");
+            return;
+        }
+        let key = n.next_key;
+        n.next_key = n.next_key.saturating_add(1);
+        n.peers.insert(
+            key,
+            PeerInfo {
+                addr,
+                node_id,
+                inbound: role == Role::Listener,
+                manual,
+                since: now,
+                last_useful: None,
+                score: 0,
+                tx: tx.clone(),
+                close: close.clone(),
+                best_height: remote.best_height,
+            },
+        );
+        if role == Role::Dialer {
+            n.addrman.mark_good(&addr);
+        }
+        key
+    };
+    let writer = tokio::spawn(writer_task(fsend, rx));
+    let relay = tokio::spawn(relay_task(node.clone(), key, tx.clone()));
+    // Start sync: ask for headers after our locator; outbound also asks for addresses.
+    let locator = lock(&node.chain).index().locator();
+    send(
+        &tx,
+        Message::GetHeaders {
+            locator,
+            max: u32::try_from(MAX_HEADERS_PER_MSG).unwrap_or(u32::MAX),
+        },
+    );
+    if role == Role::Dialer {
+        send(&tx, Message::GetAddr);
+    }
+    let mut peer = PeerLoop::new(&node, key, addr, tx);
+    tokio::select! {
+        _ = peer.run(frecv) => {}
+        _ = close.notified() => {}
+    }
+    writer.abort();
+    relay.abort();
+    conn.close(0u32.into(), b"bye");
+    let mut n = lock(&node.net);
+    n.peers.remove(&key);
+    n.blocks_in_flight.retain(|_, (p, _)| *p != key);
+    n.txs_in_flight.retain(|_, p| *p != key);
+}
+
+async fn writer_task(mut s: FramedSend, mut rx: mpsc::Receiver<Message>) {
+    while let Some(m) = rx.recv().await {
+        if !s.send(&m).await {
+            break;
+        }
+    }
+    let _ = s.0.finish();
+}
+
+async fn relay_task(node: Arc<Node>, key: u64, tx: mpsc::Sender<Message>) {
+    let mut sub = node.events.subscribe();
+    loop {
+        match sub.recv().await {
+            Ok(Event::Tip(h)) => {
+                send(&tx, Message::Headers(vec![*h]));
+            }
+            Ok(Event::Tx { wtxid, from }) if from != Some(key) => {
+                send(
+                    &tx,
+                    Message::Inv {
+                        kind: InvKind::Tx,
+                        ids: vec![wtxid],
+                    },
+                );
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Per-peer protocol state.
+struct PeerLoop {
+    node: Arc<Node>,
+    key: u64,
+    addr: SocketAddr,
+    tx: mpsc::Sender<Message>,
+    msgs: TokenBucket,
+    bytes: TokenBucket,
+    txs: TokenBucket,
+    addr_bucket: TokenBucket,
+    known_txs: VecDeque<Hash32>,
+    known_set: HashSet<Hash32>,
+    got_addr: bool,
+    last_getheaders: Instant,
+}
+
+impl PeerLoop {
+    fn new(node: &Arc<Node>, key: u64, addr: SocketAddr, tx: mpsc::Sender<Message>) -> Self {
+        let l = &node.cfg.limits;
+        let now = Instant::now();
+        PeerLoop {
+            node: node.clone(),
+            key,
+            addr,
+            tx,
+            msgs: TokenBucket::new(l.peer_msgs_per_sec * 4.0, l.peer_msgs_per_sec, now),
+            bytes: TokenBucket::new(l.peer_bytes_per_sec * 4.0, l.peer_bytes_per_sec, now),
+            txs: TokenBucket::new(l.peer_txs_per_sec * 4.0, l.peer_txs_per_sec, now),
+            addr_bucket: TokenBucket::new(2.0, 1.0 / 60.0, now),
+            known_txs: VecDeque::new(),
+            known_set: HashSet::new(),
+            got_addr: false,
+            last_getheaders: now,
+        }
+    }
+
+    fn bad(&self, v: Violation) {
+        misbehave(&self.node, self.key, v);
+    }
+
+    fn useful(&self) {
+        if let Some(p) = lock(&self.node.net).peers.get_mut(&self.key) {
+            p.last_useful = Some(Instant::now());
+        }
+    }
+
+    fn remember_tx(&mut self, w: Hash32) {
+        if self.known_set.insert(w) {
+            self.known_txs.push_back(w);
+            if self.known_txs.len() > self.node.cfg.limits.peer_known_txs
+                && let Some(old) = self.known_txs.pop_front()
+            {
+                self.known_set.remove(&old);
+            }
+        }
+    }
+
+    fn get_headers(&mut self) {
+        self.last_getheaders = Instant::now();
+        let locator = lock(&self.node.chain).index().locator();
+        send(
+            &self.tx,
+            Message::GetHeaders {
+                locator,
+                max: u32::try_from(MAX_HEADERS_PER_MSG).unwrap_or(u32::MAX),
+            },
+        );
+    }
+
+    /// Request missing bodies from this peer (bounded in flight).
+    fn request_blocks(&mut self) {
+        let cap = self.node.cfg.limits.blocks_in_flight_per_peer;
+        let want = {
+            let n = lock(&self.node.net);
+            let mine = n
+                .blocks_in_flight
+                .values()
+                .filter(|(p, _)| *p == self.key)
+                .count();
+            cap.saturating_sub(mine).min(MAX_BLOCKS_PER_REQUEST)
+        };
+        if want == 0 {
+            return;
+        }
+        let ids = {
+            let n = lock(&self.node.net);
+            let c = lock(&self.node.chain);
+            c.missing_bodies(want, &|id| n.blocks_in_flight.contains_key(id))
+        };
+        if ids.is_empty() {
+            return;
+        }
+        {
+            let mut n = lock(&self.node.net);
+            let now = Instant::now();
+            for id in &ids {
+                n.blocks_in_flight.insert(*id, (self.key, now));
+            }
+        }
+        send(&self.tx, Message::GetBlocks(ids));
+    }
+
+    fn tick(&mut self) {
+        // Stalled body requests go back to the pool.
+        let now = Instant::now();
+        lock(&self.node.net)
+            .blocks_in_flight
+            .retain(|_, (_, t)| now.duration_since(*t) < BLOCK_STALL);
+        self.request_blocks();
+        if now.duration_since(self.last_getheaders) > Duration::from_secs(10) {
+            self.get_headers();
+        }
+    }
+
+    async fn run(&mut self, mut recv: FramedRecv) {
+        let mut tick = tokio::time::interval(TICK);
+        loop {
+            tokio::select! {
+                r = recv.recv_sized() => {
+                    match r {
+                        Ok((m, n)) => {
+                            let now = Instant::now();
+                            if !self.msgs.try_take(1.0, now) || !self.bytes.try_take(n as f64, now) {
+                                self.bad(Violation::RateLimited);
+                                continue;
+                            }
+                            if !self.handle(m).await {
+                                return;
+                            }
+                        }
+                        Err(transport::RecvError::Closed) => return,
+                        Err(transport::RecvError::Oversize) => {
+                            self.bad(Violation::OversizeMessage);
+                            return;
+                        }
+                        Err(transport::RecvError::Decode) => {
+                            self.bad(Violation::Malformed);
+                            return;
+                        }
+                    }
+                }
+                _ = tick.tick() => self.tick(),
+            }
+        }
+    }
+
+    /// Handle one message. `false` closes the connection.
+    async fn handle(&mut self, m: Message) -> bool {
+        let node = self.node.clone();
+        match m {
+            Message::Hello(_) | Message::IdentityProof { .. } => {
+                self.bad(Violation::Malformed);
+                return false;
+            }
+            Message::GetHeaders { locator, max } => {
+                let max = usize::try_from(max)
+                    .unwrap_or(MAX_HEADERS_PER_MSG)
+                    .min(MAX_HEADERS_PER_MSG);
+                let hs = lock(&node.chain).index().headers_after(&locator, max);
+                send(&self.tx, Message::Headers(hs));
+            }
+            Message::Headers(hs) => {
+                let full = hs.len() >= MAX_HEADERS_PER_MSG;
+                let mut prev: Option<Hash32> = None;
+                let mut new = false;
+                for (i, h) in hs.into_iter().enumerate() {
+                    if let Some(p) = prev
+                        && h.prev_id != p
+                    {
+                        self.bad(Violation::NonConnecting);
+                        break;
+                    }
+                    prev = Some(h.id());
+                    match node.process_header(self.key, h).await {
+                        HeaderOutcome::Known => {}
+                        HeaderOutcome::Added(_) => new = true,
+                        HeaderOutcome::PowInvalid => {
+                            self.bad(Violation::InvalidPow);
+                            return false;
+                        }
+                        HeaderOutcome::Rejected(HeaderReject::UnknownParent) => {
+                            if i > 0 {
+                                self.bad(Violation::NonConnecting);
+                            }
+                            self.get_headers();
+                            break;
+                        }
+                        HeaderOutcome::Rejected(r) if r.provable() => {
+                            self.bad(Violation::InvalidBlock);
+                            return false;
+                        }
+                        HeaderOutcome::Rejected(_) | HeaderOutcome::Busy => break,
+                    }
+                }
+                if new {
+                    self.useful();
+                }
+                if full {
+                    self.get_headers();
+                }
+                self.request_blocks();
+            }
+            Message::Inv { kind, ids } => match kind {
+                InvKind::Block => {
+                    let unknown = {
+                        let c = lock(&node.chain);
+                        ids.iter().any(|id| !c.index().contains(id))
+                    };
+                    if unknown {
+                        self.get_headers();
+                    }
+                }
+                InvKind::Tx => {
+                    let now = Instant::now();
+                    let mut want = Vec::new();
+                    {
+                        let mut n = lock(&node.net);
+                        let c = lock(&node.chain);
+                        for id in ids {
+                            if want.len() >= MAX_INV_PER_MSG {
+                                break;
+                            }
+                            if c.mempool.contains_wtxid(&id)
+                                || c.rejects.contains(&id)
+                                || n.txs_in_flight.contains_key(&id)
+                            {
+                                continue;
+                            }
+                            if !self.txs.try_take(1.0, now) {
+                                break;
+                            }
+                            n.txs_in_flight.insert(id, self.key);
+                            want.push(id);
+                        }
+                    }
+                    for w in &want {
+                        self.remember_tx(*w);
+                    }
+                    if !want.is_empty() {
+                        send(&self.tx, Message::GetTxs(want));
+                    }
+                }
+            },
+            Message::GetBlocks(ids) => {
+                let store = lock(&node.chain).store().clone();
+                let mut missing = Vec::new();
+                for id in ids.into_iter().take(MAX_BLOCKS_PER_REQUEST) {
+                    match store.get_block(&id) {
+                        Some(b) => {
+                            if !send(&self.tx, Message::Block(Box::new(b))) {
+                                break;
+                            }
+                        }
+                        None => missing.push(id),
+                    }
+                }
+                if !missing.is_empty() {
+                    send(
+                        &self.tx,
+                        Message::NotFound {
+                            kind: InvKind::Block,
+                            ids: missing,
+                        },
+                    );
+                }
+            }
+            Message::Block(b) => {
+                let id = b.id();
+                let requested = {
+                    let mut n = lock(&node.net);
+                    match n.blocks_in_flight.get(&id) {
+                        Some((p, _)) if *p == self.key => {
+                            n.blocks_in_flight.remove(&id);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !requested {
+                    self.bad(Violation::Unrequested);
+                    return true;
+                }
+                match node.process_block(*b) {
+                    Ok(_) => self.useful(),
+                    Err(crate::chain::BlockReject::Mismatch)
+                    | Err(crate::chain::BlockReject::Invalid(_)) => {
+                        self.bad(Violation::InvalidBlock);
+                        return false;
+                    }
+                    Err(_) => {}
+                }
+                self.request_blocks();
+            }
+            Message::GetTxs(ids) => {
+                let found: Vec<Message> = {
+                    let c = lock(&node.chain);
+                    ids.iter()
+                        .take(MAX_INV_PER_MSG)
+                        .filter_map(|w| c.mempool.get_by_wtxid(w).cloned())
+                        .map(|t| Message::Tx(Box::new(t)))
+                        .collect()
+                };
+                for m in found {
+                    if !send(&self.tx, m) {
+                        break;
+                    }
+                }
+            }
+            Message::Tx(t) => {
+                let w = t.wtxid();
+                let requested = {
+                    let mut n = lock(&node.net);
+                    match n.txs_in_flight.get(&w) {
+                        Some(p) if *p == self.key => {
+                            n.txs_in_flight.remove(&w);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !requested {
+                    self.bad(Violation::Unrequested);
+                    return true;
+                }
+                self.remember_tx(w);
+                match node.submit_tx(*t, Some(self.key)) {
+                    Ok(_) => self.useful(),
+                    Err(crate::chain::AdmitError::Invalid(_)) => self.bad(Violation::InvalidTx),
+                    Err(_) => {}
+                }
+            }
+            Message::NotFound { kind, ids } => {
+                let mut n = lock(&node.net);
+                for id in ids {
+                    match kind {
+                        InvKind::Block => {
+                            if n.blocks_in_flight
+                                .get(&id)
+                                .is_some_and(|(p, _)| *p == self.key)
+                            {
+                                n.blocks_in_flight.remove(&id);
+                            }
+                        }
+                        InvKind::Tx => {
+                            if n.txs_in_flight.get(&id) == Some(&self.key) {
+                                n.txs_in_flight.remove(&id);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::Ping(x) => {
+                send(&self.tx, Message::Pong(x));
+            }
+            Message::Pong(_) => {}
+            Message::GetAddr => {
+                if self.got_addr {
+                    return true; // once per connection
+                }
+                self.got_addr = true;
+                let a = lock(&node.net).addrman.sample(1_000);
+                send(&self.tx, Message::Addr(a));
+            }
+            Message::Addr(list) => {
+                if !self.addr_bucket.try_take(1.0, Instant::now()) {
+                    self.bad(Violation::RateLimited);
+                    return true;
+                }
+                let list: Vec<PeerAddr> = list
+                    .into_iter()
+                    .filter(|a| a.0.port() != 0 && !a.0.ip().is_unspecified())
+                    .collect();
+                lock(&node.net).addrman.add(&list, &self.addr);
+            }
+        }
+        let _ = unix_now;
+        true
+    }
+}

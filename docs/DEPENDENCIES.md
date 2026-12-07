@@ -9,7 +9,7 @@
 | `ruint` =1.21.1 | bbc-types, bbc-consensus | MIT | 256/512-bit integers (alloy/reth ecosystem); only checked/explicit wrapping ops used; ≥1.20 required (RUSTSEC-2026-0220 `checked_shl` flags; ASERT no longer relies on it) |
 | `zeroize` 1.8 | bbc-crypto | MIT/Apache-2.0 | Wipes secret seeds and derived keys |
 | `subtle` 2.6 | bbc-crypto | BSD-3-Clause | Constant-time seed comparison |
-| `getrandom` 0.4 (optional, `signing`) | bbc-crypto | MIT/Apache-2.0 | OS CSPRNG for keygen, hedged signing, keystore salt/nonce |
+| `getrandom` 0.4 (optional, `signing`) | bbc-crypto, bbc-node | MIT/Apache-2.0 | OS CSPRNG for keygen, hedged signing, keystore salt/nonce; in bbc-node only for the handshake hello nonce and the addrman bucket key (feature `sys_rng`) |
 | `argon2` =0.5.3 (optional, `keystore`) | bbc-crypto | MIT/Apache-2.0 | Argon2id password KDF for the wallet keystore |
 | `chacha20poly1305` =0.10.1 (optional, `keystore`) | bbc-crypto | MIT/Apache-2.0 | XChaCha20-Poly1305 AEAD for the wallet keystore |
 | `libcrux-ml-dsa` =0.0.12 (dev + fuzz only) | bbc-crypto tests, fuzz/ | Apache-2.0 | Differential ML-DSA oracle (portable backend). Post RUSTSEC-2026-0076/0077 (fixed 0.0.8) and 0125/0126 (AVX2, fixed 0.0.9). Pulls `hax-lib-macros` → `proc-macro-error2` (unmaintained, RUSTSEC-2026-0173, ignored with reason in `.cargo/audit.toml` and `deny.toml`; never in shipped binaries) |
@@ -23,12 +23,13 @@
 | `tokio` 1 | bbc-rpc, bbc-mcp, bbc-p2p, bbc-node | MIT | Async runtime |
 | `tower` 0.5 | bbc-rpc, bbc-mcp | MIT | Concurrency limit layer |
 | `futures-util` 0.3 | bbc-rpc | MIT/Apache-2.0 | SSE stream construction |
-| `serde` 1, `serde_json` 1 | bbc-rpc, bbc-mcp | MIT/Apache-2.0 | JSON (de)serialization; recursion limit 128 by default |
-| `hex` 0.4 | bbc-rpc | MIT/Apache-2.0 | Hex codec |
+| `serde` 1, `serde_json` 1 | bbc-rpc, bbc-mcp, bbc-node | MIT/Apache-2.0 | JSON (de)serialization; recursion limit 128 by default |
+| `hex` 0.4 | bbc-rpc, bbc-node | MIT/Apache-2.0 | Hex codec |
 | `quinn` =0.11.12 (+ `quinn-proto`, `quinn-udp`) | bbc-p2p | MIT/Apache-2.0 | QUIC transport (RFC 9000), the most used Rust QUIC stack. Features: `runtime-tokio`, `rustls-aws-lc-rs`, `log`. Connection migration disabled, 1 bidi stream, 0 uni streams, 8 MiB windows (bbc-p2p `transport_params`). `quinn-proto` lists `ring` only for wasm32-unknown targets; not built for our targets |
 | `rustls` =0.23.48 | bbc-p2p | MIT/Apache-2.0/ISC | TLS 1.3 (audited by Cure53 2020 and X41 2024 for the core). Only TLS 1.3, only the `X25519MLKEM768` group (draft-ietf-tls-ecdhe-mlkem); classical-only peers are refused (test `non_hybrid_groups_rejected`) |
 | `aws-lc-rs` 1.19 / `aws-lc-sys` 0.47 | via rustls, quinn, rcgen | ISC/Apache-2.0 (+ OpenSSL-derived code under ISC/Apache terms) | The only rustls provider with the ML-KEM-768 hybrid; AWS-LC ML-KEM is FIPS 140-3 validated. **C library** (built from source with the system C compiler, no cmake); the one non-Rust crypto in the node, accepted per SPEC §3.4. Our own `forbid(unsafe_code)` still holds in all BBC crates |
 | `rcgen` =0.14.11 | bbc-p2p | MIT/Apache-2.0 | Ephemeral self-signed TLS cert per process (TLS keys carry no identity; identity is the ML-DSA proof over the TLS exporter). Pulls `yasna` (DER writer) and `time` |
+| `toml` 0.9 | bbc-node | MIT/Apache-2.0 | Node config file parser (toml-rs project, used by cargo). Features `parse`, `serde`, `std` only (no writer, no `preserve_order`); config structs use `deny_unknown_fields` and every limit is range-checked by `NodeConfig::validate`. Pulls `winnow` (parser), `serde_spanned`, `toml_datetime`, `toml_writer` (same project) |
 | `wasm-smith`, `wasm-encoder`, `wasmparser` =0.228.0, `arbitrary` 1 (fuzz only) | fuzz/wave1 | Apache-2.0 WITH LLVM-exception / MIT/Apache-2.0 | Structured wasm module generation for the VM fuzz target |
 
 Planned (each needs a review when added):

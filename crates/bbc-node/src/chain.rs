@@ -1,0 +1,853 @@
+//! Chain manager: header tree, active (executed) chain, state, mempool (T3/T8).
+//!
+//! * Headers first: every header goes through [`ChainManager::precheck_header`] (all cheap
+//!   consensus checks with [`DeferPow`], the checkpoint floor, the max reorg depth and the
+//!   [`PowGate`]), then full PoW off-lock ([`crate::powgate::HeaderVerifier`]), then
+//!   [`ChainManager::insert_verified`] ([`PreVerified`]).
+//! * Bodies are only accepted for known headers. A body that does not match its header's
+//!   `tx_root` blames the **peer**, not the header (the header may still be valid with
+//!   the right body). A body that matches but fails execution makes the header invalid:
+//!   its subtree is removed.
+//! * The active chain follows the most-work header chain whose bodies are all present and
+//!   valid. Reorgs restore a bounded snapshot and replay; depth is capped.
+//! * State is in memory (see [`crate::store`] for the persistence plan).
+
+use crate::config::Limits;
+use crate::powgate::{Decision, DeferPow, PowGate, PreVerified, Refusal};
+use crate::store::ChainStore;
+use bbc_consensus::chain::{ChainError, ChainIndex, InsertOutcome};
+use bbc_consensus::coinbase::COINBASE_DUST_FLOOR;
+use bbc_consensus::validate::median_time_past;
+use bbc_consensus::{block_reward, try_next_base_fee, try_next_target};
+use bbc_mempool::{Mempool, PoolError, PoolLimits, RejectCache};
+use bbc_pow::PowAlgorithm;
+use bbc_runtime::block::{check_header_commitments, load_pool};
+use bbc_runtime::genesis::apply_genesis;
+use bbc_runtime::{BlockEnv, Receipt, TxError, apply_block, apply_tx};
+use bbc_state::{Journaled, MemoryState, StateView, StateWrite};
+use bbc_types::block::{CoinbaseOutput, tx_root_leaves};
+use bbc_types::encode::Canonical;
+use bbc_types::params::ChainParams;
+use bbc_types::{Address, Block, BlockHeader, Hash32, SignedTx};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Max bodies of one activation attempt (bounds work per call; the rest follows).
+const MAX_CONNECT_PER_CALL: usize = 512;
+/// Invalid block ids remembered.
+const MAX_INVALID: usize = 10_000;
+
+/// Genesis header for `params` with `state` already initialised by [`apply_genesis`].
+pub fn genesis_header(params: &ChainParams, timestamp: u64, state: &MemoryState) -> BlockHeader {
+    let mut h = BlockHeader {
+        version: bbc_types::header::HEADER_VERSION,
+        chain_id: params.chain_id,
+        height: 0,
+        prev_id: Hash32::ZERO,
+        timestamp,
+        tx_root: Hash32::ZERO,
+        state_root: state.state_root(),
+        receipts_root: bbc_crypto::hash::merkle_root(&[]),
+        target: params.pow_limit,
+        base_fee: params.min_base_fee,
+        gas_used: 0,
+        gas_limit: params.block_gas_limit,
+        nonce: 0,
+        mix_hash: Hash32::ZERO,
+    };
+    h.tx_root = bbc_crypto::hash::merkle_root(&tx_root_leaves(params.chain_id, 0, &[], &[]));
+    h
+}
+
+/// Why a header was not accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeaderReject {
+    /// Parent unknown (ask the peer for headers).
+    UnknownParent,
+    /// Consensus-invalid (provable; ban).
+    Invalid(String),
+    /// Fork point deeper than `max_reorg_depth` below the best tip.
+    TooDeep,
+    /// Fork point below the checkpoint floor, or wrong id at the checkpoint height.
+    Checkpoint,
+    /// The PoW gate refused (no score: it may be honest, but we will not pay for it now).
+    Gate(Refusal),
+    /// Previously found invalid (or descends from one).
+    KnownInvalid,
+}
+
+impl HeaderReject {
+    /// Whether this proves the sender misbehaved.
+    pub fn provable(&self) -> bool {
+        matches!(
+            self,
+            HeaderReject::Invalid(_) | HeaderReject::Checkpoint | HeaderReject::KnownInvalid
+        )
+    }
+}
+
+/// Result of a precheck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderPlan {
+    /// Already stored.
+    Known,
+    /// Verify PoW, then [`ChainManager::insert_verified`].
+    Verify(Decision),
+}
+
+/// Why a body was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockReject {
+    /// Header not stored (send headers first).
+    UnknownHeader,
+    /// Body does not match the header (`tx_root`) or exceeds size caps: the sender lied.
+    Mismatch,
+    /// Body matches the header but is consensus-invalid: header subtree removed.
+    Invalid(String),
+    /// Storage failure.
+    Store,
+}
+
+/// Where an included transaction lives.
+#[derive(Clone, Debug)]
+pub struct TxLoc {
+    /// Block id.
+    pub block: Hash32,
+    /// Height.
+    pub height: u64,
+    /// Receipt.
+    pub receipt: Receipt,
+    /// Canonical bytes.
+    pub raw: Vec<u8>,
+}
+
+/// Change of the active tip.
+#[derive(Clone, Debug, Default)]
+pub struct Activation {
+    /// Blocks connected, oldest first.
+    pub connected: Vec<Hash32>,
+    /// Blocks disconnected, tip first.
+    pub disconnected: Vec<Hash32>,
+    /// Blocks found invalid (subtrees removed).
+    pub invalid: Vec<Hash32>,
+}
+
+/// Admission failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdmitError {
+    /// Already pending or known bad.
+    Known,
+    /// Pool policy refused it.
+    Pool(PoolError),
+    /// Invalid against head state.
+    Invalid(TxError),
+}
+
+/// A block template for mining.
+#[derive(Clone, Debug)]
+pub struct Template {
+    /// The block (nonce/mix zero).
+    pub block: Block,
+    /// `tx_root` leaves.
+    pub leaves: Vec<Hash32>,
+}
+
+/// The chain manager.
+pub struct ChainManager {
+    params: ChainParams,
+    genesis: BlockHeader,
+    genesis_id: Hash32,
+    genesis_state: MemoryState,
+    index: ChainIndex,
+    store: Arc<dyn ChainStore>,
+    limits: Limits,
+    checkpoint: Option<(u64, Hash32)>,
+    pow: Arc<dyn PowAlgorithm>,
+    /// Active chain ids by height (`active[0]` = genesis).
+    active: Vec<Hash32>,
+    state: MemoryState,
+    snapshots: BTreeMap<u64, (Hash32, MemoryState)>,
+    invalid: BTreeSet<Hash32>,
+    txs: HashMap<Hash32, TxLoc>,
+    /// Mempool (wtxid-keyed).
+    pub mempool: Mempool,
+    /// Recently rejected wtxids (never witness failures).
+    pub rejects: RejectCache,
+}
+
+fn tx_error_is_permanent(e: &TxError) -> bool {
+    matches!(
+        e,
+        TxError::TooLarge
+            | TxError::WrongChain
+            | TxError::Expired
+            | TxError::GasLimitTooLow
+            | TxError::Overflow
+            | TxError::Unsupported
+            | TxError::ReservedAddress
+    )
+}
+
+impl ChainManager {
+    /// New chain at genesis (allocations regtest-only, enforced by config).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        params: ChainParams,
+        genesis_timestamp: u64,
+        allocations: &[(Address, u128)],
+        store: Arc<dyn ChainStore>,
+        limits: Limits,
+        checkpoint: Option<(u64, Hash32)>,
+        pow: Arc<dyn PowAlgorithm>,
+    ) -> Result<ChainManager, String> {
+        let mut gstate = MemoryState::default();
+        apply_genesis(&mut gstate, &params, allocations).map_err(|e| e.to_string())?;
+        let genesis = genesis_header(&params, genesis_timestamp, &gstate);
+        let genesis_id = genesis.id();
+        let index = ChainIndex::new(params.clone(), genesis.clone()).map_err(|e| e.to_string())?;
+        let mempool = Mempool::new(PoolLimits {
+            max_txs: limits.mempool_txs,
+            max_bytes: limits.mempool_bytes,
+            max_per_sender: limits.mempool_per_sender,
+        });
+        let rejects = RejectCache::new(limits.reject_cache);
+        Ok(ChainManager {
+            params,
+            genesis,
+            genesis_id,
+            state: gstate.clone(),
+            genesis_state: gstate,
+            index,
+            store,
+            limits,
+            checkpoint,
+            pow,
+            active: vec![genesis_id],
+            snapshots: BTreeMap::new(),
+            invalid: BTreeSet::new(),
+            txs: HashMap::new(),
+            mempool,
+            rejects,
+        })
+    }
+
+    /// Chain parameters.
+    pub fn params(&self) -> &ChainParams {
+        &self.params
+    }
+    /// Genesis id.
+    pub fn genesis_id(&self) -> Hash32 {
+        self.genesis_id
+    }
+    /// Genesis header.
+    pub fn genesis(&self) -> &BlockHeader {
+        &self.genesis
+    }
+    /// Header tree.
+    pub fn index(&self) -> &ChainIndex {
+        &self.index
+    }
+    /// Store.
+    pub fn store(&self) -> &Arc<dyn ChainStore> {
+        &self.store
+    }
+    /// Active tip id.
+    pub fn tip_id(&self) -> Hash32 {
+        self.active.last().copied().unwrap_or(self.genesis_id)
+    }
+    /// Active tip height.
+    pub fn tip_height(&self) -> u64 {
+        u64::try_from(self.active.len().saturating_sub(1)).unwrap_or(u64::MAX)
+    }
+    /// Active tip header.
+    pub fn tip_header(&self) -> BlockHeader {
+        self.index
+            .header(&self.tip_id())
+            .cloned()
+            .unwrap_or_else(|| self.genesis.clone())
+    }
+    /// Active chain id at a height.
+    pub fn active_at(&self, h: u64) -> Option<Hash32> {
+        self.active.get(usize::try_from(h).ok()?).copied()
+    }
+    /// State at the active tip.
+    pub fn state(&self) -> &MemoryState {
+        &self.state
+    }
+    /// Included-tx lookup.
+    pub fn tx(&self, txid: &Hash32) -> Option<&TxLoc> {
+        self.txs.get(txid)
+    }
+    /// Best header tip height.
+    pub fn header_tip_height(&self) -> u64 {
+        self.index.best_tip().map(|t| t.height).unwrap_or(0)
+    }
+    /// Snapshots held (bounded).
+    pub fn snapshot_count(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    // ------------------------------------------------------------------ headers
+
+    /// All checks short of the full PoW evaluation. `peer` keys the off-window budget.
+    pub fn precheck_header(
+        &self,
+        h: &BlockHeader,
+        now: u64,
+        gate: &PowGate,
+        peer: u64,
+    ) -> Result<HeaderPlan, HeaderReject> {
+        let id = h.id();
+        if self.index.contains(&id) {
+            return Ok(HeaderPlan::Known);
+        }
+        if self.invalid.contains(&id) || self.invalid.contains(&h.prev_id) {
+            return Err(HeaderReject::KnownInvalid);
+        }
+        if !self.index.contains(&h.prev_id) {
+            return Err(HeaderReject::UnknownParent);
+        }
+        // Checkpoint: the header at the checkpoint height must be the checkpoint.
+        if let Some((ch, cid)) = self.checkpoint
+            && h.height == ch
+            && id != cid
+        {
+            return Err(HeaderReject::Checkpoint);
+        }
+        // Fork depth and checkpoint floor, before any PoW work.
+        let tip_h = self.header_tip_height();
+        let depth = self.limits.max_reorg_depth;
+        let fp = self
+            .index
+            .fork_point(&h.prev_id, depth.saturating_add(1))
+            .ok_or(HeaderReject::TooDeep)?;
+        let fp_h = self
+            .index
+            .height_of(&fp)
+            .ok_or(HeaderReject::UnknownParent)?;
+        if tip_h.saturating_sub(fp_h) > depth {
+            return Err(HeaderReject::TooDeep);
+        }
+        // Once the best chain has passed the checkpoint, no fork may start below it.
+        if let Some((ch, _)) = self.checkpoint
+            && tip_h >= ch
+            && fp_h < ch
+        {
+            return Err(HeaderReject::Checkpoint);
+        }
+        // Cheap consensus checks (expected target and base fee from the parent first).
+        match self.index.check(h, now, &DeferPow(self.pow.as_ref())) {
+            Ok(()) => {}
+            Err(ChainError::UnknownParent) => return Err(HeaderReject::UnknownParent),
+            Err(e) => return Err(HeaderReject::Invalid(e.to_string())),
+        }
+        let d = gate.decide(peer, h.height, tip_h, Instant::now());
+        if let Decision::Refuse(r) = d {
+            return Err(HeaderReject::Gate(r));
+        }
+        Ok(HeaderPlan::Verify(d))
+    }
+
+    /// Insert a header whose PoW was verified. Re-runs the cheap checks (state may have
+    /// changed while unlocked). Pins the tip epoch window on every best-tip change.
+    pub fn insert_verified(
+        &mut self,
+        h: BlockHeader,
+        now: u64,
+        gate: &PowGate,
+    ) -> Result<InsertOutcome, HeaderReject> {
+        let id = h.id();
+        let pv = PreVerified {
+            inner: self.pow.as_ref(),
+            id,
+        };
+        let out = match self.index.insert(h, now, &pv) {
+            Ok(o) => o,
+            Err(ChainError::UnknownParent) => return Err(HeaderReject::UnknownParent),
+            Err(e) => return Err(HeaderReject::Invalid(e.to_string())),
+        };
+        if matches!(out, InsertOutcome::Extended | InsertOutcome::Reorg { .. }) {
+            gate.on_tip(self.header_tip_height());
+        }
+        let cap = self
+            .index
+            .best_tip()
+            .map(|t| t.height)
+            .and_then(|h| usize::try_from(h).ok())
+            .unwrap_or(0)
+            .saturating_add(1)
+            .saturating_add(self.limits.max_side_headers);
+        // Hysteresis: pruning scans the index, so run it once per `slack` excess headers
+        // (amortised O(index / slack) per header) and evict down to `cap` by least work.
+        let slack = (self.limits.max_side_headers / 4).max(16);
+        if self.index.len() > cap.saturating_add(slack) {
+            self.index.prune_side_leaves(cap);
+        }
+        Ok(out)
+    }
+
+    /// Ids on the best header chain above the active tip whose bodies are missing
+    /// (oldest first, at most `max`, skipping `exclude`).
+    pub fn missing_bodies(&self, max: usize, exclude: &dyn Fn(&Hash32) -> bool) -> Vec<Hash32> {
+        let mut out = Vec::new();
+        let start = self.fork_with_best().saturating_add(1);
+        let best = self.header_tip_height();
+        let mut h = start;
+        // Bounded scan: bodies are fetched roughly in order, so the gap is near the start.
+        let end = best.min(
+            start
+                .saturating_add(u64::try_from(max).unwrap_or(0))
+                .saturating_add(1_024),
+        );
+        while h <= end && out.len() < max {
+            if let Some(id) = self.index.best_at(h)
+                && !self.store.has_block(&id)
+                && !exclude(&id)
+            {
+                out.push(id);
+            }
+            h = h.saturating_add(1);
+        }
+        out
+    }
+
+    /// Height of the last block shared by the active chain and the best header chain.
+    fn fork_with_best(&self) -> u64 {
+        let mut h = self.tip_height();
+        loop {
+            if self.active_at(h).is_some() && self.active_at(h) == self.index.best_at(h) {
+                return h;
+            }
+            if h == 0 {
+                return 0;
+            }
+            h = h.saturating_sub(1);
+        }
+    }
+
+    // ------------------------------------------------------------------ bodies
+
+    /// Accept a body for a known header, then advance the active chain.
+    pub fn accept_block(&mut self, b: Block) -> Result<Activation, BlockReject> {
+        let id = b.id();
+        if self.invalid.contains(&id) {
+            return Err(BlockReject::Invalid("known invalid".into()));
+        }
+        if !self.index.contains(&id) {
+            return Err(BlockReject::UnknownHeader);
+        }
+        if b.to_canonical_bytes().len() > self.params.max_block_bytes
+            || b.computed_tx_root() != b.header.tx_root
+        {
+            return Err(BlockReject::Mismatch);
+        }
+        if !self.store.has_block(&id) {
+            self.store.put_block(&b).map_err(|_| BlockReject::Store)?;
+        }
+        let a = self.activate();
+        if a.invalid.contains(&id) {
+            return Err(BlockReject::Invalid("block failed execution".into()));
+        }
+        Ok(a)
+    }
+
+    fn mark_invalid(&mut self, id: &Hash32) {
+        for r in self.index.remove_subtree(id) {
+            let _ = self.store.remove_block(&r);
+            if self.invalid.len() >= MAX_INVALID
+                && let Some(first) = self.invalid.iter().next().copied()
+            {
+                self.invalid.remove(&first);
+            }
+            self.invalid.insert(r);
+        }
+        self.invalid.insert(*id);
+    }
+
+    /// Execute `b` on the current state (on success the state advances).
+    fn execute(&mut self, b: &Block) -> Result<Vec<Receipt>, String> {
+        let parent = self
+            .index
+            .header(&b.header.prev_id)
+            .cloned()
+            .ok_or("unknown parent")?;
+        let env =
+            BlockEnv::from_header(&self.params, self.genesis_id, &parent, &b.header, b.miner())
+                .map_err(|e| e.to_string())?;
+        let coinbase = b.coinbase_pairs();
+        let mut j = Journaled::new(&mut self.state);
+        let mark = j.checkpoint();
+        let out = match apply_block(&mut j, &self.params, &env, &coinbase, &b.txs) {
+            Ok(o) => o,
+            Err(e) => return Err(e.to_string()),
+        };
+        if let Err(e) = check_header_commitments(&out, &b.header) {
+            j.rollback(mark);
+            return Err(e.to_string());
+        }
+        Ok(out.receipts)
+    }
+
+    /// State after the active block at `height` (snapshot + replay of active blocks).
+    fn state_at(&self, height: u64) -> Option<MemoryState> {
+        let (mut h, mut st) = self
+            .snapshots
+            .range(..=height)
+            .rev()
+            .find(|(sh, (sid, _))| self.active_at(**sh) == Some(*sid))
+            .map(|(sh, (_, s))| (*sh, s.clone()))
+            .unwrap_or((0, self.genesis_state.clone()));
+        while h < height {
+            h = h.saturating_add(1);
+            let id = self.active_at(h)?;
+            let b = self.store.get_block(&id)?;
+            let parent = self.index.header(&b.header.prev_id)?.clone();
+            let env =
+                BlockEnv::from_header(&self.params, self.genesis_id, &parent, &b.header, b.miner())
+                    .ok()?;
+            apply_block(&mut st, &self.params, &env, &b.coinbase_pairs(), &b.txs).ok()?;
+        }
+        Some(st)
+    }
+
+    fn disconnect_to(&mut self, height: u64, act: &mut Activation, back: &mut Vec<SignedTx>) {
+        let Some(st) = self.state_at(height) else {
+            return;
+        };
+        while self.tip_height() > height {
+            let Some(id) = self.active.pop() else { break };
+            if let Some(b) = self.store.get_block(&id) {
+                for t in &b.txs {
+                    self.txs.remove(&t.body.txid());
+                }
+                back.extend(b.txs);
+            }
+            act.disconnected.push(id);
+        }
+        self.state = st;
+        self.snapshots.retain(|h, _| *h <= height);
+    }
+
+    fn after_connect(&mut self, b: &Block, receipts: Vec<Receipt>) {
+        let id = b.id();
+        let h = b.header.height;
+        for (t, r) in b.txs.iter().zip(receipts) {
+            let txid = t.body.txid();
+            self.mempool.remove(&txid);
+            self.txs.insert(
+                txid,
+                TxLoc {
+                    block: id,
+                    height: h,
+                    receipt: r,
+                    raw: t.to_canonical_bytes(),
+                },
+            );
+        }
+        let senders: BTreeSet<Address> = b.txs.iter().map(|t| t.body.sender).collect();
+        for s in senders {
+            let n = self.state.account(&s).nonce;
+            self.mempool.remove_stale(&s, n);
+        }
+        self.mempool.expire(h);
+        self.active.push(id);
+        let iv = self.limits.snapshot_interval.max(1);
+        if h.is_multiple_of(iv) {
+            self.snapshots.insert(h, (id, self.state.clone()));
+            let keep_from = h.saturating_sub(self.limits.max_reorg_depth.saturating_add(iv));
+            // Keep the newest snapshot at or below keep_from so replay stays short.
+            let floor = self
+                .snapshots
+                .range(..=keep_from)
+                .next_back()
+                .map(|(k, _)| *k);
+            self.snapshots
+                .retain(|k, _| *k > keep_from || Some(*k) == floor);
+        }
+    }
+
+    /// Move the active chain to the most-work header chain with all bodies present.
+    pub fn activate(&mut self) -> Activation {
+        let mut act = Activation::default();
+        let mut back = Vec::new();
+        for _round in 0..8 {
+            let fork = self.fork_with_best();
+            // Candidate: furthest best-chain block above the fork with contiguous bodies.
+            let best = self.header_tip_height();
+            let mut cand = fork;
+            while cand < best {
+                match self.index.best_at(cand.saturating_add(1)) {
+                    Some(id) if self.store.has_block(&id) => cand = cand.saturating_add(1),
+                    _ => break,
+                }
+            }
+            let cand_id = self.index.best_at(cand).unwrap_or(self.genesis_id);
+            let cand_work = self.index.work_of(&cand_id);
+            let tip_work = self.index.work_of(&self.tip_id());
+            let switch = match (cand_work, tip_work) {
+                (Some(c), Some(t)) => c > t,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !switch || cand <= fork {
+                break;
+            }
+            if self.tip_height() > fork {
+                self.disconnect_to(fork, &mut act, &mut back);
+                if self.tip_height() != fork {
+                    break; // replay failed: keep what we have
+                }
+            }
+            let mut h = fork;
+            let mut failed = false;
+            let mut n = 0usize;
+            while h < cand && n < MAX_CONNECT_PER_CALL {
+                h = h.saturating_add(1);
+                n = n.saturating_add(1);
+                let Some(id) = self.index.best_at(h) else {
+                    break;
+                };
+                let Some(b) = self.store.get_block(&id) else {
+                    break;
+                };
+                match self.execute(&b) {
+                    Ok(r) => {
+                        self.after_connect(&b, r);
+                        act.connected.push(id);
+                    }
+                    Err(_) => {
+                        self.mark_invalid(&id);
+                        act.invalid.push(id);
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !failed {
+                break;
+            }
+        }
+        if !act.connected.is_empty() || !act.disconnected.is_empty() {
+            let _ = self.store.put_tip(&self.tip_id());
+        }
+        // Re-admit transactions of disconnected blocks (best effort, bounded by the pool).
+        for t in back {
+            let _ = self.admit(t);
+        }
+        act
+    }
+
+    // ------------------------------------------------------------------ transactions
+
+    fn next_env(&self, timestamp: u64, miner: Address) -> Option<BlockEnv> {
+        bbc_runtime::block::next_env(&self.state, &self.params, self.genesis_id, timestamp, miner)
+            .ok()
+    }
+
+    /// Admit a transaction to the mempool: pool pre-checks, then a dry run against the
+    /// active state after the sender's pending lower-nonce txs. Returns the wtxid.
+    pub fn admit(&mut self, tx: SignedTx) -> Result<Hash32, AdmitError> {
+        let wtxid = tx.wtxid();
+        if self.rejects.contains(&wtxid) || self.mempool.contains_wtxid(&wtxid) {
+            return Err(AdmitError::Known);
+        }
+        if self.txs.contains_key(&tx.body.txid()) {
+            return Err(AdmitError::Known);
+        }
+        self.mempool.precheck(&tx).map_err(AdmitError::Pool)?;
+        let ts = self.tip_header().timestamp.saturating_add(1);
+        let env = self
+            .next_env(ts, Address([0; 32]))
+            .ok_or(AdmitError::Invalid(TxError::Internal))?;
+        let mut pending: Vec<SignedTx> = self
+            .mempool
+            .sender_txs(&tx.body.sender)
+            .into_iter()
+            .filter(|p| p.body.nonce < tx.body.nonce)
+            .cloned()
+            .collect();
+        pending.sort_by_key(|p| p.body.nonce);
+        let result = {
+            let mut j = Journaled::new(&mut self.state);
+            let mark = j.checkpoint();
+            for p in &pending {
+                let _ = apply_tx(&mut j, &env, p);
+            }
+            let r = apply_tx(&mut j, &env, &tx);
+            j.rollback(mark);
+            r
+        };
+        if let Err(e) = result {
+            // R27-M2: never cache witness failures (the same body may arrive with a good
+            // witness under a different wtxid, and a bad witness must not block it).
+            if tx_error_is_permanent(&e) {
+                self.rejects.insert(wtxid);
+            }
+            return Err(AdmitError::Invalid(e));
+        }
+        self.mempool
+            .insert_detailed(tx)
+            .map_err(AdmitError::Pool)
+            .map(|i| i.wtxid)
+    }
+
+    /// Dry-run `tx` on the active state (never mutates).
+    pub fn simulate(&mut self, tx: &SignedTx) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        let ts = self.tip_header().timestamp.saturating_add(1);
+        let env = self
+            .next_env(ts, Address([0; 32]))
+            .unwrap_or_else(|| BlockEnv {
+                chain_id: self.params.chain_id,
+                genesis_id: self.genesis_id,
+                height: self.tip_height().saturating_add(1),
+                timestamp: ts,
+                base_fee: self.params.min_base_fee,
+                miner: Address([0; 32]),
+                vault_warmup_blocks: self.params.vault_warmup_blocks,
+                vault_unbonding_blocks: self.params.vault_unbonding_blocks,
+            });
+        let needed = bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0);
+        let mut j = Journaled::new(&mut self.state);
+        let mark = j.checkpoint();
+        let r = apply_tx(&mut j, &env, tx);
+        j.rollback(mark);
+        (env, r, needed)
+    }
+
+    // ------------------------------------------------------------------ mining
+
+    /// Build a template on the active tip paying everything to `payout`.
+    pub fn template(&mut self, payout: Address, now: u64) -> Result<Template, String> {
+        if bbc_consensus::is_reserved_address(&payout) {
+            return Err("reserved payout".into());
+        }
+        let parent = self.tip_header();
+        let pid = parent.id();
+        let recent = self.index.recent_times(&pid).ok_or("no recent times")?;
+        let mtp = median_time_past(&recent).ok_or("mtp")?;
+        let timestamp = now.max(mtp.saturating_add(1)).max(parent.timestamp);
+        let target = try_next_target(
+            self.index.anchor(),
+            parent.height,
+            parent.timestamp,
+            self.params.target_block_time_secs,
+            self.params.asert_half_life_secs,
+            self.params.pow_limit,
+        )
+        .ok_or("target")?;
+        let base_fee =
+            try_next_base_fee(&self.params, parent.base_fee, parent.gas_used).ok_or("base fee")?;
+        let height = parent.height.saturating_add(1);
+        let env = BlockEnv {
+            chain_id: self.params.chain_id,
+            genesis_id: self.genesis_id,
+            height,
+            timestamp,
+            base_fee,
+            miner: payout,
+            vault_warmup_blocks: self.params.vault_warmup_blocks,
+            vault_unbonding_blocks: self.params.vault_unbonding_blocks,
+        };
+        let candidates = self.mempool.select(4_096);
+        let params = self.params.clone();
+        let mut j = Journaled::new(&mut self.state);
+        let mark = j.checkpoint();
+        // Pick txs that apply in order, within gas and size budgets.
+        let mut chosen = Vec::new();
+        let mut gas = 0u64;
+        let mut bytes = 0usize;
+        let mut tips = 0u128;
+        for t in candidates {
+            let len = t.to_canonical_bytes().len();
+            if t.body.gas_limit > params.block_gas_limit.saturating_sub(gas)
+                || bytes.saturating_add(len).saturating_add(64 * 1024) > params.max_block_bytes
+            {
+                continue;
+            }
+            if let Ok(r) = apply_tx(&mut j, &env, &t) {
+                gas = gas.saturating_add(r.gas_used);
+                bytes = bytes.saturating_add(len);
+                tips = tips.saturating_add(r.tip);
+                chosen.push(t);
+            }
+        }
+        j.rollback(mark);
+        let release = load_pool(&j)
+            .ok()
+            .and_then(|p| p.next_release(&params))
+            .unwrap_or(0);
+        let claim = block_reward(&params, height)
+            .saturating_add(release)
+            .saturating_add(tips);
+        if claim < COINBASE_DUST_FLOOR {
+            return Err("coinbase below dust floor".into());
+        }
+        let coinbase = vec![(payout, claim)];
+        let out = apply_block(&mut j, &params, &env, &coinbase, &chosen);
+        j.rollback(mark);
+        let out = out.map_err(|e| e.to_string())?;
+        let outputs = vec![CoinbaseOutput {
+            address: payout,
+            amount: claim,
+        }];
+        let leaves = tx_root_leaves(params.chain_id, height, &outputs, &chosen);
+        let header = BlockHeader {
+            version: bbc_types::header::HEADER_VERSION,
+            chain_id: params.chain_id,
+            height,
+            prev_id: pid,
+            timestamp,
+            tx_root: bbc_crypto::hash::merkle_root(&leaves),
+            state_root: out.state_root,
+            receipts_root: out.receipts_root,
+            target,
+            base_fee,
+            gas_used: out.gas_used,
+            gas_limit: params.block_gas_limit,
+            nonce: 0,
+            mix_hash: Hash32::ZERO,
+        };
+        Ok(Template {
+            block: Block {
+                header,
+                coinbase: outputs,
+                txs: chosen,
+            },
+            leaves,
+        })
+    }
+
+    /// Recover the active chain from the store (start-up): re-validates every header and
+    /// body. Returns the number of blocks restored.
+    pub fn recover(&mut self, gate: &PowGate, now: u64) -> usize {
+        let Some(tip) = self.store.tip() else {
+            return 0;
+        };
+        let mut chain = Vec::new();
+        let mut cur = tip;
+        while cur != self.genesis_id {
+            let Some(b) = self.store.get_block(&cur) else {
+                return 0;
+            };
+            cur = b.header.prev_id;
+            chain.push(b);
+            if chain.len() > 100_000_000 {
+                return 0;
+            }
+        }
+        chain.reverse();
+        let mut n = 0usize;
+        for b in chain {
+            if self.pow.verify(&b.header).is_err() {
+                break;
+            }
+            if self.insert_verified(b.header.clone(), now, gate).is_err() {
+                break;
+            }
+            let _ = self.accept_block(b);
+            n = n.saturating_add(1);
+        }
+        n
+    }
+}

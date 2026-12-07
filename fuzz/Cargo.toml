@@ -18,6 +18,8 @@ bbc-pow = { path = "../crates/bbc-pow" }
 bbc-state = { path = "../crates/bbc-state" }
 bbc-runtime = { path = "../crates/bbc-runtime" }
 bbc-mempool = { path = "../crates/bbc-mempool" }
+# Added by T3 (wave2-t3-node) for p2p_decode / p2p_handshake.
+bbc-p2p = { path = "../crates/bbc-p2p" }
 # Added by T1 (wave1-crypto-consensus) for verify_sig_differential.
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 # Added by wave1-vm-api for vm_gas_exact.
@@ -113,6 +115,21 @@ doc = false
 [[bin]]
 name = "settle_coinbase"
 path = "fuzz_targets/settle_coinbase.rs"
+test = false
+doc = false
+bench = false
+
+# Added by T3 (wave2-t3-node).
+[[bin]]
+name = "p2p_decode"
+path = "fuzz_targets/p2p_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p2p_handshake"
+path = "fuzz_targets/p2p_handshake.rs"
 test = false
 doc = false
 bench = false

@@ -145,7 +145,7 @@ impl core::fmt::Debug for NodeIdentity {
 }
 
 impl NodeIdentity {
-    /// Identity from a 32-byte seed (persisted by the node, mode 0600).
+    /// Identity from a 32-byte seed (the node takes it from config `node_key_seed`).
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         Self::from_keypair(MlDsa65Keypair::from_seed(seed))
     }

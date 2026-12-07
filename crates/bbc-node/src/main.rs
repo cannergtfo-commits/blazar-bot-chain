@@ -1,44 +1,69 @@
-//! `bbc-node`: Blazar Bot Chain full node (Phase-1 skeleton).
+//! `bbc-node`: Blazar Bot Chain full node.
 //!
-//! Track T8 assembles consensus + runtime + mempool + p2p + RPC here. Until then this
-//! binary only reports its build and the selected network's parameters. It refuses to
-//! start a mainnet node at all: there is no mainnet.
+//! `bbc-node [--config node.toml] [--network regtest|testnet]`. Refuses mainnet (there is
+//! no mainnet). Prints one JSON status line at start-up.
 
-use bbc_types::params::ChainParams;
+use bbc_node::{Node, NodeConfig};
+use std::sync::Arc;
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i.saturating_add(1)))
+        .cloned()
+}
+
+fn fail(msg: &str) -> ! {
+    eprintln!("error: {msg}");
+    std::process::exit(2);
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let network = args
-        .iter()
-        .position(|a| a == "--network")
-        .and_then(|i| args.get(i.saturating_add(1)))
-        .map(String::as_str)
-        .unwrap_or("regtest");
-    let params = match network {
-        "regtest" => ChainParams::regtest(),
-        "testnet" => ChainParams::testnet(),
-        "mainnet" => {
-            eprintln!("error: mainnet does not exist yet; refusing to start");
-            std::process::exit(2);
+    let mut cfg = match arg(&args, "--config") {
+        Some(p) => {
+            let s = std::fs::read_to_string(&p).unwrap_or_else(|_| fail("cannot read config"));
+            NodeConfig::from_toml(&s).unwrap_or_else(|e| fail(&e.to_string()))
         }
-        other => {
-            eprintln!("error: unknown network {other:?} (use regtest or testnet)");
-            std::process::exit(2);
-        }
+        None => NodeConfig::default(),
     };
-    let pow_ok = bbc_pow::verifier_for(&params).is_ok();
-    let pool = bbc_mempool::Mempool::new(bbc_mempool::PoolLimits::default());
-    println!(
-        "{{\"name\":\"bbc-node\",\"version\":\"{}\",\"network\":\"{network}\",\"chain_id\":{},\"ticker\":\"{}\",\"block_time_secs\":{},\"reward_h1\":\"{}\",\"pow\":\"{:?}\",\"pow_verifier\":{pow_ok},\"p2p_protocol\":{},\"rpc_methods\":{},\"tx_base_gas\":{},\"mempool_len\":{},\"status\":\"skeleton: not a working node yet\"}}",
-        env!("CARGO_PKG_VERSION"),
-        params.chain_id,
-        bbc_types::TICKER,
-        params.target_block_time_secs,
-        bbc_consensus::block_reward(&params, 1),
-        params.pow,
-        bbc_p2p::PROTOCOL_VERSION,
-        bbc_rpc::METHODS.len(),
-        bbc_runtime::gas::TX_BASE,
-        pool.len(),
-    );
+    if let Some(n) = arg(&args, "--network") {
+        if n == "mainnet" {
+            fail("mainnet does not exist yet; refusing to start");
+        }
+        cfg.network = n;
+    }
+    if let Err(e) = cfg.validate() {
+        fail(&e.to_string());
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|_| fail("cannot start runtime"));
+    rt.block_on(async move {
+        let node = Node::new(cfg.clone()).unwrap_or_else(|e| fail(&e.to_string()));
+        let (p2p, _ep) = bbc_node::net::start(node.clone()).unwrap_or_else(|e| fail(&e));
+        let (h, id) = node.tip();
+        println!(
+            "{{\"name\":\"bbc-node\",\"version\":\"{}\",\"network\":\"{}\",\"p2p\":\"{p2p}\",\"node_id\":\"{}\",\"height\":{h},\"tip\":\"{}\",\"p2p_protocol\":{}}}",
+            env!("CARGO_PKG_VERSION"),
+            cfg.network,
+            node.identity.id().to_hex(),
+            id.to_hex(),
+            bbc_p2p::PROTOCOL_VERSION,
+        );
+        if cfg.rpc {
+            let backend = Arc::new(bbc_node::rpc::NodeBackend::new(node.clone()));
+            let mut sc = bbc_rpc::server::ServerConfig {
+                bind: cfg.rpc_bind,
+                ..bbc_rpc::server::ServerConfig::default()
+            };
+            sc.api.allow_writes = cfg.rpc_allow_writes;
+            if let Err(e) = bbc_rpc::server::serve(backend, sc).await {
+                fail(&e.to_string());
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    });
 }
