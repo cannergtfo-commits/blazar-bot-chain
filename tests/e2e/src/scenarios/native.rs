@@ -182,8 +182,8 @@ pub fn native_and_sessions(c: &mut Ctx) -> Outcome {
         token_amount(&tri!(holdings(c, &a2)), &tok_hex) == 310,
         "w2 after session"
     );
-    // Refused before inclusion: over the token cap, an unscoped recipient, a plain BBC
-    // transfer, and a signature by the account key.
+    // Refused before inclusion: over the token cap, an unscoped token recipient, and a
+    // BBC transfer to an address that is not a `Recipient` (BBC to w2 would be in scope).
     let refused = [
         tri!(session_execute(c, w1, &key, &sid, &xfer(&b2, 41))),
         tri!(session_execute(c, w1, &key, &sid, &xfer(&b3, 1))),
@@ -193,7 +193,7 @@ pub fn native_and_sessions(c: &mut Ctx) -> Outcome {
             &key,
             &sid,
             &Action::Transfer {
-                to: b2,
+                to: b3,
                 amount: bbc_types::Amount(1)
             }
         )),
@@ -218,5 +218,5 @@ pub fn native_and_sessions(c: &mut Ctx) -> Outcome {
         c.rpc(0).try_send_raw(&hex_tx(&t)).is_err(),
         "revoked session accepted"
     );
-    Pass("tokens (create, transfer, failed over-balance), item mint, agent register, session key (scoped execute; over-cap, unscoped recipient, BBC transfer refused; revoke) — channels covered by runtime tests".into())
+    Pass("tokens (create, transfer, failed over-balance), item mint, agent register, session key (scoped execute; over-cap, unscoped token recipient, BBC to a non-recipient refused; revoke) — channels covered by runtime tests".into())
 }
