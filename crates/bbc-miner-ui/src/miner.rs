@@ -103,7 +103,19 @@ impl Inner {
     }
 }
 
-/// Environment allowed through to a miner / helper child after `env_clear`.
+/// Copy selected parent variables onto `cmd` after `env_clear`.
+fn keep_env(cmd: &mut Command, keys: &[&str]) {
+    for k in keys {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+}
+
+/// Environment allowed through to a miner child after `env_clear`.
+///
+/// Includes GPU/library paths (`LD_LIBRARY_PATH`, `CUDA_*`, …) that the miner
+/// needs. The `__wallet` helper uses the tighter [`apply_wallet_helper_env`].
 pub(crate) fn apply_child_env(cmd: &mut Command) {
     cmd.env_clear();
     const KEEP: &[&str] = &[
@@ -128,11 +140,7 @@ pub(crate) fn apply_child_env(cmd: &mut Command) {
         "NUMBER_OF_PROCESSORS",
         "PROCESSOR_ARCHITECTURE",
     ];
-    for k in KEEP {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
+    keep_env(cmd, KEEP);
     for (k, v) in std::env::vars_os() {
         let name = k.to_string_lossy();
         if name.starts_with("BBC_")
@@ -145,6 +153,32 @@ pub(crate) fn apply_child_env(cmd: &mut Command) {
             cmd.env(k, v);
         }
     }
+}
+
+/// Tighter environment for the short-lived `__wallet` helper (MU2-c).
+///
+/// The helper briefly holds the seed, so it does not inherit `LD_LIBRARY_PATH`,
+/// `DYLD_LIBRARY_PATH`, `XDG_*`, or GPU variables. Linux: `PATH`, `HOME`,
+/// `TMPDIR`. Windows: those plus `SystemRoot`, `USERPROFILE`, `TEMP`/`TMP`,
+/// `Path`, `PATHEXT`, and `ComSpec`.
+pub(crate) fn apply_wallet_helper_env(cmd: &mut Command) {
+    cmd.env_clear();
+    const KEEP: &[&str] = &[
+        "PATH",
+        "Path",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SystemRoot",
+        "windir",
+        "WINDIR",
+        "USERPROFILE",
+        "ComSpec",
+        "COMSPEC",
+        "PATHEXT",
+    ];
+    keep_env(cmd, KEEP);
 }
 
 impl Supervisor {

@@ -117,16 +117,28 @@ features) next to the GPU crates.
   (`127.0.0.1:<port>` or `localhost:<port>`; blocks DNS rebinding) and every API call needs
   a one-time launch nonce (128 bits, ~60 s, single use, in the URL fragment) exchanged
   for a 256-bit session key in a header (constant-time check; the session key is never
-  printed or put on a command line). POSTs also need
+  printed or put on a command line). The nonce itself is in the URL the program prints
+  and on the `xdg-open` / `rundll32` command line until the page redeems it (usually
+  well under a second, at most 60 s). On a shared host, another local user who can
+  read that command line *before* redeem could steal the session. After redeem or
+  expiry those copies are useless, and a nonce is never reminted without restarting the
+  app. POSTs also need
   `Content-Type: application/json` (so browsers must preflight, which is never granted), a
   matching `Origin` and `Sec-Fetch-Site: same-origin` when sent. A strict
-  Content-Security-Policy blocks inline script and every remote resource.
+  Content-Security-Policy blocks inline script and every remote resource. Connections
+  use a 10 second header-read timeout and a 16 KiB HTTP/1 header buffer so a slow
+  local client cannot hold the parser open.
 * **No wallet or signing API.** The API can create a wallet (the key goes into the
   encrypted file and is not returned) and choose an address. There is no endpoint that
   exports a key, signs, spends or reads files. The password is sent only in the create
   request, then piped to a short-lived helper on stdin and dropped; it is not stored or
-  logged. Brief copies can still exist in memory until the request finishes (and possibly
-  in a crash dump), so treat the password as sensitive while the program is running.
+  logged. After create (success or refused) the Linux build also walks anonymous
+  process memory and overwrites leftover HTTP copies of the password. That wipe is
+  best-effort: Linux only, anonymous maps only, no change to dumpable/core limits, and
+  skipped if `/proc/self/mem` cannot be opened. Windows relies on `Zeroizing` (explicit
+  zero on drop) alone. Brief copies can still exist until the request finishes (and
+  possibly in a crash dump), so treat the password as sensitive while the program is
+  running.
 * **The miner never gets a key.** It runs as a child process of the same program with the
   public address only. If the app is closed or crashes, the child notices (its stdin
   closes) and exits.

@@ -1,4 +1,4 @@
-//! HoS adversarial tests for bbc-miner-ui @ 52efb92 (review MU-*). Defense-in-depth only:
+//! HoS adversarial tests for bbc-miner-ui (review MU-* / MU2-*). Defense-in-depth only:
 //! hostile *shapes* against the real binary and the public library API; no exploit payloads.
 //! Everything runs on loopback with throw-away data dirs and made-up passwords/keys.
 //!
@@ -206,6 +206,90 @@ impl Ui {
 }
 
 impl Drop for Ui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+/// Launch the UI binary and return the printed one-time nonce *without* redeeming it.
+struct FreshUi {
+    port: u16,
+    nonce: String,
+    url: String,
+    child: Child,
+    data: PathBuf,
+}
+
+impl FreshUi {
+    fn start(tag: &str) -> FreshUi {
+        let data = std::env::temp_dir().join(format!("bbc-adv-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let mut c = Command::new(EXE);
+        c.args(["--no-browser", "--port", "0", "--data-dir"])
+            .arg(&data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = c.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut url = None;
+        for l in lines.by_ref() {
+            let l = l.unwrap();
+            if l.starts_with("http://127.0.0.1:") {
+                url = Some(l);
+                break;
+            }
+        }
+        std::thread::spawn(move || for _ in lines.map_while(Result::ok) {});
+        let url = url.expect("URL line");
+        let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, frag) = rest.split_once("/#").unwrap();
+        let port: u16 = port.parse().unwrap();
+        let nonce = frag
+            .strip_prefix("n=")
+            .expect("launch URL must be /#n=<nonce>")
+            .to_string();
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            !url.contains("token") && url.contains("/#n="),
+            "launch URL must carry only the nonce, not the session token"
+        );
+        FreshUi {
+            port,
+            nonce,
+            url,
+            child,
+            data,
+        }
+    }
+
+    fn session_body(&self, nonce: &str) -> String {
+        json!({ "nonce": nonce }).to_string()
+    }
+
+    fn post_session(&self, nonce: &str, extra: &[(&str, &str)], host: Option<&str>) -> Resp {
+        raw(
+            self.port,
+            &req(
+                self.port,
+                "POST",
+                "/api/session",
+                &{
+                    let mut v = vec![("Content-Type", "application/json")];
+                    v.extend_from_slice(extra);
+                    v
+                },
+                host,
+                Some(&self.session_body(nonce)),
+            ),
+        )
+    }
+}
+
+impl Drop for FreshUi {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -1284,7 +1368,7 @@ mod linux {
         }
     }
 
-    fn wait_for<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    pub fn wait_for<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(secs) {
             if let Some(v) = f() {
@@ -1652,4 +1736,638 @@ fn miner_side_modules_of_the_app_have_no_key_paths() {
             assert_eq!(name, "wallet.rs", "{name} handles key material");
         }
     }
+}
+
+// ------------------------------------------------------------------ MU2: session nonce, helper, 429, env, app.js
+
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+
+fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in pairs {
+        h.insert(
+            axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    h
+}
+
+/// MU-a follow-up: `/api/session` skips only the session-token check. Host, Origin,
+/// Content-Type and Sec-Fetch-Site still apply, same as every other POST.
+#[test]
+fn session_exchange_still_enforces_host_origin_csrf() {
+    use bbc_miner_ui::server::check_request;
+    let port = 4321u16;
+    let tok = "a".repeat(64);
+    let ct = ("content-type", "application/json");
+    let host = ("host", "127.0.0.1:4321");
+    // Happy path: no token, Host + JSON is enough (Origin optional, as for other POSTs).
+    assert!(check_request(port, &tok, &Method::POST, "/api/session", &hm(&[host, ct])).is_ok());
+    // Host / Origin / CT / Fetch-Site still bind.
+    assert_eq!(
+        check_request(port, &tok, &Method::POST, "/api/session", &hm(&[ct])),
+        Err(StatusCode::FORBIDDEN),
+        "missing Host"
+    );
+    for bad_host in [
+        "evil.example:4321",
+        "127.0.0.1.nip.io:4321",
+        "127.0.0.1",
+        "127.0.0.1:80",
+        "[::1]:4321",
+        "0.0.0.0:4321",
+    ] {
+        assert_eq!(
+            check_request(
+                port,
+                &tok,
+                &Method::POST,
+                "/api/session",
+                &hm(&[("host", bad_host), ct])
+            ),
+            Err(StatusCode::FORBIDDEN),
+            "{bad_host}"
+        );
+    }
+    for o in [
+        "http://evil.example",
+        "null",
+        "http://127.0.0.1:9999",
+        "https://127.0.0.1:4321",
+        "http://127.0.0.1:4321.evil",
+        "http://127.0.0.1:4321@evil",
+    ] {
+        assert_eq!(
+            check_request(
+                port,
+                &tok,
+                &Method::POST,
+                "/api/session",
+                &hm(&[host, ct, ("origin", o)])
+            ),
+            Err(StatusCode::FORBIDDEN),
+            "{o}"
+        );
+    }
+    assert!(
+        check_request(
+            port,
+            &tok,
+            &Method::POST,
+            "/api/session",
+            &hm(&[host, ct, ("origin", "http://127.0.0.1:4321")])
+        )
+        .is_ok()
+    );
+    for ct_bad in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+        "application/jsonx",
+        "application/json-patch+json",
+        "",
+    ] {
+        let h = if ct_bad.is_empty() {
+            hm(&[host])
+        } else {
+            hm(&[host, ("content-type", ct_bad)])
+        };
+        assert_eq!(
+            check_request(port, &tok, &Method::POST, "/api/session", &h),
+            Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            "{ct_bad:?}"
+        );
+    }
+    assert_eq!(
+        check_request(
+            port,
+            &tok,
+            &Method::POST,
+            "/api/session",
+            &hm(&[host, ct, ("sec-fetch-site", "cross-site")])
+        ),
+        Err(StatusCode::FORBIDDEN)
+    );
+    assert_eq!(
+        check_request(
+            port,
+            &tok,
+            &Method::POST,
+            "/api/session",
+            &hm(&[host, ct, ("sec-fetch-site", "same-site")])
+        ),
+        Err(StatusCode::FORBIDDEN)
+    );
+    assert!(
+        check_request(
+            port,
+            &tok,
+            &Method::POST,
+            "/api/session",
+            &hm(&[host, ct, ("sec-fetch-site", "same-origin")])
+        )
+        .is_ok()
+    );
+    // GET /api/session is not the exchange (still needs the token).
+    assert_eq!(
+        check_request(port, &tok, &Method::GET, "/api/session", &hm(&[host])),
+        Err(StatusCode::UNAUTHORIZED)
+    );
+}
+
+/// No other path spelling skips the token check. Only exact `POST /api/session`.
+#[test]
+fn no_other_path_skips_the_session_token() {
+    use bbc_miner_ui::server::check_request;
+    let port = 4321u16;
+    let tok = "a".repeat(64);
+    let ct = ("content-type", "application/json");
+    let host = ("host", "127.0.0.1:4321");
+    let h = hm(&[host, ct]);
+    for path in [
+        "/api/session/",
+        "/api/session/x",
+        "/API/session",
+        "/api/Session",
+        "/api//session",
+        "//api/session",
+        "/api/session%2f",
+        "/api/session ",
+        "/api/session\t",
+        "/api/sessions",
+        "/api/session2",
+        "/api/seccion",
+        "/api/settings",
+        "/api/wallet/create",
+        "/api/state",
+        "/api/session/../session",
+        "/api/./session",
+    ] {
+        let r = check_request(port, &tok, &Method::POST, path, &h);
+        assert!(
+            r.is_err(),
+            "{path} skipped the token and was allowed: {r:?}"
+        );
+        // 401 = treated as an API path (token required). 405 = not under /api/
+        // (case / slash spelling), so POST is refused as a page. Never Ok.
+        assert!(
+            r == Err(StatusCode::UNAUTHORIZED)
+                || r == Err(StatusCode::METHOD_NOT_ALLOWED)
+                || r == Err(StatusCode::NOT_FOUND)
+                || r == Err(StatusCode::FORBIDDEN),
+            "{path} unexpected {r:?}"
+        );
+    }
+}
+
+/// 128-bit nonce, single-use under a race, exact compare (case / length / empty).
+/// After use, a second attempt cannot mint a new nonce (401, no token).
+#[test]
+fn launch_nonce_is_single_use_under_a_race_and_compares_exactly() {
+    let ui = FreshUi::start("nonce");
+    assert_eq!(ui.nonce.len(), 32, "128-bit hex");
+    // Wrong shapes never redeem.
+    let upper = ui.nonce.to_ascii_uppercase();
+    let extra = format!("{} ", ui.nonce);
+    let prefixed = format!("0x{}", ui.nonce);
+    let short = format!("{}00", &ui.nonce[..30]);
+    let zeros = "0".repeat(32);
+    for bad in [
+        "",
+        "00",
+        &ui.nonce[..31],
+        &short,
+        &upper,
+        &extra,
+        &prefixed,
+        &zeros,
+    ] {
+        let r = ui.post_session(bad, &[], None);
+        assert_eq!(
+            r.code,
+            401,
+            "accepted a bad nonce shape (len {})",
+            bad.len()
+        );
+        assert!(!r.body.contains("token"), "{}", r.body);
+    }
+    // Two concurrent POSTs with the real nonce: exactly one winner.
+    let port = ui.port;
+    let body = ui.session_body(&ui.nonce);
+    let body2 = body.clone();
+    let a = std::thread::spawn(move || {
+        raw(
+            port,
+            &req(
+                port,
+                "POST",
+                "/api/session",
+                &[("Content-Type", "application/json")],
+                None,
+                Some(&body),
+            ),
+        )
+    });
+    let b = std::thread::spawn(move || {
+        raw(
+            port,
+            &req(
+                port,
+                "POST",
+                "/api/session",
+                &[("Content-Type", "application/json")],
+                None,
+                Some(&body2),
+            ),
+        )
+    });
+    let ra = a.join().unwrap();
+    let rb = b.join().unwrap();
+    let codes = [ra.code, rb.code];
+    let wins = codes.iter().filter(|c| **c == 200).count();
+    let loses = codes.iter().filter(|c| **c == 401).count();
+    assert_eq!(
+        (wins, loses),
+        (1, 1),
+        "race codes={codes:?} bodies={} {}",
+        ra.body,
+        rb.body
+    );
+    let token = if ra.code == 200 { &ra.body } else { &rb.body };
+    assert!(token.contains("\"token\""), "{token}");
+    assert!(
+        !ui.url.contains(
+            serde_json::from_str::<Value>(token).unwrap()["token"]
+                .as_str()
+                .unwrap()
+        ),
+        "session token leaked into the launch URL"
+    );
+    // Used nonce cannot be reminted: third try still 401, no new token.
+    let r3 = ui.post_session(&ui.nonce, &[], None);
+    assert_eq!(r3.code, 401);
+    assert!(!r3.body.contains("token"), "{}", r3.body);
+}
+
+/// After 60 s the unused nonce expires; a later POST cannot mint a replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_launch_nonce_cannot_be_reminted() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use bbc_miner_ui::server::{App, new_nonce, new_token};
+    let data = std::env::temp_dir().join(format!("bbc-adv-expiry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let nonce = new_nonce().unwrap();
+    let token = new_token().unwrap();
+    let app = App::new(
+        9,
+        token.clone(),
+        nonce.clone(),
+        data.clone(),
+        PathBuf::from(EXE),
+    );
+    // Just after mint, a well-formed exchange works.
+    let mk = |n: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/session")
+            .header("host", "127.0.0.1:9")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "nonce": n }).to_string()))
+            .unwrap()
+    };
+    // Wait out the 60 s TTL (plus a small margin) *without* redeeming first.
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let resp = app.clone().handle(mk(&nonce)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "expired nonce must not redeem"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        !text.contains(&token),
+        "expired exchange returned the token"
+    );
+    // A second try still fails: nothing remints a nonce over the API.
+    let resp = app.handle(mk(&nonce)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// app.js: nonce is read from the fragment, stripped from location/history, sent only
+/// in the POST body (not the URL), never logged or written to storage.
+#[test]
+fn app_js_strips_the_nonce_and_does_not_log_or_store_it() {
+    let js = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app.js"))
+        .unwrap();
+    let hash_at = js.find("location.hash").expect("reads the fragment");
+    let strip_at = js
+        .find("history.replaceState(null, '', location.pathname)")
+        .expect("replaceState drops the fragment (and any query)");
+    assert!(
+        hash_at < strip_at,
+        "must snapshot the fragment before stripping it"
+    );
+    assert!(
+        js.contains("JSON.stringify({ nonce: launchNonce })")
+            || js.contains("JSON.stringify({nonce: launchNonce})"),
+        "nonce goes in the POST body"
+    );
+    let redeem = js.split("async function redeem").nth(1).expect("redeem");
+    let fetch = redeem.split("fetch(").nth(1).expect("fetch");
+    let url = fetch.split(',').next().unwrap();
+    assert!(
+        url.contains("'/api/session'") || url.contains("\"/api/session\""),
+        "session URL must be static, no nonce in the request-URI or query: {url}"
+    );
+    assert!(!url.contains("launchNonce") && !url.contains("hash") && !url.contains("+"));
+    for sink in [
+        "console.log",
+        "console.debug",
+        "console.info",
+        "console.warn",
+        "localStorage",
+        "sessionStorage",
+        "document.cookie",
+        "indexedDB",
+    ] {
+        assert!(!js.contains(sink), "app.js uses {sink}");
+    }
+    // The page never puts the nonce back into location / history / Referer.
+    assert!(!js.contains("location.hash =") && !js.contains("location.href"));
+    assert!(!js.contains("referrer") && !js.contains("Referer"));
+}
+
+/// Child env: LD_PRELOAD / LD_AUDIT / DYLD_INSERT_LIBRARIES are not in the allow-list;
+/// LD_LIBRARY_PATH and XDG_* are forwarded (documented risk: same as the parent).
+#[test]
+fn child_env_allow_list_excludes_preload_and_forwards_library_path() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/miner.rs"))
+        .unwrap();
+    let start = src.find("fn apply_child_env").expect("apply_child_env");
+    let fn_src = &src[start..];
+    let fn_src = &fn_src[..fn_src.find("\nimpl ").unwrap_or(fn_src.len().min(2500))];
+    assert!(fn_src.contains("env_clear()"));
+    for banned in [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_DYNAMIC_WEAK",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_FORCE_FLAT_NAMESPACE",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        assert!(
+            !fn_src.contains(banned),
+            "allow-list must not forward {banned}"
+        );
+    }
+    assert!(fn_src.contains("\"LD_LIBRARY_PATH\""));
+    assert!(fn_src.contains("\"DYLD_LIBRARY_PATH\""));
+    assert!(fn_src.contains("starts_with(\"XDG_\")"));
+    // Runtime: a dummy LD_LIBRARY_PATH on the UI is forwarded to the miner child;
+    // an unrelated sentinel is not. We do not set LD_PRELOAD on the UI (it would
+    // also load in the parent).
+    let ld = std::env::temp_dir().join(format!("bbc-adv-ld-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&ld);
+    let ui = Ui::start_env(
+        "ldpath",
+        &[
+            ("LD_LIBRARY_PATH", ld.to_str().unwrap()),
+            ("ADV_UNRELATED_SENTINEL", "ADV-SENTINEL-NOT-A-SECRET"),
+        ],
+    );
+    assert_eq!(
+        ui.post(
+            "/api/settings",
+            &json!({"network": "regtest", "node_url": "http://127.0.0.1:1/rpc"})
+        )
+        .code,
+        200
+    );
+    assert_eq!(
+        ui.post("/api/address", &json!({"address": rbbc()})).code,
+        200
+    );
+    assert_eq!(ui.post("/api/mine/start", &json!({})).code, 200);
+    let pid = ui.child.id();
+    let child = linux::wait_for(10, || linux::miner_children(pid).first().copied()).expect("child");
+    let env = String::from_utf8_lossy(&std::fs::read(format!("/proc/{child}/environ")).unwrap())
+        .into_owned();
+    assert!(
+        env.contains(&ld.display().to_string()),
+        "LD_LIBRARY_PATH was not forwarded"
+    );
+    assert!(
+        !env.contains("ADV-SENTINEL-NOT-A-SECRET"),
+        "unrelated env leaked into the child"
+    );
+    assert!(
+        !env.contains("LD_PRELOAD"),
+        "LD_PRELOAD appeared in the child"
+    );
+    let _ = std::fs::remove_dir_all(&ld);
+}
+
+/// MU-h: a second in-flight wallet create is 429, not a second 256 MiB Argon2.
+#[test]
+fn wallet_create_second_in_flight_is_429() {
+    let ui = Ui::start("w429");
+    assert_eq!(
+        ui.post("/api/settings", &json!({"network": "regtest"}))
+            .code,
+        200
+    );
+    // Distinct made-up passwords so a double-success would try two files.
+    let p1 = "adv-test-gate-ONE-NOT-A-REAL-SECRET-4411";
+    let p2 = "adv-test-gate-TWO-NOT-A-REAL-SECRET-4412";
+    let port = ui.port;
+    let t = ui.token.clone();
+    let start = std::sync::Barrier::new(2);
+    let go = |pw: &'static str, port: u16, t: String, start: std::sync::Arc<std::sync::Barrier>| {
+        std::thread::spawn(move || {
+            start.wait();
+            raw(
+                port,
+                &req(
+                    port,
+                    "POST",
+                    "/api/wallet/create",
+                    &[("X-BBC-Token", &t), ("Content-Type", "application/json")],
+                    None,
+                    Some(&json!({"password": pw, "confirm": pw, "saved": true}).to_string()),
+                ),
+            )
+        })
+    };
+    let b = std::sync::Arc::new(start);
+    let a = go(p1, port, t.clone(), b.clone());
+    let c = go(p2, port, t, b);
+    let ra = a.join().unwrap();
+    let rc = c.join().unwrap();
+    let codes = [ra.code, rc.code];
+    let ok = codes.iter().filter(|c| **c == 200).count();
+    let busy = codes.iter().filter(|c| **c == 429).count();
+    assert_eq!(
+        (ok, busy),
+        (1, 1),
+        "expected one 200 and one 429, got {codes:?} {} {}",
+        ra.body,
+        rc.body
+    );
+}
+
+/// The helper is `EXE __wallet create --data-dir … --network …`; password is on stdin
+/// only (never argv or environ). Seed never appears in the UI process (see desired_*).
+#[test]
+fn wallet_helper_password_is_on_stdin_not_argv_or_env() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server.rs"))
+        .unwrap();
+    let start = src.find("fn create_wallet_in_helper").expect("helper");
+    let fn_src = &src[start..];
+    let fn_src = &fn_src[..fn_src.find("\nfn run_miner_json").unwrap_or(2000)];
+    assert!(fn_src.contains("arg(\"__wallet\")"));
+    assert!(fn_src.contains("write_all(password.as_bytes())"));
+    assert!(fn_src.contains("apply_wallet_helper_env"));
+    assert!(!fn_src.contains("apply_child_env"));
+    // argv is only the fixed flags + data dir + network; password is not formatted in.
+    assert!(!fn_src.contains("arg(password"));
+    assert!(!fn_src.contains(".env(") && !fn_src.contains("cmd.env("));
+    let ui = Ui::start("helperargv");
+    assert_eq!(
+        ui.post("/api/settings", &json!({"network": "regtest"}))
+            .code,
+        200
+    );
+    let pid = ui.child.id();
+    let port = ui.port;
+    let t = ui.token.clone();
+    let pw = PASSWORD;
+    let h = std::thread::spawn(move || {
+        raw(
+            port,
+            &req(
+                port,
+                "POST",
+                "/api/wallet/create",
+                &[("X-BBC-Token", &t), ("Content-Type", "application/json")],
+                None,
+                Some(&json!({"password": pw, "confirm": pw, "saved": true}).to_string()),
+            ),
+        )
+    });
+    // Sample the helper while Argon2 (~1 s) is running.
+    let mut saw = 0usize;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        for e in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Some(c) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let stat = std::fs::read_to_string(format!("/proc/{c}/stat")).unwrap_or_default();
+            let Some(rest) = stat.rsplit_once(')').map(|x| x.1) else {
+                continue;
+            };
+            let ppid = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u32>().ok());
+            if ppid != Some(pid) {
+                continue;
+            }
+            let cmd = std::fs::read(format!("/proc/{c}/cmdline")).unwrap_or_default();
+            if cmd.split(|b| *b == 0).nth(1) != Some(b"__wallet") {
+                continue;
+            }
+            saw += 1;
+            let cmd_s = String::from_utf8_lossy(&cmd);
+            assert!(
+                !cmd.windows(PASSWORD.len())
+                    .any(|w| w == PASSWORD.as_bytes()),
+                "password appeared on the helper command line"
+            );
+            assert!(
+                cmd_s.contains("create")
+                    && cmd_s.contains("--data-dir")
+                    && cmd_s.contains("--network"),
+                "unexpected helper argv"
+            );
+            let env = std::fs::read(format!("/proc/{c}/environ")).unwrap_or_default();
+            assert!(
+                !env.windows(PASSWORD.len())
+                    .any(|w| w == PASSWORD.as_bytes()),
+                "password appeared in the helper environment"
+            );
+        }
+        if saw > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let r = h.join().unwrap();
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert!(
+        saw > 0,
+        "never observed the __wallet helper (timing); argv/env source checks still apply"
+    );
+}
+
+/// MU2-a: a refused create (mismatched confirm) must leave no leftover password
+/// copies in the UI process. `PasswordWipe` runs `wipe_needles` on every path
+/// after the password is deserialized.
+#[test]
+fn finding_failed_create_leaves_password_residue() {
+    let ui = Ui::start("failresid");
+    assert_eq!(
+        ui.post("/api/settings", &json!({"network": "regtest"}))
+            .code,
+        200
+    );
+    let pw = "adv-test-FAILPATH-NOT-A-REAL-SECRET-8801";
+    let r = ui.post(
+        "/api/wallet/create",
+        &json!({"password": pw, "confirm": "different-CONFIRM-NOT-A-SECRET-8802", "saved": true}),
+    );
+    assert_eq!(r.code, 400, "{}", r.body);
+    let n = linux::mem_count(ui.child.id(), pw.as_bytes()).expect("mem readable");
+    eprintln!("MU2-a: after a refused create (mismatched confirm): password copies={n}");
+    assert_eq!(n, 0, "leftover password copies after a refused create: {n}");
+}
+
+/// MU2-b / MU-m: accept loop uses hyper_util with a header-read timeout and a small buffer.
+#[test]
+fn serve_has_header_read_timeout() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server.rs"))
+        .unwrap();
+    assert!(
+        !src.contains("axum::serve("),
+        "axum::serve has no header-read timeout"
+    );
+    assert!(
+        !src.contains("TimeoutLayer"),
+        "TimeoutLayer starts only after headers"
+    );
+    assert!(src.contains("hyper_util::server::conn::auto::Builder"));
+    assert!(src.contains("header_read_timeout(HEADER_READ_TIMEOUT)"));
+    assert!(src.contains("max_buf_size(MAX_HEADER_BUF)"));
+}
+
+/// MU2-b: a 20 KiB header exceeds the 16 KiB buffer and must not be accepted.
+#[test]
+fn oversized_request_headers_are_rejected() {
+    let ui = Ui::start("bighead");
+    let big = "A".repeat(20_000);
+    let r = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Overflow: {big}\r\nConnection: close\r\n\r\n",
+        ui.port
+    );
+    let resp = raw(ui.port, r.as_bytes());
+    assert!(
+        resp.code == 0 || resp.code == 431 || resp.code >= 400,
+        "oversized headers were accepted: {}",
+        resp.code
+    );
 }

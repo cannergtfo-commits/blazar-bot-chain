@@ -10,10 +10,16 @@
 //!   Content-Type checked; no session token yet) and receives the 256-bit session token,
 //!   kept only in memory. Every other `/api/` call needs that token in `X-BBC-Token`
 //!   (constant-time compare, never in a cookie, never printed or put on a command line).
+//!   The nonce can still appear on the `xdg-open` / `rundll32` command line and in
+//!   console scrollback until the page redeems it (usually well under a second, at
+//!   most 60 s). On a shared host another local user who reads argv before redeem
+//!   could steal the session; after redeem or expiry those copies are dead, and a
+//!   nonce is never reminted without a restart.
 //!   POSTs additionally need `Content-Type: application/json` (forces a CORS preflight,
 //!   which this server never grants), a matching `Origin` when one is sent, and
 //!   `Sec-Fetch-Site: same-origin` when the browser sends it;
 //! * a strict CSP (no inline script, no remote anything), `no-store`, `nosniff`;
+//!   connections use a 10 s header-read timeout and a 16 KiB HTTP/1 header buffer;
 //! * no wallet, signing or file endpoints exist: the API can create a wallet (the key goes
 //!   to an encrypted file and is never returned) and pick an address, nothing else.
 //!
@@ -27,6 +33,9 @@ use crate::{VERSION, wallet};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use bbc_crypto::Network;
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -34,6 +43,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
+use tower::ServiceExt;
 use zeroize::Zeroizing;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -43,6 +53,10 @@ const FAVICON: &str = include_str!("../assets/favicon.svg");
 
 /// Largest request body.
 const MAX_BODY: usize = 16 * 1024;
+/// Slowloris: drop a client that has not finished its headers in this time.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// HTTP/1 header buffer cap (hyper's default is ~400 KiB; this app's headers are tiny).
+const MAX_HEADER_BUF: usize = 16 * 1024;
 /// The node is only polled while the page is open (it polls `/api/state` every second).
 const POLL_WHILE_SEEN: Duration = Duration::from_secs(20);
 
@@ -196,13 +210,53 @@ fn bad(msg: impl Into<String>) -> Reply {
 }
 
 /// Zero every occurrence of `needle` in this process's readable writable memory.
-/// Used after wallet create to wipe copies the HTTP stack leaves behind (it does
-/// not zero buffers on drop). Linux only; other OS rely on `Zeroizing` alone.
+/// Used after wallet create (success and refused paths) to wipe copies the HTTP
+/// stack leaves behind (it does not zero buffers on drop).
+///
+/// Best-effort and Linux-only: only anonymous maps are walked, the process
+/// dumpable/core limit is not changed, and the wipe is skipped if
+/// `/proc/self/mem` cannot be opened. Windows and other OS rely on
+/// [`Zeroizing`] (explicit zero on drop) alone.
 fn wipe_needles(needles: &[&[u8]]) {
     #[cfg(target_os = "linux")]
     wipe_needles_linux(needles);
     #[cfg(not(target_os = "linux"))]
     let _ = needles;
+}
+
+/// Runs [`wipe_needles`] on drop so early returns from [`App::create_wallet`]
+/// cannot skip the scrub once the password has been deserialized.
+struct PasswordWipe {
+    needles: Vec<Zeroizing<Vec<u8>>>,
+}
+
+impl PasswordWipe {
+    fn new(vals: [&str; 2]) -> Self {
+        let mut needles = Vec::new();
+        for v in vals {
+            if v.is_empty() {
+                continue;
+            }
+            if needles
+                .iter()
+                .any(|n: &Zeroizing<Vec<u8>>| n.as_slice() == v.as_bytes())
+            {
+                continue;
+            }
+            needles.push(Zeroizing::new(v.as_bytes().to_vec()));
+        }
+        Self { needles }
+    }
+}
+
+impl Drop for PasswordWipe {
+    fn drop(&mut self) {
+        let refs: Vec<&[u8]> = self.needles.iter().map(|n| n.as_slice()).collect();
+        wipe_needles(&refs);
+        for n in &mut self.needles {
+            n.fill(0);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -648,6 +702,9 @@ impl App {
         };
         let password = Zeroizing::new(req.password);
         let confirm = Zeroizing::new(req.confirm);
+        // MU2-a: scrub leftover HTTP copies on every path after deserialize
+        // (mismatch, policy failure, 409, 429), not only the helper path.
+        let _wipe = PasswordWipe::new([&password, &confirm]);
         if !req.saved {
             return bad(
                 "confirm that you will save a copy of the encrypted key file (there is no recovery)",
@@ -678,14 +735,9 @@ impl App {
         };
         let created = create_wallet_in_helper(&self.exe, &self.data, net, &password);
         drop(gate);
-        // Drop our copies, then overwrite leftover HTTP / JSON buffers in the heap.
-        let pw_bytes = password.as_bytes().to_vec();
         drop(password);
         drop(confirm);
-        wipe_needles(&[&pw_bytes]);
-        // Zero our scratch too (wipe_needles does not touch it if already dropped).
-        let mut pw_bytes = pw_bytes;
-        pw_bytes.fill(0);
+        drop(_wipe);
         match created {
             Ok(w) => {
                 self.sup.log(
@@ -805,7 +857,7 @@ fn create_wallet_in_helper(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    crate::miner::apply_child_env(&mut cmd);
+    crate::miner::apply_wallet_helper_env(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1019,11 +1071,36 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
         let a = handler.clone();
         async move { a.handle(req).await }
     });
-    let r = axum::serve(listener, router)
-        .await
-        .map_err(|e| e.to_string());
+    // axum::serve has no header-read timeout (a tower timeout layer starts only
+    // after headers are already read). Accept ourselves and serve each connection
+    // with hyper_util so slowloris clients are dropped (MU2-b / MU-m).
+    let r = accept_loop(listener, router).await;
     app.shutdown();
     r
+}
+
+/// Accept loop: 10 s header-read timeout and a 16 KiB HTTP/1 header buffer.
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+) -> Result<(), String> {
+    loop {
+        let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let router = router.clone();
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let router = router.clone();
+                async move { router.oneshot(req.map(Body::new)).await }
+            });
+            let mut b = Builder::new(TokioExecutor::new());
+            b.http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .max_buf_size(MAX_HEADER_BUF);
+            let _ = b.http1_only().serve_connection(io, svc).await;
+        });
+    }
 }
 
 #[cfg(test)]

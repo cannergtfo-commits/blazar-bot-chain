@@ -29,6 +29,9 @@ bbc-consensus.workspace = true
 bbc-types.workspace = true
 axum.workspace = true
 tokio.workspace = true
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server-auto"] }
+tower.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 getrandom.workspace = true
