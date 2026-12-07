@@ -80,7 +80,10 @@ fuzz_target!(|inp: In| {
         assert_eq!(canonical_ip(p("64:ff9b::198.51.100.7")), p("198.51.100.7"));
         assert_eq!(canonical_ip(p("::198.51.100.7")), p("198.51.100.7"));
         assert_eq!(canonical_ip(p("::ffff:198.51.100.7")), p("198.51.100.7"));
-        assert!(matches!(canonical_ip(p("64:ff9b::127.0.0.1")), IpAddr::V6(_)));
+        assert!(matches!(
+            canonical_ip(p("64:ff9b::127.0.0.1")),
+            IpAddr::V6(_)
+        ));
         assert!(matches!(canonical_ip(p("::10.1.2.3")), IpAddr::V6(_)));
         assert!(canonical_ip(p("::ffff:127.0.0.1")).is_loopback());
         assert_eq!(ip_key(p("2001:db8:1:2::1")), ip_key(p("2001:db8:1:2::9")));
@@ -129,24 +132,23 @@ fuzz_target!(|inp: In| {
                 let c = canonical_ip(ip);
                 if c.is_loopback() {
                     assert!(!net.bans.ip_banned(&ip, now) && !net.bans.ip_banned(&c, now));
-                    continue;
-                }
-                assert!(net.bans.ip_banned(&ip, now));
-                assert!(net.bans.ip_banned(&c, now));
-                if let IpAddr::V4(v) = c {
-                    assert!(net.bans.ip_banned(&IpAddr::V6(v.to_ipv6_mapped()), now));
-                }
-                // IPv6 bans cover every address that shares the /64 key (R4N-c).
-                // Some addresses in the same raw /64 canonicalize to IPv4 (compat /
-                // NAT64), so only assert when `ip_key` still matches.
-                if let IpAddr::V6(v) = c {
-                    let mut sib = v.octets();
-                    sib[15] ^= 0xff;
-                    let sib = IpAddr::V6(sib.into());
-                    if ip_key(sib) == ip_key(ip) {
-                        assert!(net.bans.ip_banned(&sib, now));
+                } else {
+                    assert!(net.bans.ip_banned(&ip, now));
+                    assert!(net.bans.ip_banned(&c, now));
+                    if let IpAddr::V4(v) = c {
+                        assert!(net.bans.ip_banned(&IpAddr::V6(v.to_ipv6_mapped()), now));
                     }
-                }
+                    // IPv6 bans cover every address that shares the /64 key (R4N-c).
+                    // Some addresses in the same raw /64 canonicalize to IPv4 (compat /
+                    // NAT64), so only assert when `ip_key` still matches.
+                    if let IpAddr::V6(v) = c {
+                        let mut sib = v.octets();
+                        sib[15] ^= 0xff;
+                        let sib = IpAddr::V6(sib.into());
+                        if ip_key(sib) == ip_key(ip) {
+                            assert!(net.bans.ip_banned(&sib, now));
+                        }
+                    }
                 }
             }
             Op::Free {
