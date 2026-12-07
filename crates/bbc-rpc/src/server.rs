@@ -694,6 +694,27 @@ fn rest_error(e: &RpcError) -> Response {
     json_response(http_status(e), &json!({ "error": e.to_json() }))
 }
 
+/// Review W3R5-a: charge one token on REST request-shape errors, matching
+/// JSON-RPC's parse-error charge, so a flood of 400/415s is still limited.
+/// Returns `None` if the charge succeeded (caller then returns the 400/415);
+/// `Some` is the 429 response when the bucket is empty.
+fn rest_charge_one(s: &AppState, peer: SocketAddr, headers: &HeaderMap) -> Option<Response> {
+    if let Err(retry) = s.charge(peer, headers, 1, false) {
+        let mut r = rest_error(&rate_limited(retry));
+        let (k, v) = retry_header(retry);
+        r.headers_mut().insert(k, v);
+        return Some(r);
+    }
+    None
+}
+
+fn rest_reject(s: &AppState, peer: SocketAddr, headers: &HeaderMap, e: RpcError) -> Response {
+    if let Some(r) = rest_charge_one(s, peer, headers) {
+        return r;
+    }
+    rest_error(&e)
+}
+
 async fn rest_handler(
     State(s): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -708,60 +729,80 @@ async fn rest_handler(
     };
     let m = route.method;
     let mining = crate::api::LOOPBACK_ONLY.contains(&m.name);
-    if let Err(retry) = s.charge(peer, &headers, m.cost, mining) {
-        let mut r = rest_error(&rate_limited(retry));
-        let (k, v) = retry_header(retry);
-        r.headers_mut().insert(k, v);
-        return r;
-    }
     let mut params: Map<String, Value> = route.path_params;
     if verb == HttpMethod::POST {
         if !query.is_empty() {
-            return rest_error(&RpcError::new(
-                errors::INVALID_REQUEST,
-                "POST parameters go in the JSON body",
-            ));
+            return rest_reject(
+                &s,
+                peer,
+                &headers,
+                RpcError::new(
+                    errors::INVALID_REQUEST,
+                    "POST parameters go in the JSON body",
+                ),
+            );
         }
         if !body.is_empty() {
             if !is_json(&headers) {
+                if let Some(r) = rest_charge_one(&s, peer, &headers) {
+                    return r;
+                }
                 return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
             }
             let Ok(Value::Object(b)) = serde_json::from_slice::<Value>(&body) else {
-                return rest_error(&RpcError::new(
-                    errors::INVALID_REQUEST,
-                    "body must be a JSON object",
-                ));
+                return rest_reject(
+                    &s,
+                    peer,
+                    &headers,
+                    RpcError::new(errors::INVALID_REQUEST, "body must be a JSON object"),
+                );
             };
             for (k, v) in b {
                 if params.insert(k, v).is_some() {
-                    return rest_error(&RpcError::new(
-                        errors::INVALID_PARAMS,
-                        "parameter given twice",
-                    ));
+                    return rest_reject(
+                        &s,
+                        peer,
+                        &headers,
+                        RpcError::new(errors::INVALID_PARAMS, "parameter given twice"),
+                    );
                 }
             }
         }
     } else {
         if !body.is_empty() {
-            return rest_error(&RpcError::new(errors::INVALID_REQUEST, "GET takes no body"));
+            return rest_reject(
+                &s,
+                peer,
+                &headers,
+                RpcError::new(errors::INVALID_REQUEST, "GET takes no body"),
+            );
         }
         for (k, v) in query {
             if params.insert(k, Value::String(v)).is_some() {
-                return rest_error(&RpcError::new(
-                    errors::INVALID_PARAMS,
-                    "parameter given twice",
-                ));
+                return rest_reject(
+                    &s,
+                    peer,
+                    &headers,
+                    RpcError::new(errors::INVALID_PARAMS, "parameter given twice"),
+                );
             }
         }
+    }
+    // Review W3R4-a: charge after the query/body is assembled so `call_cost` can
+    // see `tx` on `GET /v1/fees?tx=` (same 10-token weight as JSON-RPC `bbc_estimateFee`
+    // with a `tx`, and as `bbc_simulate`).
+    let params_val = Value::Object(params);
+    let cost = crate::api::call_cost(m.name, &params_val).unwrap_or(m.cost);
+    if let Err(retry) = s.charge(peer, &headers, cost, mining) {
+        let mut r = rest_error(&rate_limited(retry));
+        let (k, v) = retry_header(retry);
+        r.headers_mut().insert(k, v);
+        return r;
     }
     let caller = s.caller(peer, &headers);
     let api = s.api.clone();
     let name = m.name;
-    match blocking(s.timeout, move || {
-        api.call(name, &Value::Object(params), caller)
-    })
-    .await
-    {
+    match blocking(s.timeout, move || api.call(name, &params_val, caller)).await {
         Ok(Ok(v)) => json_response(StatusCode::OK, &v),
         Ok(Err(e)) | Err(e) => rest_error(&e),
     }

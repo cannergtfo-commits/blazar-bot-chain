@@ -152,6 +152,14 @@ pub struct FeeEstimate {
     /// W3R3-c). Don't sign a `max_storage_deposit` from an estimate that carries this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_deposit_error: Option<Rejection>,
+    /// Receipt status of the dry run when a `tx` was given (`success`, `failed`,
+    /// `reverted`, `storage_deposit_limit`, ...). `storage_deposit_needed` is
+    /// present when the dry run succeeded, or when a failed run still computed a
+    /// non-zero figure (typically `storage_deposit_limit`). A failed run with
+    /// needed `"0"` omits the field (review W3R4-b). Absent when no `tx` was
+    /// given, or when the dry run was refused before it ran (`storage_deposit_error`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     /// See [`fee_split_live`]: while `false` the split fields are a preview.
     pub fee_split_live: bool,
     /// Exact gas of a plain ML-DSA-65 transfer that carries the public key (the
@@ -195,6 +203,7 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         storage_deposit_per_byte: bbc_runtime::deposit::PER_BYTE.to_string(),
         storage_deposit_needed: None,
         storage_deposit_error: None,
+        status: None,
         fee_split_live: fee_split_live(params.network),
         transfer_gas_first_spend: transfer_gas(params, true),
         transfer_gas: transfer_gas(params, false),
