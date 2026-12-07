@@ -158,6 +158,10 @@ fn charge<S: StateWrite>(
         .balance
         .checked_sub(Amount(amount))
         .ok_or(VmError::InsufficientFunds)?;
+    // Immature coinbase outputs cannot pay storage deposits (SPEC §4.6).
+    if p.balance.0 < crate::maturity::locked_at(s, payer, crate::maturity::current_height(s)) {
+        return Err(VmError::InsufficientFunds);
+    }
     s.set_account(*payer, p);
     let mut c = s.account(contract);
     c.storage_deposit = c

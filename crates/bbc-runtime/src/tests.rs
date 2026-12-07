@@ -1633,3 +1633,226 @@ fn storage_deposit_needed_reports_uncapped_charge_without_mutating() {
         Err(TxError::BadNonce { .. })
     ));
 }
+
+// ------------------------------------------------------------------ coinbase maturity
+
+/// Mine an empty block at `h` paying the whole claim to `to`; returns the claim.
+fn mine_to(s: &mut MemoryState, p: &ChainParams, h: u64, to: Address) -> u128 {
+    let claim = max_claim(s, p, h, 0);
+    apply_block(s, p, &benv(h), &[(to, claim)], &[]).unwrap();
+    claim
+}
+
+fn genesis_with(allocs: &[(Address, u128)]) -> MemoryState {
+    let mut s = MemoryState::default();
+    apply_genesis(&mut s, &params(), allocs).unwrap();
+    s
+}
+
+#[test]
+fn coinbase_maturity_param_is_the_specs() {
+    assert_eq!(ChainParams::mainnet().coinbase_maturity, 120);
+    assert_eq!(ChainParams::regtest().coinbase_maturity, 10);
+    assert_eq!(params().coinbase_maturity, 10);
+}
+
+#[test]
+fn coinbase_is_locked_until_height_plus_maturity() {
+    let p = params();
+    let a = user(1);
+    let m = user(2);
+    let mut s = genesis(&[&a]);
+    let c = mine_to(&mut s, &p, 1, m.addr);
+    assert_eq!(bal(&s, &m.addr), c);
+    assert_eq!(maturity::locked_at(&s, &m.addr, 2), c);
+    let spend = tx(&m, 0, transfer(Address([9; 32]), 10u128.pow(18)), true);
+    for h in 2..=10u64 {
+        // Mempool view (dry run at the next height) and block validity agree.
+        let mut probe = s.clone();
+        assert_eq!(
+            apply_tx(&mut probe, &benv(h), &spend),
+            Err(TxError::ImmatureCoinbase {
+                locked: c,
+                spendable_from: 11
+            }),
+            "h={h}"
+        );
+        let mut probe = s.clone();
+        assert!(
+            matches!(
+                apply_block(&mut probe, &p, &benv(h), &[], std::slice::from_ref(&spend)),
+                Err(BlockError::Tx {
+                    index: 0,
+                    error: TxError::ImmatureCoinbase { .. }
+                })
+            ),
+            "a block spending an immature coinbase is invalid at h={h}"
+        );
+        mine_to(&mut s, &p, h, MINER);
+    }
+    // Block 11 = 1 + maturity: spendable, and the ledger is pruned.
+    let out = apply_block(&mut s, &p, &benv(11), &[], &[spend]).unwrap();
+    assert_eq!(out.receipts[0].status, TxStatus::Success);
+    assert_eq!(
+        s.storage(
+            &miner_pool_address(),
+            &[maturity::LEDGER_PREFIX, &m.addr.0].concat()
+        ),
+        None
+    );
+    let mut due = maturity::DUE_PREFIX.to_vec();
+    due.extend_from_slice(&11u64.to_be_bytes());
+    assert_eq!(s.storage(&miner_pool_address(), &due), None);
+}
+
+#[test]
+fn only_the_immature_part_of_a_balance_is_locked() {
+    let p = params();
+    let m = user(2);
+    let g = 10u128.pow(20);
+    let mut s = genesis_with(&[(m.addr, g)]);
+    let c1 = mine_to(&mut s, &p, 1, m.addr);
+    let c2 = mine_to(&mut s, &p, 2, m.addr);
+    // Spending the genesis part is fine (fee headroom: gas 300k x 150).
+    let fee_room = 300_000u128 * 150;
+    let ok = tx(&m, 0, transfer(Address([9; 32]), g - fee_room), true);
+    let mut probe = s.clone();
+    assert!(apply_tx(&mut probe, &benv(3), &ok).is_ok());
+    // Reaching into c1 waits for block 11, into c2 for block 12.
+    let into_c1 = tx(&m, 0, transfer(Address([9; 32]), g), true);
+    let mut probe = s.clone();
+    assert_eq!(
+        apply_tx(&mut probe, &benv(3), &into_c1),
+        Err(TxError::ImmatureCoinbase {
+            locked: c1 + c2,
+            spendable_from: 11
+        })
+    );
+    let into_c2 = tx(&m, 0, transfer(Address([9; 32]), g + c1), true);
+    let mut probe = s.clone();
+    assert_eq!(
+        apply_tx(&mut probe, &benv(3), &into_c2),
+        Err(TxError::ImmatureCoinbase {
+            locked: c1 + c2,
+            spendable_from: 12
+        })
+    );
+    // More than the whole balance is plain InsufficientFunds.
+    let too_much = tx(&m, 0, transfer(Address([9; 32]), g + c1 + c2), true);
+    let mut probe = s.clone();
+    assert_eq!(
+        apply_tx(&mut probe, &benv(3), &too_much),
+        Err(TxError::InsufficientFunds)
+    );
+    for h in 3..=10u64 {
+        mine_to(&mut s, &p, h, MINER);
+    }
+    assert_eq!(maturity::locked_at(&s, &m.addr, 11), c2);
+    let mut probe = s.clone();
+    assert!(apply_tx(&mut probe, &benv(11), &into_c1).is_ok());
+    let mut probe = s.clone();
+    assert!(matches!(
+        apply_tx(&mut probe, &benv(11), &into_c2),
+        Err(TxError::ImmatureCoinbase {
+            spendable_from: 12,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn immature_coinbase_cannot_be_staked() {
+    let p = params();
+    let m = user(2);
+    // Enough unlocked funds for the fee only.
+    let mut s = genesis_with(&[(m.addr, 10u128.pow(15))]);
+    let c = mine_to(&mut s, &p, 1, m.addr);
+    assert!(c > MIN_STAKE);
+    let t = tx(&m, 0, stake(MIN_STAKE), true);
+    let mut probe = s.clone();
+    let out = apply_block(&mut probe, &p, &benv(2), &[], std::slice::from_ref(&t)).unwrap();
+    assert_eq!(
+        out.receipts[0].status,
+        TxStatus::Failed(ExecFailure::Vault(VaultError::InsufficientFunds)),
+        "stake out of an immature coinbase fails on state (fee paid)"
+    );
+    assert_eq!(
+        load_position(&probe, &m.addr).unwrap_or_default(),
+        load_position(&s, &m.addr).unwrap_or_default()
+    );
+    for h in 2..=10u64 {
+        mine_to(&mut s, &p, h, MINER);
+    }
+    let out = apply_block(&mut s, &p, &benv(11), &[], &[t]).unwrap();
+    assert_eq!(out.receipts[0].status, TxStatus::Success);
+}
+
+#[test]
+fn immature_coinbase_cannot_leave_through_a_contract_value_or_deposit() {
+    let p = params();
+    let m = user(2);
+    let mut s = genesis_with(&[(m.addr, 10u128.pow(15))]);
+    mine_to(&mut s, &p, 1, m.addr);
+    // Deploying needs a storage deposit far above the unlocked 1e15: the deposit charge
+    // may not dip into the coinbase, so the deploy fails (fee paid, no contract).
+    let d = deploy_tx(&m, 0, probe_contract(), vec![], true);
+    let mut probe = s.clone();
+    let out = apply_block(&mut probe, &p, &benv(2), &[], &[d]).unwrap();
+    assert!(
+        matches!(out.receipts[0].status, TxStatus::Failed(_)),
+        "{:?}",
+        out.receipts[0].status
+    );
+    assert_eq!(out.receipts[0].storage_deposit_charged, 0);
+}
+
+#[test]
+fn maturity_ledger_is_consensus_state_and_follows_reorgs() {
+    let p = params();
+    let a = user(1);
+    let m = user(2);
+    let mut base = genesis(&[&a]);
+    for h in 1..=5u64 {
+        mine_to(&mut base, &p, h, MINER);
+    }
+    // Branch A: m mined block 6 (mature from 16). Branch B: m mined block 12 instead.
+    let mut a_br = base.clone();
+    mine_to(&mut a_br, &p, 6, m.addr);
+    for h in 7..=16u64 {
+        mine_to(&mut a_br, &p, h, MINER);
+    }
+    let spend = tx(&m, 0, transfer(Address([9; 32]), 10u128.pow(18)), true);
+    let mut probe = a_br.clone();
+    assert!(apply_tx(&mut probe, &benv(17), &spend).is_ok());
+    let mut b_br = base.clone();
+    for h in 6..=11u64 {
+        mine_to(&mut b_br, &p, h, MINER);
+    }
+    mine_to(&mut b_br, &p, 12, m.addr);
+    for h in 13..=16u64 {
+        mine_to(&mut b_br, &p, h, MINER);
+    }
+    let mut probe = b_br.clone();
+    assert!(matches!(
+        apply_tx(&mut probe, &benv(17), &spend),
+        Err(TxError::ImmatureCoinbase {
+            spendable_from: 22,
+            ..
+        })
+    ));
+    assert_ne!(a_br.state_root(), b_br.state_root());
+}
+
+#[test]
+fn zero_maturity_records_nothing() {
+    let mut p = params();
+    p.coinbase_maturity = 0;
+    let a = user(1);
+    let m = user(2);
+    let mut s = MemoryState::default();
+    apply_genesis(&mut s, &p, &[(a.addr, 10u128.pow(22))]).unwrap();
+    mine_to(&mut s, &p, 1, m.addr);
+    assert_eq!(maturity::locked_at(&s, &m.addr, 1), 0);
+    let spend = tx(&m, 0, transfer(Address([9; 32]), 10u128.pow(18)), true);
+    apply_block(&mut s, &p, &benv(2), &[], &[spend]).unwrap();
+}

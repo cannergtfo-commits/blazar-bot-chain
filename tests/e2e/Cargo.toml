@@ -1,0 +1,31 @@
+[package]
+name = "bbc-e2e"
+description = "Pre-launch end-to-end suite: a real multi-process regtest network driven only through public interfaces"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# Stand-alone workspace (like tests/adversarial) so the root Cargo.toml needs no edit.
+# Run through scripts/e2e.sh (builds the node, miner and MCP binaries first).
+[workspace]
+
+[[bin]]
+name = "bbc-e2e"
+path = "src/main.rs"
+
+[dependencies]
+# Wallet side only: key generation, keystore, tx building/signing (bbc-sdk), and the
+# spec reference functions the suite checks the live network against.
+bbc-crypto = { path = "../../crates/bbc-crypto", features = ["signing", "keystore"] }
+bbc-types = { path = "../../crates/bbc-types" }
+bbc-sdk = { path = "../../crates/bbc-sdk" }
+bbc-consensus = { path = "../../crates/bbc-consensus" }
+bbc-pow = { path = "../../crates/bbc-pow" }
+serde_json = "1"
+hex = "0.4"
+wat = "1"
+
+[profile.dev]
+opt-level = 2
+overflow-checks = true
