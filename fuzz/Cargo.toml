@@ -26,6 +26,7 @@ wat = "1"
 # Added by security review of wave2-t6-miner (f98e0a7) for miner_getwork / kernel_gen.
 bbc-miner = { path = "../crates/bbc-miner" }
 bbc-miner-gpu = { path = "../crates/bbc-miner-gpu" }
+bbc-gpu-ffi = { path = "../crates/bbc-gpu-ffi" }
 serde_json = "1"
 
 [[bin]]
@@ -124,5 +125,11 @@ doc = false
 [[bin]]
 name = "kernel_gen"
 path = "fuzz_targets/kernel_gen.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "launch_clamp"
+path = "fuzz_targets/launch_clamp.rs"
 test = false
 doc = false

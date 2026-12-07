@@ -67,6 +67,7 @@ dependencies = [
  "arbitrary",
  "bbc-consensus",
  "bbc-crypto",
+ "bbc-gpu-ffi",
  "bbc-mempool",
  "bbc-miner",
  "bbc-miner-gpu",
