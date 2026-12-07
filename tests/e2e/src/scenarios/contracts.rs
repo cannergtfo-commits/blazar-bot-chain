@@ -5,7 +5,7 @@
 
 use crate::chain::{BBC, Ctx, GWEI};
 use crate::client::{codes, u128_of};
-use crate::report::{NotImpl, Outcome, Pass};
+use crate::report::{Outcome, Pass};
 use crate::tri;
 use crate::wallet::{TxOpts, hex_tx};
 use crate::{ensure, scenarios::tx::reason};
@@ -403,9 +403,8 @@ pub fn game(c: &mut Ctx) -> Outcome {
     if rc["status"] == "success" {
         return Pass("game: join (once), step validation, 3 hits, defeat minted a trophy via native module 2".into());
     }
-    NotImpl(format!(
-        "game: join once, step validation and 3 attacks work; the defeating attack reverts ({}) because native module 2 (NFT/item MINT) is not implemented, so the kill is rolled back as designed",
-        rc["status"]
+    crate::report::Fail(format!(
+        "game: the defeating attack did not succeed ({rc}); it mints the trophy through native module 2"
     ))
 }
 
@@ -617,36 +616,101 @@ pub fn gas_and_malicious(c: &mut Ctx) -> Outcome {
 
 pub fn contract_reads(c: &mut Ctx) -> Outcome {
     let Some(tok) = c.kv.get("token").cloned() else {
-        return NotImpl("bbc_call: token not deployed".into());
+        return crate::report::Fail("bbc_call: token not deployed (C1 failed)".into());
     };
-    let w1 = c.kv_wallet("w1");
-    let a = tri!(Address::decode(&w1, Network::Regtest).map_err(|e| format!("{e:?}")));
-    let e = c.rpc(0).call_err(
-        "bbc_call",
-        serde_json::json!([tok, "balance_of", hex::encode(a.0)]),
-    );
-    match e {
-        Ok(r) if r.code == codes::UNAVAILABLE => NotImpl("bbc_call (contract read: balance_of, owner_of, player …) answers `unavailable` on the node backend (NODE.md Deferred: contract calls in the node RPC backend). Token/NFT state is verified indirectly through success/revert receipts.".into()),
-        Ok(r) => crate::report::Fail(format!("bbc_call error {r}")),
-        Err(_) => Pass("bbc_call answered".into()),
+    let r = c.rpc(0);
+    let read = |entry: &str, args: &[u8]| -> Result<serde_json::Value, String> {
+        r.call(
+            "bbc_call",
+            serde_json::json!({"address": tok, "entry": entry, "args": hex::encode(args)}),
+        )
+    };
+    let u128_out = |v: &serde_json::Value| -> Result<u128, String> {
+        if v["ok"] != true {
+            return Err(format!("bbc_call failed: {v}"));
+        }
+        let b = hex::decode(v["output"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+        let a: [u8; 16] = b.try_into().map_err(|_| format!("not a u128: {v}"))?;
+        Ok(u128::from_le_bytes(a))
+    };
+    let mut got = Vec::new();
+    for w in ["w1", "w3", "w4"] {
+        let i = tri!(c.wallet(w));
+        let a = c.wallets[i].addr;
+        got.push(tri!(u128_out(&tri!(read("balance_of", &a.0)))));
     }
+    // C1: w1 599_500 (1e6 - 400_000 - 500), w3 1_000_000 (minted), w4 400_500
+    ensure!(
+        got == [599_500, 1_000_000, 400_500],
+        "balance_of (w1, w3, w4) = {got:?}"
+    );
+    let supply = tri!(u128_out(&tri!(read("total_supply", &[]))));
+    ensure!(supply == 2_000_000, "total_supply {supply}");
+    let stranger = tri!(u128_out(&tri!(read("balance_of", &[0x5a; 32]))));
+    ensure!(stranger == 0, "stranger balance {stranger}");
+    let bad = tri!(read("balance_of", &[1, 2, 3]));
+    ensure!(bad["ok"] == false, "malformed args answered ok: {bad}");
+    // a read call never changes state
+    let again = tri!(u128_out(&tri!(read("total_supply", &[]))));
+    ensure!(again == supply, "total_supply moved {again}");
+    Pass(format!(
+        "bbc_call: balance_of(w1, w3, w4) = {got:?} matches the C1 history, total_supply {supply}, unknown holder 0, malformed args fail cleanly"
+    ))
 }
 
 pub fn receipt_events(c: &mut Ctx) -> Outcome {
-    // the token's transfers emit Transfer events; the node keeps no events in receipts
-    let mut seen = 0;
+    let Some(tok) = c.kv.get("token").cloned() else {
+        return crate::report::Fail("receipt events: token not deployed (C1 failed)".into());
+    };
     let (h, _) = tri!(c.rpc(0).tip());
-    for k in h.saturating_sub(40)..=h {
+    let mut seen = 0;
+    for k in h.saturating_sub(200)..=h {
         let b = tri!(c.rpc(0).block(k));
         for t in b["tx_ids"].as_array().cloned().unwrap_or_default() {
             let rc = tri!(c.rpc(0).receipt(t.as_str().unwrap_or("")));
             if rc["events"].as_array().is_some_and(|e| !e.is_empty()) {
+                ensure!(
+                    rc["events_available"] == true,
+                    "events without availability {rc}"
+                );
                 seen += 1;
             }
         }
     }
-    if seen > 0 {
-        return Pass(format!("{seen} receipts carry events"));
+    ensure!(seen > 0, "no receipt carries events in the last 200 blocks");
+    // getLogs for the token contract, paged with a cursor, agrees across nodes
+    let from = h.saturating_sub(999).max(1);
+    let mut logs: Vec<serde_json::Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..50 {
+        let mut q = serde_json::json!({"from_height": from, "to_height": h, "contract": tok});
+        if let Some(cur) = &cursor {
+            q["cursor"] = serde_json::Value::String(cur.clone());
+        }
+        let page = tri!(c.rpc(0).call("bbc_getLogs", q));
+        logs.extend(page["items"].as_array().cloned().unwrap_or_default());
+        match page["next_cursor"].as_str() {
+            Some(n) => cursor = Some(n.to_string()),
+            None => break,
+        }
     }
-    NotImpl("receipt events: the node stores no events (snapshot.rs `StoredReceipt` keeps status/gas/fees only; rpc.rs returns `events: []`), so Transfer/NftTransfer/Defeated events emitted by the example contracts are not queryable; /v1/events streams new heads only".into())
+    // C1: 2 transfers + transfer_from + mint, at least one event each (reverts emit none)
+    ensure!(logs.len() >= 4, "token logs {}", logs.len());
+    ensure!(
+        logs.iter().all(|l| l["contract"] == tok.as_str()),
+        "contract filter leaked other contracts"
+    );
+    let other = tri!(c.rpc(1).call(
+        "bbc_getLogs",
+        serde_json::json!({"from_height": from, "to_height": h, "contract": tok})
+    ));
+    let first = other["items"].as_array().cloned().unwrap_or_default();
+    ensure!(
+        first.iter().zip(logs.iter()).all(|(a, b)| a == b),
+        "node B logs differ from node A"
+    );
+    Pass(format!(
+        "{seen} receipts carry events; bbc_getLogs(contract = token) returned {} logs over {from}..={h} with cursor paging, identical on node B",
+        logs.len()
+    ))
 }
