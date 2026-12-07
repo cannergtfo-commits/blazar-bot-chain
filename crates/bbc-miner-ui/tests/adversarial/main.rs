@@ -2673,3 +2673,94 @@ fn wallet_create_429_leaves_no_password_residue() {
     eprintln!("MU3 residue 429: p1 copies={n1}, p2 copies={n2}");
     assert_eq!((n1, n2), (0, 0));
 }
+
+/// MU3-b: a client that sends full headers and then stalls the body gets a 408
+/// after the ~10 s body-read timeout.
+#[test]
+fn stalled_request_body_times_out() {
+    let ui = Ui::start("slowbody");
+    let mut s = TcpStream::connect(("127.0.0.1", ui.port)).unwrap();
+    let head = format!(
+        "POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-BBC-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
+        ui.port, ui.token
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let t0 = Instant::now();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let dt = t0.elapsed();
+    let text = String::from_utf8_lossy(&buf);
+    eprintln!(
+        "MU3-b body timeout after {dt:?}: {}",
+        text.lines().next().unwrap_or("")
+    );
+    assert!(
+        text.starts_with("HTTP/1.1 408"),
+        "expected 408, got {text:?}"
+    );
+    assert!(
+        dt >= Duration::from_secs(8) && dt <= Duration::from_secs(15),
+        "body timeout outside the ~10 s window: {dt:?}"
+    );
+}
+
+/// MU3-b: an oversized Content-Length is refused at once (413), not after the timeout.
+#[test]
+fn oversized_declared_body_is_refused_immediately() {
+    let ui = Ui::start("bigbody");
+    let mut s = TcpStream::connect(("127.0.0.1", ui.port)).unwrap();
+    let head = format!(
+        "POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-BBC-Token: {}\r\nContent-Type: application/json\r\nContent-Length: 10000000\r\n\r\n",
+        ui.port, ui.token
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let t0 = Instant::now();
+    let mut buf = [0u8; 256];
+    let n = s.read(&mut buf).unwrap_or(0);
+    let text = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        text.starts_with("HTTP/1.1 413"),
+        "expected 413, got {text:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "413 was not immediate"
+    );
+}
+
+/// MU3-b: the connection cap (32) evicts the oldest connections, and the API
+/// still answers with many idle connections open.
+#[test]
+fn connection_cap_evicts_oldest_and_keeps_serving() {
+    let ui = Ui::start("conncap");
+    let mut idle: Vec<TcpStream> = (0..40)
+        .filter_map(|_| TcpStream::connect(("127.0.0.1", ui.port)).ok())
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ui.get("/api/state").code, 200);
+    // The first connections should have been aborted (EOF / reset), not left open.
+    let mut closed = 0usize;
+    for s in idle.iter_mut().take(8) {
+        s.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut b = [0u8; 1];
+        match s.read(&mut b) {
+            Ok(0) => closed += 1,
+            Err(e)
+                if e.kind() != std::io::ErrorKind::WouldBlock
+                    && e.kind() != std::io::ErrorKind::TimedOut =>
+            {
+                closed += 1
+            }
+            _ => {}
+        }
+    }
+    eprintln!("MU3-b: oldest 8 connections closed by the cap: {closed}");
+    assert!(
+        closed >= 8,
+        "expected the oldest connections to be evicted, closed={closed}"
+    );
+    drop(idle);
+}
