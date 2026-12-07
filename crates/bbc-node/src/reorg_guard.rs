@@ -464,6 +464,13 @@ struct PersistAllow {
 /// Open `path` as a regular file without following symlinks (Unix: `O_NOFOLLOW`;
 /// Windows: open the reparse point and refuse it). Used for the operator persist
 /// file (RG2-1).
+///
+/// Unix also sets `O_NONBLOCK`, so a FIFO swapped in between the caller's `lstat` and
+/// this `open` (or into the write temp after `remove_file`) cannot block start-up
+/// (RG3-1): a read-only open of a FIFO returns at once, a write-only open returns
+/// `ENXIO` when no reader is attached, and the `fstat` below refuses anything that is
+/// not a regular file. `O_NONBLOCK` has no effect on reads or writes of a regular file,
+/// so it is left set (clearing it would need an `unsafe` `fcntl`).
 fn open_regular_nofollow(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     if write {
@@ -479,11 +486,12 @@ fn open_regular_nofollow(path: &Path, write: bool) -> std::io::Result<std::fs::F
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // libc O_NOFOLLOW: 0x20000 on Linux/Android, 0x100 on macOS/*BSD.
+        // libc O_NOFOLLOW | O_NONBLOCK: Linux/Android 0x20000 | 0x800,
+        // macOS/*BSD 0x100 | 0x4 (RG3-1: a FIFO swap must not block `open`).
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        opts.custom_flags(0x0002_0000);
+        opts.custom_flags(0x0002_0000 | 0x0800);
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        opts.custom_flags(0x0100);
+        opts.custom_flags(0x0100 | 0x0004);
     }
     #[cfg(windows)]
     {
@@ -534,7 +542,9 @@ fn not_a_usable_persist(meta: &std::fs::Metadata) -> Option<&'static str> {
 /// Read [`OPERATOR_FILE`], if present: regular file, no symlink follow, at most
 /// [`PERSIST_MAX_BYTES`]. `Ok(None)` if the path does not exist.
 ///
-/// `lstat` first so a FIFO or symlink is refused without blocking on `open`.
+/// `lstat` first so a pre-existing FIFO or symlink is refused without `open`; the
+/// `open` itself is `O_NOFOLLOW | O_NONBLOCK` and the opened fd is `fstat`ed, so a FIFO
+/// swapped in after the `lstat` is refused too, without blocking (RG3-1).
 pub fn read_persist_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -797,6 +807,43 @@ mod tests {
             read_persist_file(&path).is_err(),
             "FIFO must not be read (would hang)"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// RG3-1: the `open` itself (past the `lstat` pre-check) must not block on a FIFO,
+    /// for the read path and for the write temp. Runs the opens on a thread and fails
+    /// if they do not return within 5 s.
+    #[cfg(unix)]
+    #[test]
+    fn persist_open_refuses_a_fifo_swapped_in_without_hanging() {
+        let d = persist_tmp("fifo-open");
+        let path = d.join(OPERATOR_FILE);
+        let tmp = path.with_extension("tmp");
+        for p in [&path, &tmp] {
+            let status = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "{status}");
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (rp, wp) = (path.clone(), tmp.clone());
+        std::thread::spawn(move || {
+            let read = open_regular_nofollow(&rp, false)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let write = open_regular_nofollow(&wp, true)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let full = read_persist_file(&rp).map(|_| ());
+            let _ = tx.send((read, write, full));
+        });
+        let (read, write, full) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a FIFO at the reorg-operator path blocked");
+        assert!(read.is_err(), "read open of a FIFO must be refused");
+        assert!(write.is_err(), "write open of a FIFO temp must be refused");
+        assert!(full.is_err(), "read_persist_file must refuse a FIFO");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
