@@ -960,10 +960,12 @@ impl ChainManager {
             let mut first_bad = None;
             for (i, p) in pending.iter().enumerate() {
                 let fits = p.body.nonce == next
-                    && max_cost(p).and_then(|c| avail.checked_sub(c)).is_some_and(|r| {
-                        avail = r;
-                        true
-                    });
+                    && max_cost(p)
+                        .and_then(|c| avail.checked_sub(c))
+                        .is_some_and(|r| {
+                            avail = r;
+                            true
+                        });
                 if !fits {
                     tracing::debug!(
                         txid = %p.body.txid().to_hex(),

@@ -454,7 +454,12 @@ async fn rpc_handler(
             return json_response(StatusCode::OK, &e);
         }
     };
-    if let Err(retry) = s.charge(peer, &headers, jsonrpc::cost(&req), jsonrpc::mining_only(&req)) {
+    if let Err(retry) = s.charge(
+        peer,
+        &headers,
+        jsonrpc::cost(&req),
+        jsonrpc::mining_only(&req),
+    ) {
         let e = json!({ "jsonrpc": "2.0", "id": null, "error": rate_limited(retry).to_json() });
         let mut r = json_response(StatusCode::TOO_MANY_REQUESTS, &e);
         let (k, v) = retry_header(retry);

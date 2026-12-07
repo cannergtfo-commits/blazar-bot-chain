@@ -10,13 +10,13 @@
 
 mod common;
 
-use bbc_state::StateView as _;
 use bbc_crypto::sig::contexts;
 use bbc_node::chain::AdmitError;
 use bbc_node::rpc::NodeBackend;
 use bbc_rpc::api::{Api, ApiConfig, Caller};
 use bbc_rpc::jsonrpc;
 use bbc_runtime::TxError;
+use bbc_state::StateView as _;
 use bbc_types::encode::Canonical;
 use bbc_types::{Address, Network, SignedTx};
 use common::*;
@@ -203,9 +203,10 @@ fn signed_action(
     t.body.gas_limit = gas;
     t.body.action = action;
     t.body.max_storage_deposit = 10u128.pow(22);
-    t.witness.signature =
-        from.kp.sign_deterministic(t.body.signing_message(&g).as_bytes(), contexts::TX)
-            .unwrap();
+    t.witness.signature = from
+        .kp
+        .sign_deterministic(t.body.signing_message(&g).as_bytes(), contexts::TX)
+        .unwrap();
     t
 }
 
@@ -306,7 +307,10 @@ async fn pending_gas_cap_and_balance_lock_fields() {
     n.mine_one(m.addr).await.unwrap();
     let (block_gas, reward) = {
         let c = n.chain.lock().unwrap();
-        (c.params().block_gas_limit, c.state().account(&m.addr).balance.0)
+        (
+            c.params().block_gas_limit,
+            c.state().account(&m.addr).balance.0,
+        )
     };
     let cap = block_gas * bbc_node::chain::MAX_PENDING_GAS_BLOCKS;
     let big = |nonce: u64| {
@@ -335,7 +339,11 @@ async fn pending_gas_cap_and_balance_lock_fields() {
         assert_eq!(e["error"]["data"]["reason"], "SenderPendingGasLimit", "{e}");
         assert_eq!(e["error"]["data"]["detail"]["max_pending_gas"], cap, "{e}");
         let bal = call(&api, "bbc_getBalance", json!([ma]));
-        assert_eq!(bal["result"]["locked_base_units"], reward.to_string(), "{bal}");
+        assert_eq!(
+            bal["result"]["locked_base_units"],
+            reward.to_string(),
+            "{bal}"
+        );
         assert_eq!(bal["result"]["spendable_base_units"], "0", "{bal}");
         let acct = call(&api, "bbc_getAccount", json!([ma]));
         assert_eq!(acct["result"]["locked"], reward.to_string(), "{acct}");

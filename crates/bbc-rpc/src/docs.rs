@@ -49,7 +49,7 @@ fn error_table() -> Vec<(i32, &'static str)> {
         ),
         (
             errors::TX_REJECTED,
-            "transaction rejected; data.reason is a stable name (BadNonce, FeeTooLow, InsufficientFunds, ImmatureCoinbase, ReplacementUnderpriced, SenderLimit, PoolFull, ...)",
+            "transaction rejected; data.reason is a stable name (BadNonce, FeeTooLow, InsufficientFunds, ImmatureCoinbase, ReplacementUnderpriced, SenderLimit, SenderPendingGasLimit, PoolFull, ...)",
         ),
     ]
 }

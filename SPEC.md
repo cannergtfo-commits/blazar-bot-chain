@@ -411,11 +411,13 @@ miner-influenced, so contracts must not use them for randomness or tight deadlin
     fails like an insufficient-funds debit (tx included as failed, fee paid);
   * `coinbase_maturity = 0` disables the ledger.
   Nodes refuse such txs at mempool admission with reason `ImmatureCoinbase` and data
-  `{locked, spendable_from_height}`. After a reorg, pending txs of every account the
-  reorg touched (senders, transfer recipients and coinbase recipients of the
-  disconnected and connected blocks) are re-run at the next height; a tx that no longer
-  passes (e.g. its coinbase is immature on the new branch) is evicted with its
-  higher-nonce successors.
+  `{locked, spendable_from_height}`. After a reorg, every sender with pending txs is
+  re-checked at the next height (policy, not consensus): nonce continuity and the
+  running `balance − locked` against each tx's max cost (`gas_limit × max_fee_per_gas +
+  value`), without re-execution. A tx that no longer passes (e.g. its coinbase is
+  immature on the new branch, or contract-credited funds vanished) is evicted with its
+  higher-nonce successors. Admission applies the same cumulative rule and caps a
+  sender's pending gas at 2 × the block gas limit (NODE.md, Mempool).
 
 ### 4.7 Emission (BBC)
 | Parameter | Value |

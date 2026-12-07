@@ -149,12 +149,9 @@ impl StateBackend for NodeBackend {
     fn account(&self, addr: &Address) -> AccountInfo {
         let c = lock(&self.node.chain);
         let a = c.state().account(addr);
-        let locked = bbc_runtime::maturity::locked_at(
-            c.state(),
-            addr,
-            c.tip_height().saturating_add(1),
-        )
-        .min(a.balance.0);
+        let locked =
+            bbc_runtime::maturity::locked_at(c.state(), addr, c.tip_height().saturating_add(1))
+                .min(a.balance.0);
         AccountInfo {
             address: addr.encode(c.params().network),
             balance: a.balance.0.to_string(),

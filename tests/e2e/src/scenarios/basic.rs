@@ -371,7 +371,10 @@ pub fn coinbase_maturity(c: &mut Ctx) -> Outcome {
     };
     let first = tri!(refused(c, "in the next block"));
     // The balance RPC shows the lock: the whole balance is the immature coinbase.
-    let bal = tri!(c.rpc(0).call("bbc_getBalance", serde_json::json!([fa.clone()])));
+    let bal = tri!(
+        c.rpc(0)
+            .call("bbc_getBalance", serde_json::json!([fa.clone()]))
+    );
     ensure!(
         bal["locked_base_units"] == bal["base_units"]
             && bal["spendable_base_units"] == "0"
@@ -388,7 +391,10 @@ pub fn coinbase_maturity(c: &mut Ctx) -> Outcome {
     }
     tri!(refused(c, "one block before maturity"));
     tri!(c.mine_checked(0, &ma)); // tip = unlock - 1: the next block is `unlock`
-    let bal2 = tri!(c.rpc(0).call("bbc_getBalance", serde_json::json!([fa.clone()])));
+    let bal2 = tri!(
+        c.rpc(0)
+            .call("bbc_getBalance", serde_json::json!([fa.clone()]))
+    );
     ensure!(
         bal2["locked_base_units"] == "0" && bal2["spendable_base_units"] == bal2["base_units"],
         "at maturity the balance RPC still shows a lock: {bal2}"

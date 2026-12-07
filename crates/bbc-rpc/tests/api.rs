@@ -1063,6 +1063,9 @@ async fn forwarded_requests_lose_loopback_privileges() {
         let mut req = post_rpc(rpc("bbc_chainInfo"), None);
         req.headers_mut()
             .insert(h, HeaderValue::from_static("203.0.113.9"));
-        assert!(send(&app, req).await.1["result"].is_object(), "{h}: reads still served");
+        assert!(
+            send(&app, req).await.1["result"].is_object(),
+            "{h}: reads still served"
+        );
     }
 }

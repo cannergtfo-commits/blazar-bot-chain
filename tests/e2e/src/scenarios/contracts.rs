@@ -411,9 +411,10 @@ pub fn game(c: &mut Ctx) -> Outcome {
             args: a4.0.to_vec(),
         }
     ));
-    let sim = tri!(c
-        .rpc(0)
-        .call("bbc_simulate", serde_json::json!([crate::wallet::hex_tx(&probe)])));
+    let sim = tri!(c.rpc(0).call(
+        "bbc_simulate",
+        serde_json::json!([crate::wallet::hex_tx(&probe)])
+    ));
     let rc = tri!(call(c, w3, &g, "attack", a4.0.to_vec()));
     if rc["status"] == "success" {
         return Pass("game: join (once), step validation, 3 hits, defeat minted a trophy via native module 2".into());

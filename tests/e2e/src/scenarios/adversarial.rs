@@ -676,7 +676,8 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
         );
         http::raw(front, &head, body.as_bytes(), Duration::from_secs(10))
     };
-    let call = |host: &str, method: &str, params: serde_json::Value| call_h(host, "", method, params);
+    let call =
+        |host: &str, method: &str, params: serde_json::Value| call_h(host, "", method, params);
     let pay = c.kv_wallet("miner-a");
     let foreign = call(&front.to_string(), "bbc_chainInfo", json!([]));
     let gw = call("127.0.0.1", "bbc_getWork", json!([pay]));
@@ -688,8 +689,14 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
         "Forwarded: for=198.51.100.7\r\n",
         "X-Real-IP: 198.51.100.7\r\n",
     ] {
-        fwd.push((h.trim_end().to_string(), call_h("127.0.0.1", h, "bbc_getWork", json!([pay]))));
-        fwd.push((h.trim_end().to_string(), call_h("127.0.0.1", h, "admin_peers", json!([]))));
+        fwd.push((
+            h.trim_end().to_string(),
+            call_h("127.0.0.1", h, "bbc_getWork", json!([pay])),
+        ));
+        fwd.push((
+            h.trim_end().to_string(),
+            call_h("127.0.0.1", h, "admin_peers", json!([])),
+        ));
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = th.join();
