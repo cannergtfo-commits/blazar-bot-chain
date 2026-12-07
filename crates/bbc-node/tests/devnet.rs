@@ -27,9 +27,9 @@ struct Member {
     dir: PathBuf,
 }
 
-fn member_cfg(seed: u8, dir: &PathBuf, port: u16) -> NodeConfig {
+fn member_cfg(seed: u8, dir: &std::path::Path, port: u16) -> NodeConfig {
     let mut c = cfg(seed);
-    c.data_dir = Some(dir.clone());
+    c.data_dir = Some(dir.to_path_buf());
     c.p2p_bind = SocketAddr::from(([127, 0, 0, 1], port));
     c
 }
