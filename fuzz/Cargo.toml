@@ -133,3 +133,16 @@ path = "fuzz_targets/p2p_handshake.rs"
 test = false
 doc = false
 bench = false
+
+# Added by security review 5c6527c (security/t3-node).
+[[bin]]
+name = "block_body"
+path = "fuzz_targets/block_body.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "addrman_policy"
+path = "fuzz_targets/addrman_policy.rs"
+test = false
+doc = false
