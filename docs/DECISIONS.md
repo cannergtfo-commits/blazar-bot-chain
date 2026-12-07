@@ -160,6 +160,29 @@ overturn any of these before launch.
   tombstoned id is an included failed tx (`already exists`), so a reused salt can't revive
   EXECUTEs signed for the revoked key. Cost: one byte of deposit per revoked session.
 
+### W3-12 Item caps, capped mint, revoke semantics (review d1a1606 R2-1, R2-2, R2-3)
+* **Consensus-critical** amendment to W3-9a. New scope tag 5, `ItemCap(collection, cap)`:
+  per period, the item units (all ids of the collection together) a session call
+  mints (MINT counts 1 in the caller's default collection; MINT_TO its amount),
+  transfers, burns or offers. LOCK moves nothing but needs an `ItemCap` for the
+  collection too (conservative: a lock encumbers the item). A collection with no
+  `ItemCap` is untouchable through a session. One cap per collection; usage is stored
+  with the record (one u128 per `TokenCap`/`ItemCap`, scope order) and resets with the
+  BBC period. Violations make the tx invalid.
+* Token MINT through a session counts its amount against the token's `TokenCap` (R2-2);
+  without one the session can't mint.
+* Spec silent on what REVOKE undoes. Conservative choice (R2-3): REVOKE only kills the
+  key. Offers, approvals and locks already made through it stay live; cancelling them
+  needs ordinary account-signed txs (CANCEL_OFFER, APPROVE 0, UNLOCK by the locker or
+  expiry). Wallets should offer that next to REVOKE. Pinned by
+  `revoke_leaves_session_made_offers_and_approvals_live`.
+
+### W3-13 bbc_simulate gas cap (review d1a1606 R2-4)
+* `rpc_simulate_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps the gas a
+  `bbc_simulate` / `bbc_estimateFee` dry run may use, same style as `rpc_call_gas_cap`.
+  A tx whose `gas_limit` is above the cap is simulated with the cap; if it runs out of
+  gas the result is `out_of_gas` (the real tx may still succeed with more gas).
+
 ### W3-11 bbc_call gas cap (review W3-C)
 * `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,
   below the block gas limit that the API allows. The call still runs under the chain lock
