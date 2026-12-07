@@ -18,8 +18,15 @@
 //! * **Never in scope** (no escalation): key rotation, deploys, the vault, this module,
 //!   nested EXECUTE, and native methods that can move the account's BBC outside `value`
 //!   (channel OPEN/JOIN, NFT ACCEPT_OFFER, and NFT OFFER giving BBC).
+//! * **Native counterparties and token amounts** (review W3-B): every `to` / `spender` /
+//!   `taker` / `locker` (and frozen account) of an in-scope native call must be the
+//!   account itself or an allowed `Recipient(addr)`; an open offer (taker 0) never is. Any
+//!   token amount the call moves out of, approves from, burns from or offers from the
+//!   account counts against a per-period `TokenCap(token, cap)` scope; without one the
+//!   token can't be touched.
 //! * Record `G‖account‖id` in the module's reserved account; the account's storage
-//!   deposit pays for it and REVOKE refunds it.
+//!   deposit pays for it. REVOKE replaces it with a one-byte tombstone (review W3-E,
+//!   refunding the rest), so a revoked id can never be granted again.
 
 use crate::codec::{Rd, put_medium, put_u64, put_u128};
 use crate::deposit::{self, DepositMeter};
@@ -105,8 +112,14 @@ pub enum Scope {
     Contract(Address),
     /// `2 ‖ module u32 ‖ method u32`: this native method (modules 1-4).
     Module(u32, u32),
-    /// `3 ‖ addr`: plain `Transfer` to this recipient.
+    /// `3 ‖ addr`: an allowed counterparty: the recipient of a plain `Transfer`, and the
+    /// `to` / `spender` / `taker` / `locker` of a native token or item method (review
+    /// W3-B). The account itself is always an allowed counterparty.
     Recipient(Address),
+    /// `4 ‖ token[32] ‖ cap u128`: the native token amount the session may move out of,
+    /// approve from, burn from or offer from the account per period (review W3-B). A
+    /// session without a `TokenCap` for a token can't touch that token's balance.
+    TokenCap([u8; 32], u128),
 }
 
 impl Scope {
@@ -119,6 +132,7 @@ impl Scope {
                 Scope::Module(m, f)
             }
             3 => Scope::Recipient(Address(r.b32()?)),
+            4 => Scope::TokenCap(r.b32()?, r.u128()?),
             _ => return None,
         })
     }
@@ -137,6 +151,11 @@ impl Scope {
                 v.push(3);
                 v.extend_from_slice(&a.0);
             }
+            Scope::TokenCap(id, cap) => {
+                v.push(4);
+                v.extend_from_slice(id);
+                put_u128(v, *cap);
+            }
         }
     }
     fn valid(&self) -> bool {
@@ -148,6 +167,7 @@ impl Scope {
                 (native::TOKENS..=native::AGENTS).contains(m)
                     && !FORBIDDEN_METHODS.contains(&(*m, *f))
             }
+            Scope::TokenCap(_, cap) => *cap > 0,
         }
     }
 }
@@ -165,6 +185,15 @@ pub struct Session {
     pub period_index: u64,
     pub spent: u128,
     pub scopes: Vec<Scope>,
+    /// Token amounts used this period, one per `TokenCap` scope (in scope order).
+    pub token_spent: Vec<u128>,
+}
+
+fn token_caps(scopes: &[Scope]) -> usize {
+    scopes
+        .iter()
+        .filter(|s| matches!(s, Scope::TokenCap(..)))
+        .count()
 }
 
 impl Session {
@@ -182,6 +211,9 @@ impl Session {
         v.push(u8::try_from(self.scopes.len()).unwrap_or(u8::MAX));
         for s in &self.scopes {
             s.encode(&mut v);
+        }
+        for t in &self.token_spent {
+            put_u128(&mut v, *t);
         }
         v
     }
@@ -204,6 +236,9 @@ impl Session {
         for _ in 0..n {
             scopes.push(Scope::parse(&mut r)?);
         }
+        let token_spent = (0..token_caps(&scopes))
+            .map(|_| r.u128())
+            .collect::<Option<Vec<_>>>()?;
         r.done().then_some(Session {
             scheme,
             pk,
@@ -214,6 +249,7 @@ impl Session {
             period_index,
             spent,
             scopes,
+            token_spent,
         })
     }
 }
@@ -231,15 +267,28 @@ fn record_key(account: &Address, id: &[u8; 32]) -> Vec<u8> {
     k
 }
 
-/// Stored session (`None` if absent).
+/// Value left in a revoked session's slot (review W3-E): the id stays taken forever, so a
+/// GRANT with the same salt can't revive old signed EXECUTEs. One byte, and never a
+/// valid record (a record starts with an active scheme id, which is never 0).
+pub const TOMBSTONE: &[u8] = &[0];
+
+/// Stored live session (`None` if never granted or revoked).
 pub fn load<S: StateView>(
     s: &S,
     account: &Address,
     id: &[u8; 32],
 ) -> Result<Option<Session>, SessionError> {
+    match s.storage(&module_address(AUTH), &record_key(account, id)) {
+        None => Ok(None),
+        Some(b) if b.as_slice() == TOMBSTONE => Ok(None),
+        Some(b) => Session::decode(&b).ok_or(SessionError::BadState).map(Some),
+    }
+}
+
+/// Whether `id` was revoked under `account` (its slot holds the tombstone).
+pub fn is_revoked<S: StateView>(s: &S, account: &Address, id: &[u8; 32]) -> bool {
     s.storage(&module_address(AUTH), &record_key(account, id))
-        .map(|b| Session::decode(&b).ok_or(SessionError::BadState))
-        .transpose()
+        .is_some_and(|b| b.as_slice() == TOMBSTONE)
 }
 
 /// A parsed GRANT.
@@ -282,14 +331,16 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
             if n == 0 || n > MAX_SCOPES || uses_left == 0 || period_blocks == 0 || period_cap == 0 {
                 return Err(bad);
             }
-            let mut scopes = Vec::with_capacity(n);
+            let mut scopes: Vec<Scope> = Vec::with_capacity(n);
             for _ in 0..n {
                 let s = Scope::parse(&mut r).ok_or(bad.clone())?;
-                if !s.valid() || scopes.contains(&s) {
+                let dup_token = |x: &Scope| matches!((x, &s), (Scope::TokenCap(a, _), Scope::TokenCap(b, _)) if a == b);
+                if !s.valid() || scopes.contains(&s) || scopes.iter().any(dup_token) {
                     return Err(bad);
                 }
                 scopes.push(s);
             }
+            let token_spent = vec![0; token_caps(&scopes)];
             let key = PublicKey::from_wire(scheme, pk.clone()).map_err(|_| SessionError::BadKey)?;
             if !key.scheme().is_active() {
                 return Err(SessionError::BadKey);
@@ -306,6 +357,7 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
                     period_index: 0,
                     spent: 0,
                     scopes,
+                    token_spent,
                 },
             }))
         }
@@ -353,15 +405,121 @@ fn static_scope(a: &Action) -> Result<(), SessionError> {
     }
 }
 
-fn in_scope(s: &Session, a: &Action) -> bool {
+/// Counterparties and token outflows of a native call made by `account` (review W3-B).
+#[derive(Default)]
+struct Effects {
+    parties: Vec<Address>,
+    tokens: Vec<([u8; 32], u128)>,
+}
+
+fn effects(account: &Address, op: &native::Op) -> Effects {
+    use native::nfts::{Asset, Op as N};
+    use native::tokens::Op as T;
+    let mut e = Effects::default();
+    match op {
+        native::Op::Tokens(t) => match t {
+            T::Mint { to, .. } => e.parties.push(*to),
+            T::Burn { id, amount } => e.tokens.push((*id, *amount)),
+            T::Transfer { id, to, amount } => {
+                e.parties.push(*to);
+                e.tokens.push((*id, *amount));
+            }
+            T::Approve {
+                id,
+                spender,
+                amount,
+                ..
+            } => {
+                e.parties.push(*spender);
+                e.tokens.push((*id, *amount));
+            }
+            T::TransferFrom {
+                id,
+                owner,
+                to,
+                amount,
+            } => {
+                e.parties.push(*to);
+                if owner == account {
+                    e.tokens.push((*id, *amount));
+                }
+            }
+            T::SetFrozen { account: who, .. } => e.parties.push(*who),
+            T::Create { .. } | T::BalanceOf { .. } | T::Info { .. } | T::Allowance { .. } => {}
+        },
+        native::Op::Nfts(n) => match n {
+            N::Mint { to, .. } | N::MintTo { to, .. } | N::Transfer { to, .. } => {
+                e.parties.push(*to)
+            }
+            N::Lock { locker, .. } => e.parties.push(*locker),
+            N::Offer { give, taker, .. } => {
+                // An open offer (taker 0 = anyone) is never allowlisted.
+                e.parties.push(*taker);
+                if let Asset::Token { id, amount } = give {
+                    e.tokens.push((*id, *amount));
+                }
+            }
+            _ => {}
+        },
+        native::Op::Channels(_) | native::Op::Agents(_) => {}
+    }
+    e
+}
+
+fn in_scope(s: &Session, account: &Address, a: &Action) -> bool {
     match a {
         Action::Transfer { to, .. } => s.scopes.contains(&Scope::Recipient(*to)),
         Action::CallContract { contract, .. } => s.scopes.contains(&Scope::Contract(*contract)),
-        Action::Native { module, method, .. } => {
-            s.scopes.contains(&Scope::Module(*module, *method))
+        Action::Native {
+            module,
+            method,
+            args,
+        } => {
+            if !s.scopes.contains(&Scope::Module(*module, *method)) {
+                return false;
+            }
+            let Ok(op) = native::Op::parse(*module, *method, args) else {
+                return false;
+            };
+            effects(account, &op)
+                .parties
+                .iter()
+                .all(|p| p == account || s.scopes.contains(&Scope::Recipient(*p)))
         }
         _ => false,
     }
+}
+
+/// Add the inner action's token outflows to the period's per-token usage.
+fn charge_tokens(n: &mut Session, account: &Address, a: &Action) -> Result<(), SessionError> {
+    let Action::Native {
+        module,
+        method,
+        args,
+    } = a
+    else {
+        return Ok(());
+    };
+    let op = native::Op::parse(*module, *method, args).map_err(|_| SessionError::BadArgs)?;
+    for (id, amount) in effects(account, &op).tokens {
+        let (slot, cap) = n
+            .scopes
+            .iter()
+            .filter_map(|s| match s {
+                Scope::TokenCap(t, c) => Some((t, *c)),
+                _ => None,
+            })
+            .enumerate()
+            .find(|(_, (t, _))| **t == id)
+            .map(|(i, (_, c))| (i, c))
+            .ok_or(SessionError::OutOfScope)?;
+        let used = n.token_spent.get_mut(slot).ok_or(SessionError::BadState)?;
+        *used = used
+            .checked_add(amount)
+            .filter(|v| *v <= cap)
+            .ok_or(SessionError::CapExceeded)?;
+    }
+    Ok(())
 }
 
 /// Authorize an EXECUTE: signature by the session key, expiry, uses, scope and the
@@ -388,7 +546,8 @@ pub fn authorize(
     if s.uses_left == 0 {
         return Err(SessionError::NoUsesLeft);
     }
-    if !in_scope(s, inner) {
+    let account = tx.body.sender;
+    if !in_scope(s, &account, inner) {
         return Err(SessionError::OutOfScope);
     }
     let scheme = SigScheme::from_id(s.scheme).map_err(|_| SessionError::BadKey)?;
@@ -408,7 +567,9 @@ pub fn authorize(
     if idx != n.period_index {
         n.period_index = idx;
         n.spent = 0;
+        n.token_spent.iter_mut().for_each(|t| *t = 0);
     }
+    charge_tokens(&mut n, &account, inner)?;
     n.spent = n
         .spent
         .checked_add(spend)
@@ -478,10 +639,14 @@ pub(crate) fn exec<S: StateWrite>(
         }
         Call::Revoke(id) => {
             let k = record_key(account, id);
-            if st.storage(&auth, &k).is_none() {
+            if load(st, account, id)
+                .map_err(|_| NativeError::BadState)?
+                .is_none()
+            {
                 return Err(NativeError::NotFound);
             }
-            deposit::set_slot(st, deposits, account, &auth, &k, None).map_err(from_vm)?;
+            deposit::set_slot(st, deposits, account, &auth, &k, Some(TOMBSTONE))
+                .map_err(from_vm)?;
             Ok(Vec::new())
         }
         Call::Execute(..) => Err(NativeError::BadState),

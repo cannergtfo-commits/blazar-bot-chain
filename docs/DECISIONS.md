@@ -146,3 +146,16 @@ overturn any of these before launch.
   `rpc_allow_writes`, and only relay already-signed txs. Admin and subscribe methods are
   never exposed. No signing or wallet tool exists in any crate. A bind failure is fatal
   at start-up, the same as RPC.
+
+### W3-9a Session scopes cover native assets; revoked ids are tombstoned (review 03e28a6 W3-B, W3-E)
+* **Consensus-critical** amendment to W3-9. A `Module` scope alone no longer lets a session
+  move native assets anywhere. Every counterparty of the inner native call (token `to`,
+  `spender`, frozen account; item `to`, `locker`, offer `taker`) must be the account
+  itself or a `Recipient` scope, and an open offer (taker 0) is never allowed. New scope
+  tag 4, `TokenCap(token, cap)`, caps per period the token amount the call transfers,
+  approves (the full allowance), burns, offers, or pulls by TRANSFER_FROM from the
+  account; a token with no `TokenCap` is untouchable. Per-token usage is stored with
+  the record and resets with the BBC period. Violations make the tx invalid (no fee).
+* REVOKE writes a one-byte tombstone instead of deleting the record. GRANT on a
+  tombstoned id is an included failed tx (`already exists`), so a reused salt can't revive
+  EXECUTEs signed for the revoked key. Cost: one byte of deposit per revoked session.

@@ -2140,7 +2140,18 @@ fn session_key_caps_uses_expiry_and_revocation() {
 
 #[test]
 fn session_failed_inner_action_still_consumes_use_and_spend() {
-    let (a, key, mut s, sid) = granted(u128::MAX, 5, &[scope_module(modules::TOKENS, 4)]);
+    let mut cap = vec![4];
+    cap.extend([7u8; 32]);
+    cap.extend(u128::MAX.to_le_bytes());
+    let (a, key, mut s, sid) = granted(
+        u128::MAX,
+        5,
+        &[
+            scope_module(modules::TOKENS, 4),
+            scope_recipient(&Address([0xb0; 32])),
+            cap,
+        ],
+    );
     let mut args = [7u8; 32].to_vec(); // unknown token
     args.extend(Address([0xb0; 32]).0);
     args.extend(1u128.to_le_bytes());
@@ -2249,4 +2260,112 @@ fn session_grant_rules() {
         ));
     }
     // Contracts cannot reach the auth module (see contracts_cannot_reach_the_vault_...).
+}
+
+#[test]
+fn session_nft_counterparties_must_be_allowlisted_and_revoked_ids_stay_dead() {
+    use native::nfts::methods as nm;
+    let bob = Address([0xb0; 32]);
+    let (a, key, mut s, sid) = granted(
+        u128::MAX,
+        10,
+        &[
+            scope_module(modules::NFTS, nm::TRANSFER),
+            scope_module(modules::NFTS, nm::OFFER),
+            scope_recipient(&bob),
+        ],
+    );
+    let xfer = |to: Address| {
+        let mut v = [3u8; 32].to_vec();
+        v.extend(1u64.to_le_bytes());
+        v.extend(to.0);
+        v.extend(1u128.to_le_bytes());
+        Action::Native {
+            module: modules::NFTS,
+            method: nm::TRANSFER,
+            args: v,
+        }
+    };
+    let root = s.state_root();
+    let t = session_tx(
+        &a,
+        &key,
+        1,
+        &sid,
+        &xfer(Address([0xcc; 32])),
+        contexts::SESSION_TX,
+    );
+    assert_eq!(
+        apply_tx(&mut s, &env(), &t),
+        Err(TxError::Session(session::SessionError::OutOfScope))
+    );
+    // An open offer (taker 0 = anyone) is never allowlisted.
+    let mut offer = [1u8; 32].to_vec();
+    offer.push(2);
+    offer.extend([3u8; 32]);
+    offer.extend(1u64.to_le_bytes());
+    offer.extend(1u128.to_le_bytes());
+    offer.push(3);
+    offer.extend(5u128.to_le_bytes());
+    offer.extend([0u8; 32]);
+    offer.extend(100u64.to_le_bytes());
+    let open = Action::Native {
+        module: modules::NFTS,
+        method: nm::OFFER,
+        args: offer,
+    };
+    let Action::Native { args, .. } = &open else {
+        unreachable!()
+    };
+    native::Op::parse(modules::NFTS, nm::OFFER, args).unwrap();
+    let t = session_tx(&a, &key, 1, &sid, &open, contexts::SESSION_TX);
+    assert_eq!(
+        apply_tx(&mut s, &env(), &t),
+        Err(TxError::Session(session::SessionError::OutOfScope))
+    );
+    assert_eq!(s.state_root(), root);
+    // To BOB: in scope (fails as a state-dependent native error: no such item).
+    let t = session_tx(&a, &key, 1, &sid, &xfer(bob), contexts::SESSION_TX);
+    assert!(matches!(
+        apply_tx(&mut s, &env(), &t).unwrap().status,
+        TxStatus::Failed(_)
+    ));
+    // Revoke, then re-grant with the same salt: the id is tombstoned.
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 2, modules::AUTH, 2, sid.to_vec(), false),
+    )
+    .unwrap();
+    assert_eq!(r.status, TxStatus::Success);
+    assert!(session::is_revoked(&s, &a.addr, &sid));
+    let g = grant_args(
+        1,
+        &key.public_key(),
+        100,
+        5,
+        50,
+        1,
+        &[scope_recipient(&bob)],
+    );
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 3, modules::AUTH, 1, g, false),
+    )
+    .unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)), "{r:?}");
+    let t = session_tx(&a, &key, 4, &sid, &transfer(bob, 1), contexts::SESSION_TX);
+    assert_eq!(
+        apply_tx(&mut s, &env(), &t),
+        Err(TxError::Session(session::SessionError::NotFound))
+    );
+    // Revoking twice: not found (failed, included).
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 4, modules::AUTH, 2, sid.to_vec(), false),
+    )
+    .unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)));
 }

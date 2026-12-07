@@ -1,6 +1,8 @@
 //! Security review of wave3-features @ 03e28a6 (events root, 63/64 sub-call gas, native
 //! modules 1-4, session keys, live-node MCP). Defense-in-depth checks only, no exploit
 //! payloads. `finding_*` tests PASS while the documented gap exists; flip them when fixed.
+//! Flipped by the builder after the fixes: W3-B (`session_token_scope_*`), W3-E (re-GRANT
+//! after REVOKE), W3-A (`get_logs_*`).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -45,6 +47,18 @@ fn scope_recipient(a: &Address) -> Vec<u8> {
     let mut v = vec![3];
     v.extend(a.0);
     v
+}
+
+fn scope_token_cap(id: &[u8; 32], cap: u128) -> Vec<u8> {
+    let mut v = vec![4];
+    v.extend(id);
+    v.extend(cap.to_le_bytes());
+    v
+}
+
+/// The fixture token id ([`fx`] creates it as alice with salt 9).
+fn gld() -> [u8; 32] {
+    tokens::token_id(&user(1).addr, &[9; 32])
 }
 
 fn grant_args(
@@ -213,17 +227,14 @@ fn lean_spend() -> u128 {
     u128::from(b.gas_limit) * b.max_fee_per_gas + b.max_storage_deposit
 }
 
-/// W3-9 residual: a session scoped only to `Module(TOKENS, TRANSFER)` moves the account's
-/// whole token balance, to any recipient, in one use. The BBC spend cap is untouched
-/// (only gas), and `Recipient` scopes constrain BBC transfers only.
+/// W3-B fixed: a token method in scope is not enough. Every counterparty (`to`, `spender`,
+/// `taker`) must be an allowed `Recipient`, and the token amount is capped per period by a
+/// `TokenCap` scope (none = the token is untouchable).
 #[test]
-fn finding_session_token_scope_has_no_amount_or_recipient_limit() {
-    let mut f = fx(
-        500,
-        10,
-        lean_spend() * 2,
-        &[scope_module(modules::TOKENS, tokens::methods::TRANSFER)],
-    );
+fn session_token_scope_needs_recipient_and_token_cap() {
+    let transfer_scope = scope_module(modules::TOKENS, tokens::methods::TRANSFER);
+    // Module scope only: the whole-balance drain to EVE is now invalid.
+    let mut f = fx(500, 10, lean_spend() * 10, &[transfer_scope.clone()]);
     let all = token_balance(&f.s, &f.a.addr, &f.tok);
     let t = execute(
         f.a.addr,
@@ -232,18 +243,115 @@ fn finding_session_token_scope_has_no_amount_or_recipient_limit() {
         &f.sid,
         &token_transfer(&f.tok, &EVE, all),
     );
-    ok(&mut f.s, 2, &t);
     assert_eq!(
-        token_balance(&f.s, &EVE, &f.tok),
-        all,
-        "GAP: whole token balance to an unscoped recipient"
+        rejected(&mut f.s, 2, &t),
+        TxError::Session(SessionError::OutOfScope)
     );
-    assert_eq!(token_balance(&f.s, &f.a.addr, &f.tok), 0);
-    // The same key cannot move BBC to EVE (no Recipient scope): the cap model is BBC-only.
-    let e = rejected(
+    // Recipient but no TokenCap: still untouchable.
+    let mut f = fx(
+        500,
+        10,
+        lean_spend() * 10,
+        &[transfer_scope.clone(), scope_recipient(&BOB)],
+    );
+    let t = execute(
+        f.a.addr,
+        2,
+        &f.key,
+        &f.sid,
+        &token_transfer(&f.tok, &BOB, 1),
+    );
+    assert_eq!(
+        rejected(&mut f.s, 2, &t),
+        TxError::Session(SessionError::OutOfScope)
+    );
+    // Recipient + TokenCap(100 per period): 100 to BOB works, the 101st unit does not,
+    // EVE never; an approval to EVE needs its own scope and recipient.
+    let mut f = fx(
+        500,
+        10,
+        lean_spend() * 10,
+        &[
+            transfer_scope,
+            scope_module(modules::TOKENS, tokens::methods::APPROVE),
+            scope_recipient(&BOB),
+            scope_token_cap(&gld(), 100),
+        ],
+    );
+    ok(
         &mut f.s,
         2,
-        &execute(f.a.addr, 3, &f.key, &f.sid, &transfer(EVE, 1)),
+        &execute(
+            f.a.addr,
+            2,
+            &f.key,
+            &f.sid,
+            &token_transfer(&f.tok, &BOB, 60),
+        ),
+    );
+    ok(
+        &mut f.s,
+        2,
+        &execute(
+            f.a.addr,
+            3,
+            &f.key,
+            &f.sid,
+            &token_transfer(&f.tok, &BOB, 40),
+        ),
+    );
+    assert_eq!(token_balance(&f.s, &BOB, &f.tok), 100);
+    let t = execute(
+        f.a.addr,
+        4,
+        &f.key,
+        &f.sid,
+        &token_transfer(&f.tok, &BOB, 1),
+    );
+    assert_eq!(
+        rejected(&mut f.s, 2, &t),
+        TxError::Session(SessionError::CapExceeded)
+    );
+    let t = execute(
+        f.a.addr,
+        4,
+        &f.key,
+        &f.sid,
+        &token_transfer(&f.tok, &EVE, 1),
+    );
+    assert_eq!(
+        rejected(&mut f.s, 2, &t),
+        TxError::Session(SessionError::OutOfScope)
+    );
+    let approve = |spender: &Address, amount: u128| {
+        let mut v = f.tok.to_vec();
+        v.extend(spender.0);
+        v.extend(amount.to_le_bytes());
+        v.extend(400u64.to_le_bytes());
+        native(modules::TOKENS, tokens::methods::APPROVE, v)
+    };
+    let t = execute(f.a.addr, 4, &f.key, &f.sid, &approve(&EVE, 1));
+    assert_eq!(
+        rejected(&mut f.s, 2, &t),
+        TxError::Session(SessionError::OutOfScope)
+    );
+    // Approvals count against the same cap (exhausted this period).
+    let t = execute(f.a.addr, 4, &f.key, &f.sid, &approve(&BOB, 1));
+    assert_eq!(
+        rejected(&mut f.s, 2, &t),
+        TxError::Session(SessionError::CapExceeded)
+    );
+    // Next period: the token cap resets.
+    ok(
+        &mut f.s,
+        100,
+        &execute(f.a.addr, 4, &f.key, &f.sid, &approve(&BOB, 100)),
+    );
+    // The same key cannot move BBC to EVE (no Recipient scope).
+    let e = rejected(
+        &mut f.s,
+        100,
+        &execute(f.a.addr, 5, &f.key, &f.sid, &transfer(EVE, 1)),
     );
     assert_eq!(e, TxError::Session(SessionError::OutOfScope));
 }
@@ -257,7 +365,11 @@ fn session_failed_inner_pays_gas_and_consumes_use_and_spend() {
         500,
         5,
         cap,
-        &[scope_module(modules::TOKENS, tokens::methods::TRANSFER)],
+        &[
+            scope_module(modules::TOKENS, tokens::methods::TRANSFER),
+            scope_recipient(&BOB),
+            scope_token_cap(&gld(), u128::MAX),
+        ],
     );
     let bal0 = f.s.account(&f.a.addr).balance.0;
     let too_much = token_transfer(&f.tok, &BOB, 1_000_000_001);
@@ -405,19 +517,29 @@ fn session_invalid_cases_are_not_includable() {
         rejected(&mut f.s, 2, &pending),
         TxError::Session(SessionError::NotFound)
     );
-    // INFO: the id is re-derivable (same salt); a re-GRANT of the *same* key revives
-    // still-unmined EXECUTEs signed for it (nonce permitting). A new key does not.
-    let other = MlDsa65Keypair::from_seed(&[0x60; 32]);
-    let g = native(
-        modules::AUTH,
-        session::methods::GRANT,
-        grant_args(1, &other.public_key(), 500, 10, u128::MAX, &scopes),
-    );
-    ok(&mut f.s, 2, &sign(&f.a, &body(f.a.addr, 3, g), false));
-    let stale = execute(f.a.addr, 4, &f.key, &f.sid, &transfer(BOB, 1));
+    // W3-E fixed: a revoked id is tombstoned. A re-GRANT with the same salt (any key,
+    // including the revoked one) is included as failed, and pending EXECUTEs stay dead.
+    for k in [&f.key, &MlDsa65Keypair::from_seed(&[0x60; 32])] {
+        let nonce = f.s.account(&f.a.addr).nonce;
+        let g = native(
+            modules::AUTH,
+            session::methods::GRANT,
+            grant_args(1, &k.public_key(), 500, 10, u128::MAX, &scopes),
+        );
+        let r = apply_tx(
+            &mut f.s,
+            &env(2),
+            &sign(&f.a, &body(f.a.addr, nonce, g), false),
+        )
+        .expect("included");
+        assert!(matches!(r.status, TxStatus::Failed(_)), "{r:?}");
+    }
+    assert!(session::is_revoked(&f.s, &f.a.addr, &f.sid));
+    let nonce = f.s.account(&f.a.addr).nonce;
+    let stale = execute(f.a.addr, nonce, &f.key, &f.sid, &transfer(BOB, 1));
     assert_eq!(
         rejected(&mut f.s, 2, &stale),
-        TxError::Session(SessionError::BadSignature)
+        TxError::Session(SessionError::NotFound)
     );
 }
 
@@ -623,11 +745,14 @@ fn native_op_time_per_gas() {
 }
 
 /// `bbc_getLogs` verification cost per scanned block, for a block filled with maximum-size
-/// events (≈ 30M gas / (1500 + 8·4096) ≈ 875 events, 3.5 MiB). A non-matching filter
-/// scans up to 1000 such blocks under the chain lock: the call reads ~3.5 GB of events
-/// (+ up to 2 GB of blocks) and recomputes every leaf. GAP: no byte/time budget per call.
+/// events (≈ 30M gas / (1500 + 8·4096) ≈ 875 events, 3.5 MiB). Unbounded, a non-matching
+/// filter would scan 1000 such blocks (~3.5 GB). W3-A fixed: each call stops after
+/// `LOGS_EVENT_BYTES_BUDGET` (64 MiB) or `LOGS_TIME_BUDGET` (100 ms) plus at most one
+/// block, outside the chain lock, and returns a resume cursor.
 #[test]
-fn finding_get_logs_scan_has_no_byte_budget() {
+fn get_logs_scan_is_bounded_per_call() {
+    assert!(bbc_node::rpc::LOGS_EVENT_BYTES_BUDGET <= 64 << 20);
+    assert!(bbc_node::rpc::LOGS_TIME_BUDGET <= std::time::Duration::from_millis(100));
     let per_block_events = 30_000_000u64 / (1_500 + 8 * 4096);
     let data_bytes = per_block_events * 4096;
     let range = 1000u64;
@@ -639,8 +764,10 @@ fn finding_get_logs_scan_has_no_byte_budget() {
     );
     assert!(
         per_call > (1u64 << 30),
-        "GAP: one getLogs call may hash > 1 GiB under the chain lock"
+        "the unbounded scan would hash > 1 GiB"
     );
+    let bounded = bbc_node::rpc::LOGS_EVENT_BYTES_BUDGET as u64 + data_bytes;
+    assert!(bounded < (80u64 << 20), "per-call bound {bounded} bytes");
     // Measure decode + events_root for one such block (256 events per tx).
     let ev = Event {
         contract: Address([1; 32]),
