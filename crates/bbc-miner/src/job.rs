@@ -532,8 +532,10 @@ pub(crate) mod tests {
     }
 
     /// A consistent v2 testnet template at `height`, paying `outs`.
+    #[allow(clippy::arithmetic_side_effects)]
     fn testnet_work_with(outs: &[(Address, u128)], extra: usize, height: u64) -> Value {
         let p = bbc_types::params::ChainParams::testnet();
+        let epoch = height.checked_div(p.progpow.epoch_length).unwrap_or(0);
         let mut header = BlockHeader {
             version: 1,
             chain_id: p.chain_id,
@@ -559,7 +561,7 @@ pub(crate) mod tests {
             "chain_id": p.chain_id,
             "genesis_hash": "ab".repeat(32),
             "algo": p.pow.algo_name(),
-            "epoch": height / p.progpow.epoch_length,
+            "epoch": epoch,
             "template": "11".repeat(32),
             "pow_preimage": format!("0x{}", header.pow_preimage_hash().to_hex()),
             "height": height,
