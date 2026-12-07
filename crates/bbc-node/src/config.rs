@@ -207,6 +207,15 @@ pub struct NodeConfig {
     /// Serve the read-only peer list (`admin_peers`, `GET /admin/peers`) to loopback
     /// callers without an admin token. Never served to remote callers. Default off.
     pub rpc_peer_list: bool,
+    /// Grant loopback privileges on `rpc_bind` (default `true`). `false` is the
+    /// proxied-listener mode (HoS E2R-a): no caller on `rpc_bind` is ever local, whatever
+    /// its headers, so a reverse proxy in front of it cannot hand out mining, admin or the
+    /// peer list. Run the operator's own calls on `rpc_operator_bind`.
+    pub rpc_trust_loopback: bool,
+    /// Second RPC listener for the operator (loopback only, never proxied), with loopback
+    /// privileges: mining, `rpc_peer_list`, the mining budget. `None` (default): off. Only
+    /// allowed together with `rpc_trust_loopback = false`.
+    pub rpc_operator_bind: Option<SocketAddr>,
     /// MCP (Model Context Protocol) HTTP endpoint `POST /mcp` over this node's state.
     /// `None` (default): off. Must be a loopback address. Read tools mirror the RPC read
     /// methods; there are never signing, wallet or admin tools.
@@ -257,6 +266,8 @@ impl Default for NodeConfig {
             rpc_allow_writes: false,
             rpc_limits: RpcLimits::default(),
             rpc_peer_list: false,
+            rpc_trust_loopback: true,
+            rpc_operator_bind: None,
             mcp_bind: None,
             rpc_call_gas_cap: 5_000_000,
             mcp_allow_writes: false,
@@ -287,6 +298,8 @@ impl std::fmt::Debug for NodeConfig {
             .field("rpc_allow_writes", &self.rpc_allow_writes)
             .field("rpc_limits", &self.rpc_limits)
             .field("rpc_peer_list", &self.rpc_peer_list)
+            .field("rpc_trust_loopback", &self.rpc_trust_loopback)
+            .field("rpc_operator_bind", &self.rpc_operator_bind)
             .field("mcp_bind", &self.mcp_bind)
             .field("rpc_call_gas_cap", &self.rpc_call_gas_cap)
             .field("mcp_allow_writes", &self.mcp_allow_writes)
@@ -494,6 +507,23 @@ impl NodeConfig {
             return Err(ConfigError::Range(
                 "rpc_bind must be a loopback address (public RPC is not supported yet; see docs/NODE.md)",
             ));
+        }
+        if let Some(op) = self.rpc_operator_bind {
+            if !op.ip().is_loopback() {
+                return Err(ConfigError::Range(
+                    "rpc_operator_bind must be a loopback address",
+                ));
+            }
+            if self.rpc_trust_loopback || !self.rpc {
+                return Err(ConfigError::Range(
+                    "rpc_operator_bind needs rpc = true and rpc_trust_loopback = false",
+                ));
+            }
+            if op == self.rpc_bind || self.mcp_bind == Some(op) {
+                return Err(ConfigError::Range(
+                    "rpc_operator_bind must differ from rpc_bind and mcp_bind",
+                ));
+            }
         }
         if self.network != "regtest" && !self.genesis_alloc.is_empty() {
             return Err(ConfigError::Range("genesis_alloc is regtest-only"));

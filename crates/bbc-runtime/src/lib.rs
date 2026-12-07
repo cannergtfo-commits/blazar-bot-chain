@@ -71,6 +71,46 @@ pub mod modules {
     pub const AUTH: u32 = 6;
 }
 
+/// Upper bound of the BBC a transaction can move out of its sender's balance besides gas
+/// fees: the transferred / attached `value`, native-module amounts (vault stake, channel
+/// escrow, BBC swap legs; see [`native::bbc_outflow_bound`]) and the signed
+/// `max_storage_deposit`. A session `EXECUTE` counts its inner action. Mempool policy only
+/// (the node's pending-chain funding rule, HoS E2R-f); consensus checks `max fee + value`
+/// up front and the rest during execution. `None` on overflow.
+pub fn max_bbc_outflow<S: StateView>(s: &S, tx: &SignedTx) -> Option<u128> {
+    let body = &tx.body;
+    let inner;
+    let action: &Action = match &body.action {
+        Action::Native {
+            module: modules::AUTH,
+            method,
+            args,
+        } => match session::parse(*method, args) {
+            Ok(session::Call::Execute(_, a)) => {
+                inner = a;
+                &inner
+            }
+            _ => &body.action,
+        },
+        a => a,
+    };
+    let out = match action {
+        Action::Transfer { amount, .. } | Action::CallContract { value: amount, .. } => amount.0,
+        Action::Native {
+            module: modules::VAULT,
+            method,
+            args,
+        } => vault::bbc_outflow_bound(*method, args),
+        Action::Native {
+            module,
+            method,
+            args,
+        } => native::bbc_outflow_bound(s, &body.sender, *module, *method, args),
+        _ => 0,
+    };
+    out.checked_add(body.max_storage_deposit)
+}
+
 /// Gas schedule (Phase-1 proposal; tuned by benchmarks on the real backend).
 pub mod gas {
     /// Base cost of any transaction.

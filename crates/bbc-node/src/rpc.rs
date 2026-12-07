@@ -23,7 +23,18 @@ pub fn server_config(cfg: &crate::NodeConfig) -> bbc_rpc::server::ServerConfig {
     };
     sc.api.allow_writes = cfg.rpc_allow_writes;
     sc.api.peer_list = cfg.rpc_peer_list;
+    sc.trust_loopback = cfg.rpc_trust_loopback;
     sc
+}
+
+/// Operator listener (`rpc_operator_bind`, HoS E2R-a): the same API with loopback
+/// privileges, on its own address, rate limiter and mining budget. `None` when off.
+pub fn operator_server_config(cfg: &crate::NodeConfig) -> Option<bbc_rpc::server::ServerConfig> {
+    let bind = cfg.rpc_operator_bind?;
+    let mut sc = server_config(cfg);
+    sc.bind = bind;
+    sc.trust_loopback = true;
+    Some(sc)
 }
 
 /// Max bytes of events files one `bbc_getLogs` call reads (review W3-A).

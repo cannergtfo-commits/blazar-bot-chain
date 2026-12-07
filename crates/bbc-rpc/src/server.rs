@@ -3,14 +3,14 @@
 //!
 //! Hardening:
 //! * binds `127.0.0.1:8645` by default and refuses a non-loopback address unless
-//!   `allow_public_bind` is set; `bbc-node` does not set it (public RPC is not supported
-//!   yet, docs/NODE.md "Public RPC"). **Never put a reverse proxy in front of the
-//!   loopback listener** (N3): loopback privileges (admin, peer list, mining budget,
-//!   rate-limit key) are keyed on the TCP peer address, and a local proxy makes every
-//!   remote client loopback. Forwarding headers are never trusted as a client address
-//!   (spoofable); as a safety net, a request carrying `Forwarded`, `X-Forwarded-For` or
-//!   `X-Real-IP` loses loopback privileges (HoS F2). That does not make a proxy safe: a
-//!   request without the header is local again. See docs/NODE.md;
+//!   `allow_public_bind` is set; `bbc-node` does not set it (docs/NODE.md "Public RPC").
+//!   Loopback privileges (admin, peer list, mining methods and budget) are keyed on the
+//!   TCP peer address, so a same-host proxy makes every remote client loopback. Two
+//!   layers: a request carrying any [`FORWARDING_HEADERS`] entry is never local (HoS F2,
+//!   E2R-c; a safety net, since a header-less path is local again), and
+//!   [`ServerConfig::trust_loopback`] `= false` turns loopback privileges off for the
+//!   whole listener (proxied-listener mode, HoS E2R-a; fail-closed). Relayed requests use
+//!   their own rate buckets, never the operator's (E2R-b);
 //! * body limit (413), JSON content type required on POST (forces a CORS preflight, which
 //!   fails because no CORS headers are sent: blocks browser CSRF against localhost);
 //! * global concurrency limit, per-request timeout, backend work on the blocking pool;
@@ -78,6 +78,13 @@ pub struct ServerConfig {
     /// allowlist). Compared as hostnames, without a port. **Required (non-empty) for a
     /// public bind**: the node refuses to start without it.
     pub allowed_hosts: Vec<String>,
+    /// Grant loopback privileges (admin with the token, `rpc_peer_list`, mining methods,
+    /// the mining budget) to header-less loopback callers on a loopback listener. `false`
+    /// (proxied-listener mode, HoS E2R-a): **no caller on this listener is ever local**,
+    /// whatever its headers; the operator uses a second loopback listener with this on.
+    /// Requests from loopback are then keyed by the forwarded client address for rate
+    /// limiting (E2R-b).
+    pub trust_loopback: bool,
 }
 
 impl Default for ServerConfig {
@@ -96,6 +103,7 @@ impl Default for ServerConfig {
             sse_max_lifetime: Duration::from_secs(3600),
             sse_poll: Duration::from_secs(1),
             allowed_hosts: Vec::new(),
+            trust_loopback: true,
         }
     }
 }
@@ -216,9 +224,13 @@ struct AppState {
     api: Api,
     limiter: Arc<RateLimiter>,
     mining_limiter: Option<Arc<RateLimiter>>,
+    /// Requests relayed by a proxy (forwarding header, or any loopback request on a
+    /// proxied listener) never share the operator's general bucket (E2R-b).
+    proxied_limiter: Arc<RateLimiter>,
     limit_log: Arc<std::sync::Mutex<LimitLog>>,
     admin_token: Option<Arc<[u8]>>,
     loopback_listener: bool,
+    trust_loopback: bool,
     sse: Arc<Semaphore>,
     timeout: Duration,
     sse_max_lifetime: Duration,
@@ -234,11 +246,71 @@ struct Docs {
     agent: String,
 }
 
-/// Proxy forwarding headers: their presence (any value) marks a relayed request.
-pub const FORWARDING_HEADERS: [&str; 3] = ["forwarded", "x-forwarded-for", "x-real-ip"];
+/// Proxy / CDN forwarding headers: the presence of any (any value) marks a relayed
+/// request (HoS F2, E2R-c). A safety net only: a proxy path that adds none of them is
+/// indistinguishable from a local call, which is why a proxied listener runs with
+/// [`ServerConfig::trust_loopback`] off.
+pub const FORWARDING_HEADERS: &[&str] = &[
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+    "via",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "x-original-forwarded-for",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+];
 
 fn forwarded(headers: &HeaderMap) -> bool {
     FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+/// The client address a proxy reports: the right-most `X-Forwarded-For` entry (the one
+/// the proxy itself appended), else `X-Real-IP`, else the last `Forwarded: for=`. Only
+/// used as a rate-limit key on a proxied listener; never for privileges.
+fn forwarded_client(headers: &HeaderMap) -> Option<std::net::IpAddr> {
+    fn ip(s: &str) -> Option<std::net::IpAddr> {
+        let s = s.trim().trim_matches('"');
+        if let Ok(a) = s.parse::<std::net::IpAddr>() {
+            return Some(a);
+        }
+        if let Ok(sa) = s.parse::<SocketAddr>() {
+            return Some(sa.ip());
+        }
+        s.trim_start_matches('[')
+            .split(']')
+            .next()
+            .and_then(|x| x.parse().ok())
+    }
+    let last = |name: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .next_back()
+            .map(str::to_string)
+    };
+    if let Some(v) = last("x-forwarded-for") {
+        return v.rsplit(',').next().and_then(ip);
+    }
+    if let Some(v) = last("x-real-ip") {
+        return ip(&v);
+    }
+    let v = last("forwarded")?;
+    let elem = v.rsplit(',').next()?;
+    elem.split(';').find_map(|kv| {
+        let (k, val) = kv.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("for")
+            .then(|| ip(val))
+            .flatten()
+    })
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -259,11 +331,23 @@ impl AppState {
         mining_only: bool,
     ) -> Result<(), Duration> {
         let local = self.is_local(peer, headers);
-        let (lim, mining) = match &self.mining_limiter {
-            Some(m) if local && mining_only => (m, true),
-            _ => (&self.limiter, false),
+        let proxied = peer.ip().is_loopback() && (forwarded(headers) || !self.trust_loopback);
+        let (lim, mining, key) = match &self.mining_limiter {
+            Some(m) if local && mining_only => (m, true, peer.ip()),
+            _ if proxied => {
+                // Proxied listener: the proxy is the only loopback client, so its report of
+                // the client address keys the bucket (unparsable: one shared bucket).
+                // Default listener: one "proxied" bucket, apart from the operator's.
+                let key = if self.trust_loopback {
+                    peer.ip()
+                } else {
+                    forwarded_client(headers).unwrap_or(peer.ip())
+                };
+                (&self.proxied_limiter, false, key)
+            }
+            _ => (&self.limiter, false, peer.ip()),
         };
-        let r = lim.check(peer.ip(), cost);
+        let r = lim.check(key, cost);
         if r.is_err() {
             self.note_limited(mining);
         }
@@ -293,13 +377,16 @@ impl AppState {
         }
     }
 
-    /// Loopback listener, loopback peer, and no proxy forwarding headers. A request that
-    /// carries `Forwarded`, `X-Forwarded-For` or `X-Real-IP` was relayed by a proxy for
-    /// someone else (HoS F2 / BUG-6), so it never gets loopback privileges: mining,
-    /// admin, `rpc_peer_list` and the mining rate budget are refused, whatever the header
-    /// values say (they are never trusted as a client address either).
+    /// Loopback privileges: only with `trust_loopback` on (never on a proxied listener,
+    /// HoS E2R-a), on a loopback listener, from a loopback peer, without any proxy
+    /// forwarding header ([`FORWARDING_HEADERS`]; HoS F2 / E2R-c). Mining, admin,
+    /// `rpc_peer_list` and the mining rate budget are refused otherwise, whatever the
+    /// header values say (they are never trusted as a client address for privileges).
     fn is_local(&self, peer: SocketAddr, headers: &HeaderMap) -> bool {
-        self.loopback_listener && peer.ip().is_loopback() && !forwarded(headers)
+        self.trust_loopback
+            && self.loopback_listener
+            && peer.ip().is_loopback()
+            && !forwarded(headers)
     }
 
     fn caller(&self, peer: SocketAddr, headers: &HeaderMap) -> Caller {
@@ -321,9 +408,11 @@ pub fn router(backend: Arc<dyn StateBackend>, cfg: &ServerConfig, listener: Sock
         api: Api::new(backend, cfg.api),
         limiter: Arc::new(RateLimiter::new(cfg.rate)),
         mining_limiter: cfg.mining_rate.map(|r| Arc::new(RateLimiter::new(r))),
+        proxied_limiter: Arc::new(RateLimiter::new(cfg.rate)),
         limit_log: Arc::new(std::sync::Mutex::new(LimitLog::default())),
         admin_token: cfg.admin_token.as_ref().map(|t| Arc::from(t.as_bytes())),
         loopback_listener: listener.ip().is_loopback(),
+        trust_loopback: cfg.trust_loopback,
         sse: Arc::new(Semaphore::new(cfg.max_sse)),
         timeout: cfg.timeout,
         sse_max_lifetime: cfg.sse_max_lifetime,

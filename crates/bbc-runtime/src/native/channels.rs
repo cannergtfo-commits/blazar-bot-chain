@@ -127,6 +127,23 @@ pub enum Op {
     },
 }
 
+/// BBC `caller` escrows through `op` at most (its deposit on `OPEN` / `JOIN`); 0 otherwise.
+pub(super) fn bbc_outflow_bound<S: StateView>(s: &S, caller: &Address, op: &Op) -> u128 {
+    match op {
+        Op::Open { parts, .. } => parts
+            .iter()
+            .filter(|(a, _)| a == caller)
+            .fold(0u128, |acc, (_, d)| acc.saturating_add(*d)),
+        Op::Join { ch } => load(s, ch).map_or(0, |c| {
+            c.parts
+                .iter()
+                .filter(|p| p.addr == *caller)
+                .fold(0u128, |acc, p| acc.saturating_add(p.deposit))
+        }),
+        _ => 0,
+    }
+}
+
 fn parse_signed(r: &mut Rd<'_>) -> Result<(State, Vec<Sig>), NativeError> {
     let seq = u64_(r)?;
     let final_ = super::flag(r)?;

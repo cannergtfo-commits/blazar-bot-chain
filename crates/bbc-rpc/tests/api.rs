@@ -1046,7 +1046,7 @@ async fn forwarded_requests_lose_loopback_privileges() {
         send(&app, post_rpc(rpc("bbc_getWork"), None)).await.1["error"]["code"]
             != errors::METHOD_NOT_FOUND
     );
-    for h in bbc_rpc::server::FORWARDING_HEADERS {
+    for &h in bbc_rpc::server::FORWARDING_HEADERS {
         for (m, token) in [
             ("admin_peers", None),
             ("admin_peers", Some(TOKEN)),

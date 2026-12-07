@@ -30,7 +30,7 @@ use crate::BlockEnv;
 use crate::codec::Rd;
 use crate::deposit::{self, DepositMeter};
 use bbc_consensus::miner_pool::{is_reserved_address, native_module_address};
-use bbc_state::StateWrite;
+use bbc_state::{StateView, StateWrite};
 use bbc_types::{Address, Amount};
 use bbc_vm::VmError;
 
@@ -214,6 +214,24 @@ impl<S: StateWrite> Ctx<'_, S> {
             .ok_or(NativeError::Overflow)?;
         self.state.set_account(*to, t);
         Ok(())
+    }
+}
+
+/// Upper bound of the BBC that a call by `caller` moves out of `caller`'s balance: channel
+/// escrow deposits and BBC swap legs. Reads the channel / offer record where the amount is
+/// stored there (`JOIN`, `ACCEPT_OFFER`). Mempool policy only (the node's `max_cost`), never
+/// consensus; unparsable calls and missing records give 0 (they fail at execution anyway).
+pub fn bbc_outflow_bound<S: StateView>(
+    s: &S,
+    caller: &Address,
+    module: u32,
+    method: u32,
+    args: &[u8],
+) -> u128 {
+    match Op::parse(module, method, args) {
+        Ok(Op::Channels(o)) => channels::bbc_outflow_bound(s, caller, &o),
+        Ok(Op::Nfts(o)) => nfts::bbc_outflow_bound(s, caller, &o),
+        _ => 0,
     }
 }
 
