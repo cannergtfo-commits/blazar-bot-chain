@@ -163,8 +163,8 @@ impl Job {
     /// Parse and check a getwork v2 `bbc_getWork` result (docs/MINING-RPC.md). The node
     /// must name the miner's network, chain id, genesis (when known) and algorithm; the
     /// miner rebuilds the header from the sent fields, recomputes the PoW pre-image, and
-    /// checks that every coinbase output pays `policy.payout` and that the coinbase is
-    /// leaf 0 of the header's `tx_root`. Chain or payout mismatches are
+    /// checks that every coinbase output (if any) pays `policy.payout` and that the
+    /// coinbase is leaf 0 of the header's `tx_root`. An empty coinbase is valid. Chain or payout mismatches are
     /// [`MinerError::Config`] (fatal); malformed or inconsistent templates are
     /// [`MinerError::BadWork`]. Unknown fields are ignored.
     pub fn from_work(v: &Value, policy: &WorkPolicy<'_>) -> Result<CheckedWork, MinerError> {
@@ -249,12 +249,11 @@ impl Job {
         if hash_field(v, "pow_preimage")? != pow_preimage {
             return Err(bad("pow_preimage does not match the header fields"));
         }
-        // Payout: every coinbase output must pay the miner's address.
+        // Payout: every coinbase output must pay the miner's address. An empty
+        // coinbase is valid when the claim is below the dust floor (testnet
+        // slow-start); "every output pays --address" then holds vacuously.
         let cb = field(v, "coinbase")?;
         let outs = list(cb, "outputs")?;
-        if outs.is_empty() {
-            return Err(bad("coinbase has no outputs"));
-        }
         let mut outputs = Vec::with_capacity(outs.len());
         for o in outs {
             let a = str_field(o, "address")?;
@@ -387,6 +386,10 @@ pub(crate) mod tests {
         assert_eq!(c.genesis, Hash32([0xab; 32]));
         // Two outputs both paying us, no other txs.
         assert!(Job::from_work(&work_with(&[(payout(), 1), (payout(), 2)], 0), &policy()).is_ok());
+        // Empty coinbase (below-dust claim) is accepted when the tx_root matches.
+        let empty = Job::from_work(&work_with(&[], 0), &policy()).expect("empty coinbase");
+        assert_eq!(empty.job.height, 5);
+        assert!(Job::from_work(&work_with(&[], 3), &policy()).is_ok());
         for (k, bad) in [
             ("target", json!("00".repeat(32))),
             ("target", json!("7f")),
