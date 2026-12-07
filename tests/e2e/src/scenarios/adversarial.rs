@@ -627,18 +627,17 @@ pub fn public_bind_refused(c: &mut Ctx, ext_ip: &str) -> Outcome {
     ))
 }
 
-/// A transparent TCP proxy on a non-loopback address in front of a node's loopback RPC
-/// (the documented way to publish a node): what can a remote caller reach?
-pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
-    if ext_ip.is_empty() {
-        return Skip("no non-loopback IPv4 address on this host".into());
-    }
-    let upstream = c.net.nodes[0].rpc_addr;
-    let lst = tri!(std::net::TcpListener::bind((ext_ip, 0)).map_err(|e| e.to_string()));
-    let front = tri!(lst.local_addr().map_err(|e| e.to_string()));
+/// A transparent TCP proxy on `ext_ip` in front of `upstream` (adds no header). Returns the
+/// front address and a stopper.
+fn tcp_proxy(
+    ext_ip: &str,
+    upstream: std::net::SocketAddr,
+) -> Result<(std::net::SocketAddr, impl FnOnce()), String> {
+    let lst = std::net::TcpListener::bind((ext_ip, 0)).map_err(|e| e.to_string())?;
+    let front = lst.local_addr().map_err(|e| e.to_string())?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st = stop.clone();
-    tri!(lst.set_nonblocking(true).map_err(|e| e.to_string()));
+    lst.set_nonblocking(true).map_err(|e| e.to_string())?;
     let th = std::thread::spawn(move || {
         while !st.load(std::sync::atomic::Ordering::Relaxed) {
             match lst.accept() {
@@ -664,70 +663,114 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
             }
         }
     });
-    let call_h = |host: &str,
-                  extra: &str,
-                  method: &str,
-                  params: serde_json::Value|
-     -> Result<crate::http::Resp, String> {
-        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-        let head = format!(
-            "POST /rpc HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}",
-            body.len()
-        );
-        http::raw(front, &head, body.as_bytes(), Duration::from_secs(10))
+    Ok((front, move || {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = th.join();
+    }))
+}
+
+fn rpc_at(
+    addr: std::net::SocketAddr,
+    host: &str,
+    extra: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<crate::http::Resp, String> {
+    let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+    let head = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}",
+        body.len()
+    );
+    http::raw(addr, &head, body.as_bytes(), Duration::from_secs(10))
+}
+
+fn served(r: &crate::http::Resp) -> bool {
+    r.json().ok().is_some_and(|v| v.get("result").is_some())
+}
+
+/// Publishing a node behind a proxy (HoS E2R-a, BUG-6 / F2): a node in proxied-listener
+/// mode (`rpc_trust_loopback = false` + `rpc_operator_bind`) behind a plain TCP proxy on a
+/// non-loopback address. No remote caller may reach mining or admin methods, with or
+/// without forwarding headers; the operator listener keeps them. Also records that the
+/// default listener behind a header-less proxy is still local (why the mode is required).
+pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
+    if ext_ip.is_empty() {
+        return Skip("no non-loopback IPv4 address on this host".into());
+    }
+    let opts = crate::net::NodeOpts {
+        proxied: true,
+        ..Default::default()
     };
-    let call =
-        |host: &str, method: &str, params: serde_json::Value| call_h(host, "", method, params);
+    let g = c.net.add("G-proxied", opts);
+    tri!(c.net.start(g, &[0]));
+    let upstream = c.net.nodes[g].rpc_addr;
+    let Some(operator) = c.net.nodes[g].operator_addr else {
+        return Fail("proxied node without an operator listener".into());
+    };
     let pay = c.kv_wallet("miner-a");
-    let foreign = call(&front.to_string(), "bbc_chainInfo", json!([]));
-    let gw = call("127.0.0.1", "bbc_getWork", json!([pay]));
-    let ap = call("127.0.0.1", "admin_peers", json!([]));
-    // HoS F2: a proxy that sets a forwarding header must not pass loopback privileges on.
-    let mut fwd = Vec::new();
+    let (front, stop) = tri!(tcp_proxy(ext_ip, upstream));
+    let foreign = rpc_at(front, &front.to_string(), "", "bbc_chainInfo", json!([]));
+    let read = rpc_at(front, "127.0.0.1", "", "bbc_chainInfo", json!([]));
+    let mut probes = Vec::new();
     for h in [
+        "",
         "X-Forwarded-For: 198.51.100.7\r\n",
         "Forwarded: for=198.51.100.7\r\n",
         "X-Real-IP: 198.51.100.7\r\n",
+        "Via: 1.1 proxy\r\n",
+        "CF-Connecting-IP: 198.51.100.7\r\n",
     ] {
-        fwd.push((
-            h.trim_end().to_string(),
-            call_h("127.0.0.1", h, "bbc_getWork", json!([pay])),
-        ));
-        fwd.push((
-            h.trim_end().to_string(),
-            call_h("127.0.0.1", h, "admin_peers", json!([])),
-        ));
+        for (m, p) in [("bbc_getWork", json!([pay])), ("admin_peers", json!([]))] {
+            probes.push((
+                h.trim_end().to_string(),
+                m,
+                rpc_at(front, "127.0.0.1", h, m, p),
+            ));
+        }
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = th.join();
-    for (h, r) in fwd {
+    stop();
+    // Default listener (node A) behind the same kind of proxy, header-less: still local.
+    let (front_a, stop_a) = tri!(tcp_proxy(ext_ip, c.net.nodes[0].rpc_addr));
+    let default_gw = rpc_at(front_a, "127.0.0.1", "", "bbc_getWork", json!([pay]));
+    stop_a();
+    let op_gw = rpc_at(operator, "127.0.0.1", "", "bbc_getWork", json!([pay]));
+    let op_ap = rpc_at(operator, "127.0.0.1", "", "admin_peers", json!([]));
+    c.net.stop(g);
+    for (h, m, r) in probes {
         let r = tri!(r);
-        let served = r.json().ok().is_some_and(|v| v.get("result").is_some());
+        let hdr = if h.is_empty() {
+            "no forwarding header"
+        } else {
+            h.as_str()
+        };
         ensure!(
-            !served,
-            "F2: a proxied request carrying `{h}` was served a loopback-only method: {}",
+            !served(&r),
+            "E2R-a / BUG-6: proxied listener served {m} to a remote caller ({hdr}): {}",
             crate::http::trunc(&String::from_utf8_lossy(&r.body))
         );
     }
     let foreign = tri!(foreign);
-    let gw = tri!(gw);
-    let ap = tri!(ap);
     ensure!(
         foreign.status == 403,
         "proxied call with the public Host header: HTTP {}",
         foreign.status
     );
-    let gw_served = gw.json().ok().is_some_and(|v| v.get("result").is_some());
-    let ap_served = ap.json().ok().is_some_and(|v| v.get("result").is_some());
-    if gw_served || ap_served {
-        return Fail(format!(
-            "BUG-6: behind a plain TCP proxy on {front} every caller looks loopback: a remote client that sends `Host: 127.0.0.1` gets bbc_getWork {} and admin_peers {} (rate limits also collapse into one bucket). The DNS-rebinding guard only stops browsers. Requests carrying Forwarded / X-Forwarded-For / X-Real-IP are refused both (F2 fix); a proxy that adds none stays unsafe (NODE.md \"Public RPC\": not supported yet).",
-            if gw_served { "SERVED" } else { "hidden" },
-            if ap_served { "SERVED" } else { "hidden" }
-        ));
-    }
+    ensure!(served(&tri!(read)), "reads via the proxy not served");
+    let (op_gw, op_ap) = (tri!(op_gw), tri!(op_ap));
+    ensure!(
+        served(&op_gw) && served(&op_ap),
+        "operator listener lost its privileges: getWork {} / admin_peers {}",
+        crate::http::trunc(&String::from_utf8_lossy(&op_gw.body)),
+        crate::http::trunc(&String::from_utf8_lossy(&op_ap.body))
+    );
+    let default_local = served(&tri!(default_gw));
     Pass(format!(
-        "via a TCP proxy on {front}: public Host → 403; getWork / admin_peers hidden, also with forwarding headers"
+        "node in proxied-listener mode (rpc_trust_loopback = false) behind a TCP proxy on {front}: public Host → 403; reads served; getWork / admin_peers hidden with no header and with X-Forwarded-For / Forwarded / X-Real-IP / Via / CF-Connecting-IP; operator listener {operator} serves both. Default listener behind a header-less proxy: getWork {} (why NODE.md requires the mode)",
+        if default_local {
+            "still SERVED"
+        } else {
+            "hidden"
+        }
     ))
 }
 

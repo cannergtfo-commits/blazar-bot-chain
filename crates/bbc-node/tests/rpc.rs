@@ -149,6 +149,39 @@ fn server_config_maps_rpc_limits_and_flags() {
     assert!(s.api.allow_writes && s.api.peer_list);
 }
 
+/// HoS E2R-a: proxied-listener mode. `rpc_trust_loopback = false` turns loopback
+/// privileges off on `rpc_bind`; `rpc_operator_bind` is a second loopback listener with
+/// them, and is only accepted together with the mode.
+#[test]
+fn proxied_listener_mode_and_operator_listener_config() {
+    use bbc_node::NodeConfig;
+    let c = NodeConfig::default();
+    assert!(c.rpc_trust_loopback && c.rpc_operator_bind.is_none());
+    assert!(bbc_node::rpc::server_config(&c).trust_loopback);
+    assert!(bbc_node::rpc::operator_server_config(&c).is_none());
+    let mut p = NodeConfig::from_toml(
+        "rpc_allow_writes = true\nrpc_peer_list = true\nrpc_trust_loopback = false\nrpc_operator_bind = \"127.0.0.1:8646\"\n",
+    )
+    .unwrap();
+    p.validate().unwrap();
+    let public = bbc_node::rpc::server_config(&p);
+    assert!(!public.trust_loopback);
+    let op = bbc_node::rpc::operator_server_config(&p).unwrap();
+    assert!(op.trust_loopback);
+    assert_eq!(op.bind, "127.0.0.1:8646".parse().unwrap());
+    assert!(op.mining_rate.is_some() && op.api.peer_list && op.api.allow_writes);
+    // Refused: operator listener without the mode, non-loopback, or on rpc_bind.
+    for bad in [
+        "rpc_operator_bind = \"127.0.0.1:8646\"\n",
+        "rpc_trust_loopback = false\nrpc_operator_bind = \"10.0.0.5:8646\"\n",
+        "rpc_trust_loopback = false\nrpc_operator_bind = \"127.0.0.1:8645\"\n",
+    ] {
+        assert!(NodeConfig::from_toml(bad).is_err(), "{bad}");
+    }
+    p.rpc_operator_bind = None;
+    p.validate().unwrap(); // the mode alone is fine (no mining / admin at all)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn getwork_waits_while_chain_time_is_near_the_future_limit() {
     use bbc_node::NodeConfig;

@@ -330,8 +330,14 @@ mod node {
             gas_limit: gas,
             max_fee_per_gas: p.min_base_fee * 4 + 2_000_000_000,
             max_priority_fee_per_gas: 1_000_000_000,
+            // e2e-r3 (E2R-f): max_cost counts the signed deposit cap, so plain transfers
+            // sign none (a miner's 2.5 BBC can't cover a 10,000 BBC cap).
+            max_storage_deposit: if matches!(action, Action::Transfer { .. }) {
+                0
+            } else {
+                10u128.pow(22)
+            },
             action,
-            max_storage_deposit: 10u128.pow(22),
         };
         let sig = from
             .kp

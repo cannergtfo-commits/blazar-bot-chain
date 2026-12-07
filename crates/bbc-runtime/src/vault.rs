@@ -130,6 +130,15 @@ pub fn check_static(method: u32, args: &[u8]) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// BBC a vault call moves out of the sender's balance at most (`STAKE` amount); 0 otherwise.
+/// Mempool policy only (the node's `max_cost`).
+pub fn bbc_outflow_bound(method: u32, args: &[u8]) -> u128 {
+    match method {
+        methods::STAKE => amount_arg(args).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Global vault record: the accumulator plus the height of the last `on_block`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VaultState {

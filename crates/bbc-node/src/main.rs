@@ -66,6 +66,8 @@ fn main() {
             rpc_bind = %cfg.rpc_bind,
             rpc_writes = cfg.rpc_allow_writes,
             rpc_peer_list = cfg.rpc_peer_list,
+            rpc_trust_loopback = cfg.rpc_trust_loopback,
+            rpc_operator = cfg.rpc_operator_bind.map(|a| a.to_string()).unwrap_or_else(|| "off".into()),
             mcp = cfg.mcp_bind.map(|a| a.to_string()).unwrap_or_else(|| "off".into()),
             mcp_writes = cfg.mcp_allow_writes,
             "node started"
@@ -79,6 +81,14 @@ fn main() {
             });
         }
         if cfg.rpc {
+            if let Some(osc) = bbc_node::rpc::operator_server_config(&cfg) {
+                let ob = Arc::new(bbc_node::rpc::NodeBackend::new(node.clone()));
+                tokio::spawn(async move {
+                    if let Err(e) = bbc_rpc::server::serve(ob, osc).await {
+                        fail(&format!("rpc operator listener: {e}"));
+                    }
+                });
+            }
             let backend = Arc::new(bbc_node::rpc::NodeBackend::new(node.clone()));
             let sc = bbc_node::rpc::server_config(&cfg);
             if let Err(e) = bbc_rpc::server::serve(backend, sc).await {

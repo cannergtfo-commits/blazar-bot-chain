@@ -152,6 +152,21 @@ impl Asset {
     }
 }
 
+/// BBC `caller` pays through `op` at most: the `want` leg of an offer it accepts, if that
+/// leg is BBC. Creating an offer escrows nothing. 0 otherwise.
+pub(super) fn bbc_outflow_bound<S: StateView>(s: &S, _caller: &Address, op: &Op) -> u128 {
+    match op {
+        Op::AcceptOffer { offer } => match load_offer(s, offer) {
+            Ok(Offer {
+                want: Asset::Bbc { amount },
+                ..
+            }) => amount,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Parsed NFT call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]

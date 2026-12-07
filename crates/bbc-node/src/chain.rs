@@ -33,7 +33,7 @@ use bbc_types::block::{CoinbaseOutput, tx_root_leaves};
 use bbc_types::encode::Canonical;
 use bbc_types::params::ChainParams;
 use bbc_types::{Address, Block, BlockHeader, Hash32, SignedTx};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -178,17 +178,27 @@ pub enum AdmitError {
 /// Σ `gas_limit` of one sender's pending txs is capped at this many block gas limits.
 pub const MAX_PENDING_GAS_BLOCKS: u64 = 2;
 
-/// Most a tx can take from its sender's spendable balance up front: `gas_limit ×
-/// max_fee_per_gas + value` (the runtime's own pre-check). `None` on overflow.
-pub fn max_cost(tx: &SignedTx) -> Option<u128> {
-    let value = match &tx.body.action {
-        bbc_types::Action::Transfer { amount, .. }
-        | bbc_types::Action::CallContract { value: amount, .. } => amount.0,
-        _ => 0,
-    };
+/// Re-admission of reorged-out txs (HoS E2R-d): dry-run gas spent per chain-lock hold
+/// at the end of a reorg, in block gas limits. The rest waits in a backlog that later
+/// admissions, templates and block connections drain [`READMIT_CHUNK_BLOCKS`] at a time.
+pub const READMIT_GAS_BLOCKS: u64 = 2;
+/// Backlog drained per later chain-lock hold (admission, template), in block gas limits.
+pub const READMIT_CHUNK_BLOCKS: u64 = 1;
+/// Wall-clock cap per re-admission step, whatever the gas estimate says.
+pub const READMIT_TIME: Duration = Duration::from_millis(100);
+/// Most reorged-out txs kept waiting for re-admission; older entries beyond it are dropped
+/// (their senders rebroadcast).
+pub const MAX_READMIT_BACKLOG: usize = 65_536;
+
+/// Most a tx can take from its sender's spendable balance: `gas_limit × max_fee_per_gas`
+/// plus [`bbc_runtime::max_bbc_outflow`] (value, native-module amounts such as vault
+/// stakes, channel escrow and BBC swap legs, and the signed `max_storage_deposit`; a
+/// session `EXECUTE` counts its inner action). Policy for the pending chain (HoS F1,
+/// E2R-f); stricter than the runtime's up-front `max fee + value`. `None` on overflow.
+pub fn max_cost<S: StateView>(state: &S, tx: &SignedTx) -> Option<u128> {
     u128::from(tx.body.gas_limit)
         .checked_mul(tx.body.max_fee_per_gas)?
-        .checked_add(value)
+        .checked_add(bbc_runtime::max_bbc_outflow(state, tx)?)
 }
 
 /// A block template for mining.
@@ -229,6 +239,8 @@ pub struct ChainManager {
     pub mempool: Mempool,
     /// Recently rejected wtxids (never witness failures).
     pub rejects: RejectCache,
+    /// Reorged-out txs waiting for re-admission, in (sender, nonce) order (E2R-d/e).
+    readmit: VecDeque<SignedTx>,
 }
 
 /// Tx errors that prove the relaying peer sent garbage whatever the state or timing
@@ -328,6 +340,7 @@ impl ChainManager {
             progress_log: (None, 0),
             mempool,
             rejects,
+            readmit: VecDeque::new(),
         })
     }
 
@@ -939,9 +952,16 @@ impl ChainManager {
             let _ = self.store.put_tip(&self.tip_id());
             self.log_activation(&act, old_tip, old_height);
         }
-        // Re-admit transactions of disconnected blocks (best effort, bounded by the pool).
-        for t in back {
-            let _ = self.admit(t);
+        // Re-admit transactions of disconnected blocks (best effort, bounded by the pool),
+        // lowest nonce first per sender so chains spanning several disconnected blocks
+        // survive (E2R-e), under a dry-run gas budget per chain-lock hold (E2R-d).
+        if !back.is_empty() {
+            self.queue_readmit(back);
+            let budget = self
+                .params
+                .block_gas_limit
+                .saturating_mul(READMIT_GAS_BLOCKS);
+            self.readmit_step(budget);
         }
         // Pending txs may no longer be valid on the new branch (nonce taken, funds gone,
         // or a coinbase they spend is immature again). The check is arithmetic only (no
@@ -956,6 +976,73 @@ impl ChainManager {
             }
         }
         act
+    }
+
+    /// Add reorged-out txs to the re-admission backlog, sorted by (sender, nonce) and
+    /// de-duplicated; bounded by [`MAX_READMIT_BACKLOG`].
+    fn queue_readmit(&mut self, back: Vec<SignedTx>) {
+        let mut all: Vec<SignedTx> = self.readmit.drain(..).chain(back).collect();
+        all.sort_by_key(|t| (t.body.sender, t.body.nonce));
+        all.dedup_by_key(|t| t.body.txid());
+        if all.len() > MAX_READMIT_BACKLOG {
+            tracing::info!(
+                dropped = all.len().saturating_sub(MAX_READMIT_BACKLOG),
+                "mempool: re-admission backlog full, dropping reorged-out txs"
+            );
+            all.truncate(MAX_READMIT_BACKLOG);
+        }
+        self.readmit = all.into();
+    }
+
+    /// Reorged-out txs still waiting for re-admission.
+    pub fn readmit_backlog(&self) -> usize {
+        self.readmit.len()
+    }
+
+    /// Re-admit queued reorged-out txs until about `gas_budget` gas of dry runs (each tx
+    /// costs its sender's pending lower-nonce gas plus its own `gas_limit`) or
+    /// [`READMIT_TIME`] is spent; at least one tx per call. Returns the txs re-admitted.
+    pub fn readmit_step(&mut self, gas_budget: u64) -> usize {
+        let start = Instant::now();
+        let (mut spent, mut admitted) = (0u64, 0usize);
+        while let Some(t) = self.readmit.pop_front() {
+            let lower: u64 = self
+                .mempool
+                .sender_txs(&t.body.sender)
+                .into_iter()
+                .filter(|p| p.body.nonce < t.body.nonce)
+                .fold(0u64, |a, p| a.saturating_add(p.body.gas_limit));
+            let cost = lower.saturating_add(t.body.gas_limit);
+            if spent > 0
+                && (spent.saturating_add(cost) > gas_budget || start.elapsed() >= READMIT_TIME)
+            {
+                self.readmit.push_front(t);
+                break;
+            }
+            spent = spent.saturating_add(cost);
+            if self.admit_now(t).is_ok() {
+                admitted = admitted.saturating_add(1);
+            }
+        }
+        if !self.readmit.is_empty() {
+            tracing::debug!(
+                admitted,
+                backlog = self.readmit.len(),
+                "mempool: re-admission budget spent, continuing later"
+            );
+        }
+        admitted
+    }
+
+    /// Drain one chunk of the re-admission backlog (no-op when empty).
+    fn readmit_chunk(&mut self) {
+        if !self.readmit.is_empty() {
+            let budget = self
+                .params
+                .block_gas_limit
+                .saturating_mul(READMIT_CHUNK_BLOCKS);
+            self.readmit_step(budget);
+        }
     }
 
     /// Cheap per-sender admission budget, the same rule [`Self::revalidate_senders`]
@@ -985,7 +1072,7 @@ impl ChainManager {
         let need = lower
             .iter()
             .chain(std::iter::once(tx))
-            .try_fold(0u128, |acc, p| acc.checked_add(max_cost(p)?))
+            .try_fold(0u128, |acc, p| acc.checked_add(max_cost(&self.state, p)?))
             .ok_or(AdmitError::Invalid(TxError::Overflow))?;
         let balance = self.state.account(sender).balance.0;
         if need > balance {
@@ -1029,7 +1116,7 @@ impl ChainManager {
             let mut first_bad = None;
             for (i, p) in pending.iter().enumerate() {
                 let fits = p.body.nonce == next
-                    && max_cost(p)
+                    && max_cost(&self.state, p)
                         .and_then(|c| avail.checked_sub(c))
                         .is_some_and(|r| {
                             avail = r;
@@ -1107,8 +1194,14 @@ impl ChainManager {
     }
 
     /// Admit a transaction to the mempool: pool pre-checks, then a dry run against the
-    /// active state after the sender's pending lower-nonce txs. Returns the wtxid.
+    /// active state after the sender's pending lower-nonce txs. Returns the wtxid. Drains
+    /// one chunk of the reorg re-admission backlog first (E2R-d).
     pub fn admit(&mut self, tx: SignedTx) -> Result<Hash32, AdmitError> {
+        self.readmit_chunk();
+        self.admit_now(tx)
+    }
+
+    fn admit_now(&mut self, tx: SignedTx) -> Result<Hash32, AdmitError> {
         let wtxid = tx.wtxid();
         if self.rejects.contains(&wtxid) || self.mempool.contains_wtxid(&wtxid) {
             return Err(AdmitError::Known);
@@ -1225,6 +1318,7 @@ impl ChainManager {
         if bbc_consensus::is_reserved_address(&payout) {
             return Err("reserved payout".into());
         }
+        self.readmit_chunk();
         let parent = self.tip_header();
         let pid = parent.id();
         let recent = self.index.recent_times(&pid).ok_or("no recent times")?;
