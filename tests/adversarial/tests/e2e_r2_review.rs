@@ -1,7 +1,8 @@
 //! Security review of e2e-r2 @ d5c885d (F1 arithmetic reorg re-check + per-sender pending
 //! gas cap, F2 forwarding-header de-privileging, F3 all-sender re-check, balance lock
 //! fields). Defense-in-depth checks only; no exploit payloads. `finding_*` tests PASS
-//! while the documented gap exists; flip them when it is fixed.
+//! while the documented gap exists; flip them when it is fixed. Flipped in e2e-r3 for
+//! E2R-a/b/c/d/e/f.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -112,14 +113,12 @@ async fn f2_forwarding_header_variants_are_never_local() {
     }
 }
 
-/// Finding E2R-c (LOW, doc): only `Forwarded`, `X-Forwarded-For` and `X-Real-IP` count.
-/// A proxy / tunnel that sets only other headers (`Via`, `X-Forwarded-Host` / `-Proto`,
-/// `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `Fastly-Client-IP`) still hands
-/// loopback privileges to every remote caller. NODE.md names the three headers, so this is
-/// an operator trap rather than a code bug. Flip if the list grows (or the design changes
-/// to fail-closed, see E2R-a).
+/// Fixed (e2e-r3, E2R-c; was LOW): `Via`, `X-Forwarded-Host` / `-Proto`,
+/// `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `Fastly-Client-IP` and
+/// `X-Original-Forwarded-For` are forwarding headers too: a proxy / tunnel / CDN that sets
+/// only one of them no longer hands out loopback privileges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finding_other_proxy_headers_keep_loopback_privileges() {
+async fn other_proxy_headers_are_never_local() {
     let a = listener(peer_cfg()).await;
     for v in [
         "Via: 1.1 proxy\r\n",
@@ -132,15 +131,15 @@ async fn finding_other_proxy_headers_keep_loopback_privileges() {
         "X-Original-Forwarded-For: 198.51.100.7\r\n",
     ] {
         let (st, body) = blocking(move || raw(a, v, "admin_peers")).await;
-        assert!(
-            served(&body),
-            "{v:?}: expected still local (E2R-c): {st} {body}"
-        );
+        assert!(!served(&body), "{v:?}: still local (E2R-c): {st} {body}");
+        let (st, body) = blocking(move || raw(a, v, "bbc_getWork")).await;
+        assert!(!served(&body), "{v:?}: getWork served (E2R-c): {st} {body}");
     }
 }
 
-/// Finding E2R-a (MEDIUM for the documented public-RPC mode): de-privileging is keyed on
-/// the *presence* of a header that the proxy adds, i.e. it fails open. Any proxy path that
+/// Fixed (e2e-r3, E2R-a; was MEDIUM): on the default listener de-privileging is keyed on
+/// the *presence* of a header that the proxy adds, i.e. it fails open (still shown below,
+/// which is why NODE.md requires the proxied-listener mode behind a proxy). Any proxy path that
 /// delivers a request without it restores full loopback privileges: a header-less route or
 /// vhost on the same proxy, a misconfigured location block, or a proxy that honours a
 /// client's `Connection: <header>` hop-by-hop list *after* adding its forwarding headers
@@ -152,7 +151,7 @@ async fn finding_other_proxy_headers_keep_loopback_privileges() {
 /// uses a second loopback listener / IPC / SSH), or require a secret header that the proxy
 /// must *strip*. Flip when the proxied path cannot reach local privileges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finding_presence_based_deprivilege_fails_open_through_a_hop_by_hop_proxy() {
+async fn proxied_listener_is_fail_closed_even_through_a_hop_by_hop_proxy() {
     fn model_proxy(client_headers: &[(&str, &str)]) -> String {
         // 1. append the forwarding header (nginx $proxy_add_x_forwarded_for style)
         let mut h: Vec<(String, String)> = client_headers
@@ -180,28 +179,45 @@ async fn finding_presence_based_deprivilege_fails_open_through_a_hop_by_hop_prox
     // a client naming the forwarding header as hop-by-hop: the proxy drops it
     let up = model_proxy(&[("Connection", "close, X-Forwarded-For")]);
     assert!(!up.to_ascii_lowercase().contains("x-forwarded-for"));
-    let (st, body) = blocking(move || raw(a, &up, "admin_peers")).await;
-    assert!(served(&body), "E2R-a: fail-open path is local: {st} {body}");
+    let up2 = up.clone();
+    let (st, body) = blocking(move || raw(a, &up2, "admin_peers")).await;
+    assert!(served(&body), "default listener: fail-open path is local: {st} {body}");
+    // Proxied-listener mode (`trust_loopback = false`, node `rpc_trust_loopback = false`):
+    // nothing on this listener is local, header or not.
+    let p = listener(ServerConfig {
+        trust_loopback: false,
+        ..peer_cfg()
+    })
+    .await;
+    for (hdrs, m) in [
+        (up.clone(), "admin_peers"),
+        (up.clone(), "bbc_getWork"),
+        (String::new(), "admin_peers"),
+        (String::new(), "bbc_getWork"),
+    ] {
+        let (st, body) = blocking(move || raw(p, &hdrs, m)).await;
+        assert!(!served(&body), "E2R-a: proxied listener served {m}: {st} {body}");
+    }
+    let (st, body) = blocking(move || raw(p, "", "bbc_chainInfo")).await;
+    assert!(served(&body), "reads still served: {st} {body}");
 }
 
-/// Finding E2R-b (LOW-MEDIUM, availability): the general rate limiter is keyed on the TCP
-/// peer only, so every proxied caller AND the operator's own header-less loopback calls
-/// share one bucket (NODE.md says "do per-client limiting in the proxy", but the operator's
-/// starvation isn't mentioned). One public client (or the sum of many within their
-/// per-client proxy limits) exhausts it and the operator's local non-mining RPC (balance,
-/// sendRawTransaction, chainInfo) gets 429 too. Fix: a separate bucket (or key) for
-/// requests carrying a forwarding header. Flip when they are separated.
+/// Fixed (e2e-r3, E2R-b; was LOW-MEDIUM): relayed requests use their own rate limiter, so
+/// an exhausted proxied bucket never starves the operator's header-less loopback calls.
+/// On a proxied listener (`trust_loopback = false`) the proxy-reported client address
+/// (right-most `X-Forwarded-For`) keys the bucket, so two clients do not share one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finding_proxied_and_local_callers_share_one_rate_bucket() {
-    let cfg = ServerConfig {
-        rate: RateConfig {
-            burst: 5,
-            per_sec: 1,
-            ..RateConfig::default()
-        },
-        ..peer_cfg()
+async fn proxied_callers_have_their_own_rate_buckets() {
+    let rate = RateConfig {
+        burst: 5,
+        per_sec: 1,
+        ..RateConfig::default()
     };
-    let a = listener(cfg).await;
+    let a = listener(ServerConfig {
+        rate,
+        ..peer_cfg()
+    })
+    .await;
     let mut limited = 0;
     for _ in 0..12 {
         let (st, _) =
@@ -213,8 +229,32 @@ async fn finding_proxied_and_local_callers_share_one_rate_bucket() {
     assert!(limited > 0, "proxied caller is limited");
     let (st, body) = blocking(move || raw(a, "", "bbc_chainInfo")).await;
     assert!(
-        st.contains(" 429"),
-        "E2R-b: operator's local call shares the proxied bucket: {st} {body}"
+        !st.contains(" 429") && served(&body),
+        "E2R-b: operator's local call must not share the proxied bucket: {st} {body}"
+    );
+    // Proxied listener: buckets per forwarded client.
+    let p = listener(ServerConfig {
+        rate,
+        trust_loopback: false,
+        ..peer_cfg()
+    })
+    .await;
+    let mut limited = 0;
+    for _ in 0..12 {
+        let (st, _) = blocking(move || {
+            raw(p, "X-Forwarded-For: 203.0.113.5, 198.51.100.7\r\n", "bbc_chainInfo")
+        })
+        .await;
+        if st.contains(" 429") {
+            limited += 1;
+        }
+    }
+    assert!(limited > 0, "client 198.51.100.7 is limited");
+    let (st, body) =
+        blocking(move || raw(p, "X-Forwarded-For: 198.51.100.8\r\n", "bbc_chainInfo")).await;
+    assert!(
+        !st.contains(" 429") && served(&body),
+        "another forwarded client has its own bucket: {st} {body}"
     );
 }
 
@@ -424,27 +464,37 @@ mod node {
                 .collect()
         };
         let t = Instant::now();
+        let mut hold = 0f64;
         for b in blocks {
+            let t1 = Instant::now();
             let mut c = x.chain.lock().unwrap();
             let ts = b.header.timestamp;
             let _ = c.insert_verified(b.header.clone(), ts, &x.gate);
             let _ = c.accept_block(b);
+            drop(c);
+            hold = hold.max(t1.elapsed().as_secs_f64());
         }
         let reorg = t.elapsed().as_secs_f64();
         assert_eq!(x.tip().0, y.tip().0, "X reorganized onto Y");
+        // E2R-d (fixed): re-admission is budgeted per chain-lock hold; the rest is drained
+        // in chunks by later holds.
+        let budget = bgl * bbc_node::chain::READMIT_CHUNK_BLOCKS;
+        let mut holds = 0;
+        while x.chain.lock().unwrap().readmit_backlog() > 0 {
+            let t1 = Instant::now();
+            x.chain.lock().unwrap().readmit_step(budget);
+            hold = hold.max(t1.elapsed().as_secs_f64());
+            holds += 1;
+            assert!(holds < 10_000, "backlog drains");
+        }
         let pending = x.chain.lock().unwrap().mempool.len();
-        // E2R-e: `disconnect_to` pops blocks tip-first, so `back` is newest block first and
-        // a sender's higher nonces are re-admitted before their lower ones (BadNonce, not
-        // cached): only the oldest disconnected block's txs of each sender survive.
-        assert!(
-            pending < usize::try_from(k).unwrap(),
-            "E2R-e fixed? all {k} reorged-out burns re-admitted ({pending} pending)"
-        );
-        // ...and they are not poisoned: a resubmission of the same signed tx is accepted.
-        x.submit_tx(burn(1, 1), None)
-            .expect("not cached as a permanent reject");
+        // E2R-e (fixed): oldest first, so the whole chain (deploy + burns) comes back, up
+        // to the per-sender pending gas cap (the deploy's 5M gas counts against it).
+        let fits = 1 + usize::try_from((cap - 5_000_000) / G).unwrap();
+        assert_eq!(pending, fits, "deploy + burns re-admitted up to the gas cap");
+        assert!(hold < 1.0, "longest chain-lock hold {hold:.3} s");
         eprintln!(
-            "F1 r2 reorg: disconnected {xh} blocks ({k} burns + deploy) and re-admitted them in {reorg:.2} s under the chain lock; {pending} pending after"
+            "F1 r3 reorg: disconnected {xh} blocks ({k} burns + deploy) in {reorg:.2} s; {holds} later chunks; longest hold {hold:.3} s; {pending} pending after"
         );
     }
 
@@ -537,11 +587,28 @@ mod node {
         y.mine_one(Address([4; 32])).await.unwrap();
         let dt = feed(&x, &y, 2, 3);
         assert_eq!(x.tip().0, 3, "X reorganized onto Y");
+        let at_reorg = x.chain.lock().unwrap().mempool.len();
+        // E2R-d (fixed): the reorg hold re-admits only about READMIT_GAS_BLOCKS block gas
+        // limits of dry runs; later holds drain the rest in chunks.
+        assert!(
+            at_reorg < usize::try_from(K).unwrap(),
+            "budgeted: {at_reorg} of {K} re-admitted in the reorg hold"
+        );
+        let mut worst = 0f64;
+        while x.chain.lock().unwrap().readmit_backlog() > 0 {
+            let t = Instant::now();
+            x.chain
+                .lock()
+                .unwrap()
+                .readmit_step(bgl * bbc_node::chain::READMIT_CHUNK_BLOCKS);
+            worst = worst.max(t.elapsed().as_secs_f64());
+        }
         let pending = x.chain.lock().unwrap().mempool.len();
         eprintln!(
-            "F1 r2 worst reorg: 1 disconnected block ({K} × {g} gas, one sender) -> {pending} re-admitted; reorg took {dt:.2} s under the chain lock (≈ {:.1} block gas limits executed)",
+            "F1 r3 worst reorg: 1 disconnected block ({K} × {g} gas, one sender): reorg hold {dt:.2} s re-admitted {at_reorg}; later chunks ≤ {worst:.3} s each; {pending} pending after (unbudgeted it was ≈ {:.1} block gas limits in one hold)",
             (K * (K + 1) / 2 * g) as f64 / bgl as f64
         );
+        assert!(dt < 1.0 && worst < 1.0, "holds bounded: {dt:.3} / {worst:.3}");
         assert_eq!(
             pending,
             usize::try_from(K).unwrap(),
@@ -549,19 +616,18 @@ mod node {
         );
     }
 
-    /// Finding E2R-f (INFO): `max_cost` = `gas_limit × max_fee_per_gas + value` counts
-    /// value only for Transfer / CallContract. A Native call's amount (vault deposits and
-    /// other module transfers ride in `args`) and a deploy's or call's storage deposit
-    /// (`max_storage_deposit`) are not counted, and key rotations / witness validity are
-    /// not re-checked. After a reorg such a tx can stay pending although it no longer
-    /// applies; `template` silently skips it (no eviction) until it expires. Admission is
-    /// unaffected (it still dry-runs). Flip if `max_cost` grows these terms.
+    /// Fixed (e2e-r3, E2R-f; was INFO): `max_cost` counts native-module amounts (vault
+    /// stake here), the signed `max_storage_deposit`, and value, so the pending-chain
+    /// funding rule and the reorg re-check see what a tx can really take.
     #[test]
-    fn finding_max_cost_ignores_native_amounts_and_storage_deposit() {
+    fn max_cost_counts_native_amounts_and_storage_deposit() {
         use bbc_node::chain::max_cost;
         let a = nuser(1);
         let x = Node::new(cfg(99)).unwrap();
+        let st = x.chain.lock().unwrap().state().clone();
         let fee_only = |t: &SignedTx| u128::from(t.body.gas_limit) * t.body.max_fee_per_gas;
+        let dep = 10u128.pow(22);
+        let stake: u128 = 2_000 * 10u128.pow(18);
         let native = signed(
             &x,
             &a,
@@ -570,14 +636,14 @@ mod node {
             1,
             Action::Native {
                 module: 5,
-                method: 1,
-                args: vec![0xAB; 48],
+                method: 0,
+                args: stake.to_le_bytes().to_vec(),
             },
         );
         assert_eq!(
-            max_cost(&native),
-            Some(fee_only(&native)),
-            "native amount uncounted"
+            max_cost(&st, &native),
+            Some(fee_only(&native) + stake + dep),
+            "vault stake + deposit counted"
         );
         let deploy = signed(
             &x,
@@ -591,11 +657,10 @@ mod node {
                 salt: [0; 32],
             },
         );
-        assert!(deploy.body.max_storage_deposit > 0);
         assert_eq!(
-            max_cost(&deploy),
-            Some(fee_only(&deploy)),
-            "storage deposit uncounted"
+            max_cost(&st, &deploy),
+            Some(fee_only(&deploy) + dep),
+            "storage deposit counted"
         );
         let xfer = signed(
             &x,
@@ -608,6 +673,6 @@ mod node {
                 amount: bbc_types::Amount(7),
             },
         );
-        assert_eq!(max_cost(&xfer), Some(fee_only(&xfer) + 7));
+        assert_eq!(max_cost(&st, &xfer), Some(fee_only(&xfer) + 7 + dep));
     }
 }
