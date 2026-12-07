@@ -132,6 +132,9 @@ pub struct Recovery {
     pub rejected_snapshots: Vec<(u64, String)>,
     /// The stored tip could not be fully restored (missing or invalid block).
     pub truncated: bool,
+    /// Older persistent snapshots on the stored chain also installed as in-memory reorg
+    /// bases (N2), so a reorg below the loaded snapshot does not replay from genesis.
+    pub extra_reorg_bases: usize,
 }
 
 /// Change of the active tip.
@@ -1222,6 +1225,42 @@ impl ChainManager {
         None
     }
 
+    /// N2: install the remaining (older) persistent snapshots that lie on the recovered
+    /// chain and within reach of a reorg as in-memory reorg bases. Each one passes the same
+    /// checks as the loaded snapshot (integrity, network, recomputed root == its block's
+    /// `state_root`) and must be the active block at its height. Bounded by
+    /// `state_snapshots_kept` (the store keeps no more).
+    fn seed_reorg_bases(
+        &mut self,
+        cands: &mut std::collections::VecDeque<(u64, Hash32)>,
+        ids: &[Hash32],
+        loaded: u64,
+        rep: &mut Recovery,
+    ) {
+        let top = u64::try_from(ids.len().saturating_sub(1)).unwrap_or(0);
+        let reach = self
+            .limits
+            .max_reorg_depth
+            .saturating_add(self.limits.snapshot_interval.max(1));
+        let floor = top.saturating_sub(reach);
+        let mut scratch = Recovery::default();
+        let mut rest: std::collections::VecDeque<(u64, Hash32)> = cands
+            .iter()
+            .filter(|(h, id)| {
+                *h < loaded
+                    && *h >= floor
+                    && usize::try_from(*h).ok().and_then(|i| ids.get(i)) == Some(id)
+            })
+            .copied()
+            .collect();
+        while let Some(l) = self.next_snapshot(&mut rest, loaded, &mut scratch) {
+            self.snapshots
+                .insert(l.meta.height, (l.meta.block_id, l.state));
+            rep.extra_reorg_bases = rep.extra_reorg_bases.saturating_add(1);
+        }
+        rep.rejected_snapshots.extend(scratch.rejected_snapshots);
+    }
+
     /// Recover the active chain from the store (start-up).
     ///
     /// 1. Pick the newest persistent snapshot that passes every check in
@@ -1277,6 +1316,7 @@ impl ChainManager {
                     self.snapshots
                         .insert(h, (l.meta.block_id, self.state.clone()));
                     rep.snapshot = Some(h);
+                    self.seed_reorg_bases(&mut cands, &ids, h, &mut rep);
                     break (ids, h);
                 }
                 None => break (ids, 0),

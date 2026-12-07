@@ -79,7 +79,8 @@ to a default.
   bodies fetched along the best header chain with at most `blocks_in_flight_per_peer`
   outstanding per peer, stalled requests reassigned after 20 s.
 * **Relay.** New tips are announced as a one-header `Headers` message; txs as
-  `Inv{Tx, wtxid}` (M2: wtxid relay), fetched with `GetTxs`. Unrequested blocks/txs score.
+  `Inv{Tx, wtxid}` (M2: wtxid relay), fetched with `GetTxs`. Unrequested blocks/txs are
+  scored as `Unrequested`.
 * **Inbound limits.** A QUIC connection takes a pending-handshake slot at accept, before
   any TLS or ML-DSA work (`max_pending_handshakes`, `max_pending_handshakes_per_ip`),
   released when the handshake ends either way (10 s deadline). Established inbound peers
@@ -89,8 +90,29 @@ to a default.
   and moved to another peer is still accepted without a score. Tx requests (`GetTxs`)
   expire after `tx_request_secs`, so a peer that announces txs and never serves them
   cannot block their relay.
-* **Peer policy.** Token buckets per peer for messages, bytes and txs; scoring per
-  `Violation` with ban at 100. Provable misbehaviour only: invalid PoW, an invalid block
+* **Rate limits are throttling, never bans (N1).** Data we asked for is credited against
+  an outstanding-request ledger and costs no message tokens: a block in this peer's
+  `blocks_in_flight` (or one we asked for that moved elsewhere), a tx in `txs_in_flight`,
+  and one `Headers` reply per `GetHeaders` we sent (at most 8 outstanding, 60 s TTL).
+  Everything else (announcements, pings, requests from the peer) is charged to
+  `peer_msgs_per_sec`; bytes are always charged, and the byte bucket's burst is at least
+  `blocks_in_flight_per_peer × MAX_BLOCK_BYTES`. A peer over budget is throttled: the
+  node stops reading its stream (QUIC flow control pushes back on the sender) until
+  tokens refill. If it stays over budget for more than `OVERRUN_LIMIT` (10 s) it is
+  disconnected **without a ban** (`sustained rate overrun (no ban; cool-down)`) and its
+  node id (and non-loopback IP) is refused for `OVERRUN_COOLDOWN` (60 s).
+  `penalty(RateLimited) = 0`; an Addr flood is dropped, not scored. Regression tests
+  (`tests/net.rs`): a 500-block burst at ~1000 blocks/s (which got the miner banned by
+  both peers before this fix) and 40 blocks/s for 10 s, both with default limits,
+  assert `bans_issued == 0`; `sustained_flood_disconnects_without_ban_and_cools_down`.
+* **Manual peers (N9).** A `connect` peer is re-dialed with exponential backoff: 1 s
+  doubling to 120 s, with jitter (a uniform delay in [d/2, d]). A connection that lasted
+  at least 30 s resets the backoff; a handshake failure, a refusal after the handshake
+  (e.g. that peer banned us, or is cooling down) and a short-lived connection all count
+  as failures. A manual peer whose last node id we banned or are cooling down is not
+  dialed until that expires.
+* **Peer policy.** Token buckets per peer for messages, bytes and txs (throttling, above);
+  scoring per `Violation` with ban at 100. Provable misbehaviour only: invalid PoW, an invalid block
   body, a consensus-invalid or checkpoint-violating header, malformed or oversize
   frames, non-connecting header runs. Gate refusals and a full verifier queue are not
   scored (an honest peer can trigger them). Bans are by IP + node id; loopback peers by
@@ -240,6 +262,12 @@ with a misleading "chain parameters differ" error). Test:
    snapshot (a snapshot from a reorged-out branch is never used).
 4. Install the snapshot state and tx index and replay only the blocks above it, one
    block in memory at a time (never the whole chain: HoS L5). Then normal fork choice.
+5. The older kept snapshots that lie on the recovered chain within
+   `max_reorg_depth + snapshot_interval` of the tip pass the same checks and become
+   in-memory reorg bases too (N2), so a reorg whose fork point is below the loaded
+   snapshot replays from the nearest older base, not from genesis. Keep
+   `state_snapshots_kept × state_snapshot_interval ≥ max_reorg_depth` (the defaults,
+   2 × 500 vs 1,000, do) for full coverage.
 
 **Trust model for skipping ProgPoW.** PoW is re-verified for every header above the
 snapshot height and skipped at or below it. That is safe because nothing below the
@@ -281,6 +309,16 @@ mid-stream), `snapshot::tests` (every truncation and bit flip rejected).
 
 ## RPC rate limits
 
+**Do not put a reverse proxy (nginx, Caddy, a tunnel agent, …) on the same host in front
+of the RPC listener (N3).** Loopback privileges (admin with the token, `rpc_peer_list`,
+the mining budget for `bbc_getWork` / `bbc_submitWork`, and per-client rate-limit keys)
+are keyed on the TCP peer address; a same-host proxy makes every remote client look like
+`127.0.0.1`. `Forwarded` / `X-Forwarded-For` are deliberately ignored (they can be
+spoofed). To expose read-only RPC, bind a separate public listener
+(`allow_public_bind`) with writes and the peer list off, or proxy from **another host**
+so the node sees a non-loopback peer. Test (pins the behaviour):
+`tests/adversarial/tests/node_ops_review.rs` `finding_loopback_proxy_inherits_loopback_privileges`.
+
 `[rpc_limits]` configures the per-IP token bucket (bounded; `per_sec <= burst`). When
 mining is enabled (`rpc_allow_writes`), requests made up **only** of `bbc_getWork` /
 `bbc_submitWork` from a loopback peer on a loopback listener draw from a separate
@@ -309,7 +347,10 @@ text or JSON lines on stderr (stdout keeps the one JSON status line). `[log] fil
 
 Remote-triggerable lines (handshake failures, refused connections, evictions) go through
 a token bucket and report how many were suppressed. Values are length-capped and
-control characters escaped; peer-supplied text is never logged. The node key seed and
+control characters, bidi controls / isolates, zero-width and invisible format
+characters and U+2028 / U+2029 are escaped as `\u{..}` (N7); peer-supplied text is never
+logged. A TOML parse error reports only line, column and the parser's message (no source
+snippet); a `node_key_seed` line is reported as "value redacted" (N4). The node key seed and
 admin token are never logged (`NodeConfig`'s `Debug` redacts the seed; tests
 `debug_never_shows_the_node_key_seed`, `tests/logging.rs`).
 
@@ -327,16 +368,13 @@ side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
   acceptance run).
 * In-memory reorg snapshots are still full state clones (HoS L6); the JMT store replaces
   them.
-* Found by the wave2-node-ops soak (logs made it visible; not changed here, P2P DoS
-  policy needs HoS review): at regtest burst rates (~40 blocks/s from an un-throttled
-  local miner) an honest relaying peer exceeds `peer_msgs_per_sec` (200) and is banned
-  for 24 h with `RateLimited` (each over-limit message scores 5, so ~20 drops ban). Fix
-  options: do not charge solicited replies (blocks we asked for, `Headers` answering our
-  `GetHeaders`) to the message bucket, or drop without scoring until a sustained
-  overrun. Testnet's 30 s target makes this unreachable there; regtest soaks set
-  `peer_msgs_per_sec = 2000`.
-* The dial loop re-dials a manual (`connect`) peer every tick even when that peer has
-  banned us (handshake ok, then refused); now visible as budgeted log lines.
+* HoS review of 583fb6f, still open: N5 (restart PoW skip is height-scoped, not
+  ancestry-scoped; local-disk trust), N6 (snapshot tx-index receipt not cross-checked
+  against the block), N10 (logger writes stderr synchronously), N11
+  (`bbc_getTransaction` reads the block file under the chain lock). Fixed in
+  node-ops-r2: N1 (RateLimited bans; soak run2), N2, N3 (documented), N4, N7, N8
+  (docs/DEPENDENCIES.md corrected), N9
+  (manual-peer re-dial without backoff).
 * ASN-based netgroups, anchors and feeler connections; compact blocks.
 * Per-identity (rather than per-connection) build budgets; the global budget bounds
   reconnect churn.

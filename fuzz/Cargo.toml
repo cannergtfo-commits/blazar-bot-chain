@@ -198,3 +198,15 @@ name = "log_line"
 path = "fuzz_targets/log_line.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "throttle_state"
+path = "fuzz_targets/throttle_state.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "config_seed_redaction"
+path = "fuzz_targets/config_seed_redaction.rs"
+test = false
+doc = false
