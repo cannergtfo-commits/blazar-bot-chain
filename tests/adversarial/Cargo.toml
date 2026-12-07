@@ -31,6 +31,8 @@ wat = "1"
 # T6 miner review (f98e0a7).
 bbc-miner = { path = "../../crates/bbc-miner" }
 bbc-miner-gpu = { path = "../../crates/bbc-miner-gpu" }
+# T6 re-check (c3fe114): kernel-source validator.
+bbc-gpu-ffi = { path = "../../crates/bbc-gpu-ffi" }
 proptest = "1"
 
 [profile.test]
