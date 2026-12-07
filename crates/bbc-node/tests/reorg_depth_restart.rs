@@ -58,10 +58,16 @@ async fn run(restart: bool) -> HeaderOutcome {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn too_deep_fork_refused_live() {
-    assert_eq!(run(false).await, HeaderOutcome::Rejected(HeaderReject::TooDeep));
+    assert_eq!(
+        run(false).await,
+        HeaderOutcome::Rejected(HeaderReject::TooDeep)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn too_deep_fork_refused_after_snapshot_restart() {
-    assert_eq!(run(true).await, HeaderOutcome::Rejected(HeaderReject::TooDeep));
+    assert_eq!(
+        run(true).await,
+        HeaderOutcome::Rejected(HeaderReject::TooDeep)
+    );
 }

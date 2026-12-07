@@ -227,7 +227,9 @@ impl StateBackend for NodeBackend {
                     Err(BackendError::Unavailable)
                 }
             }
-            Err(crate::chain::AdmitError::Invalid(te)) => Err(BackendError::Rejected(rejection(&te))),
+            Err(crate::chain::AdmitError::Invalid(te)) => {
+                Err(BackendError::Rejected(rejection(&te)))
+            }
             Err(crate::chain::AdmitError::GasAboveBlockLimit {
                 gas_limit,
                 block_gas_limit,

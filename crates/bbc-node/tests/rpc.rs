@@ -209,10 +209,9 @@ async fn send_raw_returns_txid_idempotently_and_genesis_is_served() {
     };
     huge.body.gas_limit = limit + 1;
     huge.body.max_fee_per_gas = 4_000_000_000;
-    huge.witness.signature = u
-        .kp
-        .sign_deterministic(huge.body.signing_message(&g).as_bytes(), contexts::TX)
-        .unwrap();
+    huge.witness.signature =
+        u.kp.sign_deterministic(huge.body.signing_message(&g).as_bytes(), contexts::TX)
+            .unwrap();
     let huge_raw = hex::encode(huge.to_canonical_bytes());
     let a = api.clone();
     let want = tx.body.txid().to_hex();
@@ -226,7 +225,10 @@ async fn send_raw_returns_txid_idempotently_and_genesis_is_served() {
         assert_eq!(again["result"]["txid"], want.as_str(), "{again}");
         let e = call(&a, "bbc_sendRawTransaction", json!([huge_raw]));
         assert_eq!(e["error"]["code"], -32010, "{e}");
-        assert_eq!(e["error"]["data"]["reason"], "GasLimitAboveBlockLimit", "{e}");
+        assert_eq!(
+            e["error"]["data"]["reason"], "GasLimitAboveBlockLimit",
+            "{e}"
+        );
         let g0 = call(&a, "bbc_getBlock", json!([0]));
         assert_eq!(g0["result"]["id"], gid.as_str(), "{g0}");
         assert_eq!(g0["result"]["height"], 0);
