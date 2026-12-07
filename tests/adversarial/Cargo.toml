@@ -36,6 +36,10 @@ bbc-miner-gpu = { path = "../../crates/bbc-miner-gpu" }
 # T6 re-check (c3fe114): kernel-source validator.
 bbc-gpu-ffi = { path = "../../crates/bbc-gpu-ffi" }
 proptest = "1"
+# Node-ops review (583fb6f, security/node-ops).
+bbc-node = { path = "../../crates/bbc-node" }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+hex = "0.4"
 
 [profile.test]
 opt-level = 2

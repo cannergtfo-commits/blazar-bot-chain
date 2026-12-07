@@ -24,11 +24,13 @@
 
 pub mod chain;
 pub mod config;
+pub mod logging;
 pub mod net;
 pub mod node;
 pub mod powgate;
 pub mod presync;
 pub mod rpc;
+pub mod snapshot;
 pub mod store;
 
 pub use config::{Limits, NodeConfig};

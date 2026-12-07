@@ -133,6 +133,16 @@ pub fn cost(r: &Request) -> u32 {
     }
 }
 
+/// Whether every call of `r` is a local mining method (`bbc_getWork` / `bbc_submitWork`).
+/// Such requests from a loopback caller may be charged to the separate mining budget.
+pub fn mining_only(r: &Request) -> bool {
+    let is_mining = |i: &Item| matches!(&i.call, Ok((name, _)) if crate::api::LOOPBACK_ONLY.contains(&name.as_str()));
+    match r {
+        Request::Single(i) => is_mining(i),
+        Request::Batch(v) => !v.is_empty() && v.iter().all(is_mining),
+    }
+}
+
 fn exec_item(api: &Api, i: Item, caller: Caller) -> Option<Value> {
     let result = match i.call {
         Ok((name, params)) if name.len() <= MAX_METHOD_LEN => api.call(&name, &params, caller),

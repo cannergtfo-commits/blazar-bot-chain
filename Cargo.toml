@@ -58,6 +58,9 @@ rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs
 # T8 node config (TOML, serde) and node nonces.
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
+# Node structured logging: the facade only (no `attributes` proc macro); the subscriber is
+# bbc-node's own small `logging` module (no tracing-subscriber dependency tree).
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

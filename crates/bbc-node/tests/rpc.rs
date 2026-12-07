@@ -118,3 +118,68 @@ async fn getwork_v2_round_trip_mines_a_block() {
     assert_eq!(res.1["result"]["status"], "stale", "{}", res.1);
     assert_eq!(n.tip().0, 1);
 }
+
+#[test]
+fn server_config_maps_rpc_limits_and_flags() {
+    use bbc_node::NodeConfig;
+    let mut c = NodeConfig::default();
+    c.rpc_limits.burst = 50;
+    c.rpc_limits.per_sec = 5;
+    c.rpc_limits.mining_burst = 600;
+    c.rpc_limits.mining_per_sec = 300;
+    c.rpc_limits.max_concurrency = 64;
+    c.validate().unwrap();
+    // Out-of-bounds values are refused at start-up.
+    let mut bad = c.clone();
+    bad.rpc_limits.mining_per_sec = 601;
+    assert!(bad.validate().is_err());
+    // Mining (writes) off: no separate budget, peer list off.
+    let s = bbc_node::rpc::server_config(&c);
+    assert_eq!((s.rate.burst, s.rate.per_sec), (50, 5));
+    assert_eq!(s.max_concurrency, 64);
+    assert!(s.mining_rate.is_none());
+    assert!(!s.api.allow_writes && !s.api.peer_list);
+    // Mining on: the loopback getWork / submitWork budget comes from the config.
+    c.rpc_allow_writes = true;
+    c.rpc_peer_list = true;
+    let s = bbc_node::rpc::server_config(&c);
+    let m = s.mining_rate.unwrap();
+    assert_eq!((m.burst, m.per_sec), (600, 300));
+    assert_eq!((s.rate.burst, s.rate.per_sec), (50, 5));
+    assert!(s.api.allow_writes && s.api.peer_list);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getwork_waits_while_chain_time_is_near_the_future_limit() {
+    use bbc_node::NodeConfig;
+    use bbc_node::node::{Node, unix_now};
+    // Genesis 100 s ahead: every template's timestamp is > now + 90 (3/4 of the 120 s
+    // drift), so a solution could be rejected as too new by the time it arrives.
+    let ahead = Node::new(NodeConfig {
+        genesis_timestamp: unix_now() + 100,
+        ..cfg(44)
+    })
+    .unwrap();
+    assert!(ahead.work(payout(1)).is_err());
+    let api = Api::new(
+        Arc::new(NodeBackend::new(ahead.clone())),
+        ApiConfig {
+            allow_writes: true,
+            ..ApiConfig::default()
+        },
+    );
+    let r = call(
+        &api,
+        "bbc_getWork",
+        json!({ "address": payout(1).encode(Network::Regtest) }),
+    );
+    // "unavailable": the miner retries with backoff instead of mining a dead template.
+    assert_eq!(r["error"]["code"], bbc_rpc::errors::UNAVAILABLE, "{r}");
+    // 50 s ahead is fine.
+    let ok = Node::new(NodeConfig {
+        genesis_timestamp: unix_now() + 50,
+        ..cfg(45)
+    })
+    .unwrap();
+    assert!(ok.work(payout(1)).is_ok());
+}

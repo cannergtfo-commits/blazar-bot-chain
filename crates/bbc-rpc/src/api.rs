@@ -61,6 +61,9 @@ pub struct ApiConfig {
     /// [`errors::BUSY`] (never queued): VM memory is bounded per execution, so this bounds
     /// the node's total simulation memory (default 8 × 32 MiB budget = 256 MiB worst case).
     pub max_concurrent_simulations: usize,
+    /// Serve the read-only `admin_peers` to [`Caller::loopback`] callers without the admin
+    /// token (node config `rpc_peer_list`). Remote callers never see it. Off by default.
+    pub peer_list: bool,
 }
 
 /// Default for [`ApiConfig::max_concurrent_simulations`].
@@ -71,6 +74,7 @@ impl Default for ApiConfig {
         ApiConfig {
             allow_writes: false,
             max_concurrent_simulations: DEFAULT_MAX_CONCURRENT_SIMULATIONS,
+            peer_list: false,
         }
     }
 }
@@ -305,7 +309,10 @@ impl Api {
     pub fn call(&self, name: &str, params: &Value, caller: Caller) -> Result<Value, RpcError> {
         let m = method(name).ok_or(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"))?;
         match m.kind {
-            Kind::Admin if !caller.admin => {
+            Kind::Admin
+                if !caller.admin
+                    && !(m.name == "admin_peers" && self.cfg.peer_list && caller.loopback) =>
+            {
                 // Indistinguishable from an unknown method to non-admin callers.
                 return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
             }

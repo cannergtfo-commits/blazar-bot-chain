@@ -10,10 +10,14 @@
 //!   its subtree is removed.
 //! * The active chain follows the most-work header chain whose bodies are all present and
 //!   valid. Reorgs restore a bounded snapshot and replay; depth is capped.
-//! * State is in memory (see [`crate::store`] for the persistence plan).
+//! * State is in memory (see [`crate::store`] for the persistence plan). Every
+//!   `limits.state_snapshot_interval` blocks a persistent snapshot is written
+//!   ([`crate::snapshot`]); start-up loads the newest valid one and replays only the
+//!   tail ([`ChainManager::recover`]).
 
 use crate::config::Limits;
 use crate::powgate::{Decision, DeferPow, PowGate, PreVerified, Refusal};
+pub use crate::snapshot::{ReceiptSummary, TxLoc};
 use crate::store::ChainStore;
 use bbc_consensus::chain::{ChainError, ChainIndex, InsertOutcome};
 use bbc_consensus::coinbase::COINBASE_DUST_FLOOR;
@@ -31,7 +35,7 @@ use bbc_types::params::ChainParams;
 use bbc_types::{Address, Block, BlockHeader, Hash32, SignedTx};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Max bodies of one activation attempt (bounds work per call; the rest follows).
 const MAX_CONNECT_PER_CALL: usize = 512;
@@ -109,17 +113,25 @@ pub enum BlockReject {
     Store,
 }
 
-/// Where an included transaction lives.
-#[derive(Clone, Debug)]
-pub struct TxLoc {
-    /// Block id.
-    pub block: Hash32,
-    /// Height.
+/// What start-up recovery did (logged by the node).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// Active tip height afterwards.
     pub height: u64,
-    /// Receipt.
-    pub receipt: Receipt,
-    /// Canonical bytes.
-    pub raw: Vec<u8>,
+    /// Height of the persistent snapshot the state was loaded from (`None`: genesis).
+    pub snapshot: Option<u64>,
+    /// Blocks executed (the tail above the snapshot, or everything on a full replay).
+    pub replayed: u64,
+    /// Headers read from the header log.
+    pub headers_from_log: u64,
+    /// Headers read from block files (log missing, torn or behind).
+    pub headers_from_blocks: u64,
+    /// Headers whose PoW was re-verified.
+    pub pow_verified: u64,
+    /// Snapshots rejected, newest first: (height, reason).
+    pub rejected_snapshots: Vec<(u64, String)>,
+    /// The stored tip could not be fully restored (missing or invalid block).
+    pub truncated: bool,
 }
 
 /// Change of the active tip.
@@ -172,6 +184,12 @@ pub struct ChainManager {
     snapshots: BTreeMap<u64, (Hash32, MemoryState)>,
     invalid: BTreeSet<Hash32>,
     txs: HashMap<Hash32, TxLoc>,
+    /// Start-up recovery in progress (headers are not re-appended to the log).
+    recovering: bool,
+    /// Re-verify PoW of every stored header at start-up (no snapshot trust).
+    recovery_full_pow: bool,
+    /// Last tip / sync progress log line and blocks connected since (rate limit).
+    progress_log: (Option<Instant>, u64),
     /// Mempool (wtxid-keyed).
     pub mempool: Mempool,
     /// Recently rejected wtxids (never witness failures).
@@ -246,6 +264,9 @@ impl ChainManager {
             snapshots: BTreeMap::new(),
             invalid: BTreeSet::new(),
             txs: HashMap::new(),
+            recovering: false,
+            recovery_full_pow: false,
+            progress_log: (None, 0),
             mempool,
             rejects,
         })
@@ -305,6 +326,12 @@ impl ChainManager {
     /// Set the release-pinned minimum chain work (0 = never in IBD; regtest default).
     pub fn set_min_chain_work(&mut self, w: bbc_types::U256) {
         self.min_chain_work = w;
+    }
+
+    /// Re-verify the PoW of every stored header at start-up instead of trusting headers at
+    /// or below a verified persistent snapshot (see [`Self::recover`]).
+    pub fn set_recovery_full_pow(&mut self, on: bool) {
+        self.recovery_full_pow = on;
     }
 
     /// The configured minimum chain work.
@@ -638,7 +665,7 @@ impl ChainManager {
     fn after_connect(&mut self, b: &Block, receipts: Vec<Receipt>) {
         let id = b.id();
         let h = b.header.height;
-        for (t, r) in b.txs.iter().zip(receipts) {
+        for (i, (t, r)) in b.txs.iter().zip(receipts).enumerate() {
             let txid = t.body.txid();
             self.mempool.remove(&txid);
             self.txs.insert(
@@ -646,17 +673,30 @@ impl ChainManager {
                 TxLoc {
                     block: id,
                     height: h,
-                    receipt: r,
-                    raw: t.to_canonical_bytes(),
+                    index: u32::try_from(i).unwrap_or(u32::MAX),
+                    receipt: ReceiptSummary::from_receipt(&r),
                 },
             );
         }
+        if !self.recovering {
+            // A cache: a failed append only costs block-file reads at the next start.
+            let _ = self.store.append_headers(std::slice::from_ref(&b.header));
+        }
         let senders: BTreeSet<Address> = b.txs.iter().map(|t| t.body.sender).collect();
+        let mut stale = 0usize;
         for s in senders {
             let n = self.state.account(&s).nonce;
-            self.mempool.remove_stale(&s, n);
+            stale = stale.saturating_add(self.mempool.remove_stale(&s, n));
         }
-        self.mempool.expire(h);
+        let expired = self.mempool.expire(h);
+        if stale > 0 || expired > 0 {
+            tracing::debug!(
+                height = h,
+                stale,
+                expired,
+                "mempool entries dropped after block"
+            );
+        }
         self.active.push(id);
         let iv = self.limits.snapshot_interval.max(1);
         if h.is_multiple_of(iv) {
@@ -671,10 +711,60 @@ impl ChainManager {
             self.snapshots
                 .retain(|k, _| *k > keep_from || Some(*k) == floor);
         }
+        let piv = self.limits.state_snapshot_interval.max(1);
+        if h.is_multiple_of(piv) {
+            self.persist_snapshot(h, id);
+        }
+    }
+
+    /// Write the persistent snapshot of the current state (after block `id` at `height`)
+    /// and prune old ones: keep the newest `state_snapshots_kept` on the active chain.
+    fn persist_snapshot(&mut self, height: u64, id: Hash32) {
+        let listed = self.store.snapshots();
+        if !listed.contains(&(height, id)) {
+            let (cid, gid) = (self.params.chain_id, self.genesis_id);
+            let (state, txs) = (&self.state, &self.txs);
+            let mut bytes = 0u64;
+            let t = Instant::now();
+            let r = self.store.put_snapshot(height, &id, &mut |w| {
+                bytes = crate::snapshot::write(w, cid, &gid, height, &id, state, txs)?;
+                Ok(())
+            });
+            let ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match r {
+                Ok(()) => tracing::info!(
+                    target: "bbc_node::snapshot",
+                    height,
+                    block = %id.to_hex(),
+                    bytes,
+                    ms,
+                    "state snapshot saved"
+                ),
+                Err(e) => tracing::warn!(
+                    target: "bbc_node::snapshot",
+                    height,
+                    error = %e,
+                    "state snapshot save failed"
+                ),
+            }
+        }
+        let keep = self.limits.state_snapshots_kept.max(1);
+        let mut kept = 0usize;
+        for (sh, sid) in self.store.snapshots() {
+            let on_chain = self.active_at(sh) == Some(sid);
+            if on_chain && kept < keep {
+                kept = kept.saturating_add(1);
+                continue;
+            }
+            if sh <= height {
+                let _ = self.store.remove_snapshot(sh, &sid);
+            }
+        }
     }
 
     /// Move the active chain to the most-work header chain with all bodies present.
     pub fn activate(&mut self) -> Activation {
+        let (old_tip, old_height) = (self.tip_id(), self.tip_height());
         let mut act = Activation::default();
         let mut back = Vec::new();
         for _round in 0..8 {
@@ -722,7 +812,13 @@ impl ChainManager {
                         self.after_connect(&b, r);
                         act.connected.push(id);
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        tracing::warn!(
+                            height = h,
+                            block = %id.to_hex(),
+                            error = ?e,
+                            "block failed execution; header subtree marked invalid"
+                        );
                         self.mark_invalid(&id);
                         act.invalid.push(id);
                         failed = true;
@@ -736,12 +832,54 @@ impl ChainManager {
         }
         if !act.connected.is_empty() || !act.disconnected.is_empty() {
             let _ = self.store.put_tip(&self.tip_id());
+            self.log_activation(&act, old_tip, old_height);
         }
         // Re-admit transactions of disconnected blocks (best effort, bounded by the pool).
         for t in back {
             let _ = self.admit(t);
         }
         act
+    }
+
+    /// Reorg lines (always) and tip / sync progress (at most one line per 10 s, or at
+    /// once when the node catches up with its best header).
+    fn log_activation(&mut self, act: &Activation, old_tip: Hash32, old_height: u64) {
+        let (height, tip) = (self.tip_height(), self.tip_id());
+        if !act.disconnected.is_empty() {
+            let depth = act.disconnected.len();
+            let fork = old_height.saturating_sub(u64::try_from(depth).unwrap_or(u64::MAX));
+            tracing::info!(
+                depth,
+                fork_height = fork,
+                old_height,
+                old_tip = %old_tip.to_hex(),
+                new_height = height,
+                new_tip = %tip.to_hex(),
+                connected = act.connected.len(),
+                "chain reorganized"
+            );
+        }
+        let n = u64::try_from(act.connected.len()).unwrap_or(u64::MAX);
+        self.progress_log.1 = self.progress_log.1.saturating_add(n);
+        let best = self.header_tip_height();
+        let behind = best.saturating_sub(height);
+        let now = Instant::now();
+        let due = self
+            .progress_log
+            .0
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10));
+        // Catching up (behind -> 0) is reported at once; steady state is rate limited.
+        let caught_up = behind == 0 && n > 1;
+        if due || caught_up {
+            let blocks = self.progress_log.1;
+            if behind > 0 {
+                tracing::info!(height, best_header = best, behind, blocks, "sync progress");
+            } else {
+                tracing::info!(height, tip = %tip.to_hex(), blocks, "new tip");
+            }
+            self.progress_log = (Some(now), 0);
+        }
+        tracing::debug!(height, tip = %tip.to_hex(), connected = n, "tip updated");
     }
 
     // ------------------------------------------------------------------ transactions
@@ -792,10 +930,21 @@ impl ChainManager {
             }
             return Err(AdmitError::Invalid(e));
         }
-        self.mempool
-            .insert_detailed(tx)
-            .map_err(AdmitError::Pool)
-            .map(|i| i.wtxid)
+        let ins = self.mempool.insert_detailed(tx).map_err(AdmitError::Pool)?;
+        if !ins.evicted.is_empty()
+            && let Some(suppressed) = crate::logging::EVICT_BUDGET.allow()
+        {
+            tracing::info!(
+                evicted = ins.evicted.len(),
+                pool = self.mempool.len(),
+                suppressed,
+                "mempool full: evicted lower-fee transactions"
+            );
+        }
+        if ins.replaced.is_some() {
+            tracing::debug!(wtxid = %ins.wtxid.to_hex(), "mempool replacement");
+        }
+        Ok(ins.wtxid)
     }
 
     /// Dry-run `tx` on the active state (never mutates).
@@ -924,36 +1073,257 @@ impl ChainManager {
         })
     }
 
-    /// Recover the active chain from the store (start-up): re-validates every header and
-    /// body. Returns the number of blocks restored.
-    pub fn recover(&mut self, gate: &PowGate, now: u64) -> usize {
-        let Some(tip) = self.store.tip() else {
-            return 0;
-        };
-        let mut chain = Vec::new();
+    /// Back to the genesis-only chain (recovery restarts).
+    fn reset_to_genesis(&mut self) -> Result<(), String> {
+        self.index = ChainIndex::new(self.params.clone(), self.genesis.clone())
+            .map_err(|e| e.to_string())?;
+        self.state = self.genesis_state.clone();
+        self.active = vec![self.genesis_id];
+        self.snapshots.clear();
+        self.txs.clear();
+        Ok(())
+    }
+
+    /// Insert one stored header during recovery. Its PoW is re-verified unless it is at
+    /// or below `trusted` (the verified snapshot height). `false`: not inserted.
+    fn recover_header(
+        &mut self,
+        h: BlockHeader,
+        trusted: u64,
+        gate: &PowGate,
+        now: u64,
+        rep: &mut Recovery,
+    ) -> bool {
+        let id = h.id();
+        if self.index.contains(&id) {
+            return true;
+        }
+        if self.invalid.contains(&id) || !self.index.contains(&h.prev_id) {
+            return false;
+        }
+        if h.height > trusted || self.recovery_full_pow {
+            if self.pow.verify(&h).is_err() {
+                return false;
+            }
+            rep.pow_verified = rep.pow_verified.saturating_add(1);
+        }
+        self.insert_verified(h, now, gate).is_ok()
+    }
+
+    /// Rebuild the header tree up to the stored tip: the header log first (sequential),
+    /// then block files for whatever the log is missing. Returns the deepest restorable
+    /// tip (the stored tip unless a header on its chain is missing or invalid).
+    fn rebuild_headers(
+        &mut self,
+        tip: Hash32,
+        trusted: u64,
+        gate: &PowGate,
+        now: u64,
+        rep: &mut Recovery,
+    ) -> Hash32 {
+        let store = self.store.clone();
+        let mut from_log = 0u64;
+        store.for_each_header(&mut |h| {
+            from_log = from_log.saturating_add(1);
+            let _ = self.recover_header(h, trusted, gate, now, rep);
+            true
+        });
+        rep.headers_from_log = from_log;
+        if self.index.contains(&tip) {
+            return tip;
+        }
+        // Walk back from the tip through the block files to a header we have (ids only:
+        // 32 bytes per block, never the blocks themselves).
+        let mut missing = Vec::new();
         let mut cur = tip;
-        while cur != self.genesis_id {
-            let Some(b) = self.store.get_block(&cur) else {
-                return 0;
+        while !self.index.contains(&cur) {
+            let Some(h) = store.get_header(&cur) else {
+                break;
             };
-            cur = b.header.prev_id;
-            chain.push(b);
-            if chain.len() > 100_000_000 {
-                return 0;
-            }
-        }
-        chain.reverse();
-        let mut n = 0usize;
-        for b in chain {
-            if self.pow.verify(&b.header).is_err() {
+            missing.push(cur);
+            cur = h.prev_id;
+            if missing.len() > 100_000_000 {
                 break;
             }
-            if self.insert_verified(b.header.clone(), now, gate).is_err() {
+        }
+        let mut reached = if self.index.contains(&cur) {
+            cur
+        } else {
+            self.genesis_id
+        };
+        if !self.index.contains(&cur) {
+            return reached;
+        }
+        for id in missing.iter().rev() {
+            let Some(h) = store.get_header(id) else {
+                break;
+            };
+            if !self.recover_header(h, trusted, gate, now, rep) {
                 break;
             }
-            let _ = self.accept_block(b);
-            n = n.saturating_add(1);
+            rep.headers_from_blocks = rep.headers_from_blocks.saturating_add(1);
+            reached = *id;
         }
-        n
+        reached
+    }
+
+    /// Active chain ids genesis..=`tip` from the header tree.
+    fn chain_ids(&self, tip: Hash32) -> Vec<Hash32> {
+        let mut ids = Vec::new();
+        let mut cur = tip;
+        while let Some(h) = self.index.header(&cur) {
+            ids.push(cur);
+            if h.height == 0 {
+                break;
+            }
+            cur = h.prev_id;
+        }
+        ids.reverse();
+        if ids.first() != Some(&self.genesis_id) {
+            return vec![self.genesis_id];
+        }
+        ids
+    }
+
+    /// Newest stored snapshot that reads cleanly (integrity, network, listing, recomputed
+    /// root) and whose root equals the `state_root` of its block's header. Rejected ones
+    /// are recorded in `rep`; candidates are consumed from `cands` (newest first).
+    fn next_snapshot(
+        &self,
+        cands: &mut std::collections::VecDeque<(u64, Hash32)>,
+        tip_height_hint: u64,
+        rep: &mut Recovery,
+    ) -> Option<crate::snapshot::Loaded> {
+        while let Some((h, id)) = cands.pop_front() {
+            if h == 0 || h > tip_height_hint {
+                rep.rejected_snapshots
+                    .push((h, "above the stored tip".into()));
+                continue;
+            }
+            let Some(mut r) = self.store.open_snapshot(h, &id) else {
+                rep.rejected_snapshots.push((h, "unreadable".into()));
+                continue;
+            };
+            match crate::snapshot::read(&mut r, self.params.chain_id, &self.genesis_id, h, &id) {
+                Ok(l) => match self.store.get_header(&id) {
+                    Some(hd) if hd.height == h && hd.state_root == l.meta.state_root => {
+                        return Some(l);
+                    }
+                    Some(_) => rep
+                        .rejected_snapshots
+                        .push((h, "state root differs from the block header".into())),
+                    None => rep
+                        .rejected_snapshots
+                        .push((h, "block header not stored".into())),
+                },
+                Err(e) => rep.rejected_snapshots.push((h, e.to_string())),
+            }
+        }
+        None
+    }
+
+    /// Recover the active chain from the store (start-up).
+    ///
+    /// 1. Pick the newest persistent snapshot that passes every check in
+    ///    [`crate::snapshot`] (integrity hash, network, recomputed root == the root in its
+    ///    block's header).
+    /// 2. Rebuild the header tree by streaming the header log (and block files for any
+    ///    gap). Every header goes through the cheap consensus checks again; its ProgPoW is
+    ///    re-evaluated only above the snapshot height (trust model: local data is trusted
+    ///    only where hashes match: header ids link every header below the snapshot to the
+    ///    snapshot's block id, whose `state_root` the loaded state must reproduce; set
+    ///    `recovery_full_pow` to re-verify everything).
+    /// 3. Require the snapshot block to be on the stored tip's chain; otherwise restart
+    ///    with the next older snapshot, and finally a full replay from genesis.
+    /// 4. Install the snapshot state and replay only the blocks above it, one block in
+    ///    memory at a time (never the whole chain: HoS L5).
+    pub fn recover(&mut self, gate: &PowGate, now: u64) -> Recovery {
+        let mut rep = Recovery::default();
+        let Some(tip) = self.store.tip() else {
+            return rep;
+        };
+        let tip_hint = self.store.get_header(&tip).map_or(u64::MAX, |h| h.height);
+        let mut cands: std::collections::VecDeque<(u64, Hash32)> =
+            self.store.snapshots().into_iter().collect();
+        let mut log_records;
+        let (ids, start) = loop {
+            let loaded = self.next_snapshot(&mut cands, tip_hint, &mut rep);
+            let trusted = loaded.as_ref().map_or(0, |l| l.meta.height);
+            if self.reset_to_genesis().is_err() {
+                return rep;
+            }
+            let reached = self.rebuild_headers(tip, trusted, gate, now, &mut rep);
+            log_records = rep.headers_from_log;
+            rep.truncated = reached != tip;
+            let ids = self.chain_ids(reached);
+            match loaded {
+                Some(l) => {
+                    let h = l.meta.height;
+                    let on_chain = usize::try_from(h)
+                        .ok()
+                        .and_then(|i| ids.get(i))
+                        .is_some_and(|x| *x == l.meta.block_id);
+                    if !on_chain {
+                        rep.rejected_snapshots
+                            .push((h, "not on the stored chain".into()));
+                        rep.pow_verified = 0;
+                        rep.headers_from_blocks = 0;
+                        continue;
+                    }
+                    self.state = l.state;
+                    self.txs = l.txs;
+                    let n = usize::try_from(h).unwrap_or(usize::MAX).saturating_add(1);
+                    self.active = ids.get(..n).map(<[Hash32]>::to_vec).unwrap_or_default();
+                    self.snapshots
+                        .insert(h, (l.meta.block_id, self.state.clone()));
+                    rep.snapshot = Some(h);
+                    break (ids, h);
+                }
+                None => break (ids, 0),
+            }
+        };
+        // Replay the tail, streaming one block at a time.
+        self.recovering = true;
+        let mut h = start;
+        let top = u64::try_from(ids.len().saturating_sub(1)).unwrap_or(0);
+        while h < top {
+            h = h.saturating_add(1);
+            let Some(id) = usize::try_from(h).ok().and_then(|i| ids.get(i)).copied() else {
+                break;
+            };
+            let Some(b) = self.store.get_block(&id) else {
+                rep.truncated = true;
+                break;
+            };
+            match self.execute(&b) {
+                Ok(r) => {
+                    self.after_connect(&b, r);
+                    rep.replayed = rep.replayed.saturating_add(1);
+                }
+                Err(_) => {
+                    self.mark_invalid(&id);
+                    rep.truncated = true;
+                    break;
+                }
+            }
+        }
+        self.recovering = false;
+        if self.tip_id() != tip {
+            let _ = self.store.put_tip(&self.tip_id());
+        }
+        // Settle fork choice (a stored side branch may carry more work).
+        let _ = self.activate();
+        // Compact the header log when it was incomplete or has grown well past the chain.
+        let active_len = u64::try_from(self.active.len()).unwrap_or(u64::MAX);
+        if rep.headers_from_blocks > 0
+            || log_records > active_len.saturating_mul(2).saturating_add(1_024)
+        {
+            let headers: Vec<Hash32> = self.active.iter().skip(1).copied().collect();
+            let index = &self.index;
+            let mut it = headers.iter().filter_map(|id| index.header(id).cloned());
+            let _ = self.store.rewrite_headers(&mut it);
+        }
+        rep.height = self.tip_height();
+        rep
     }
 }

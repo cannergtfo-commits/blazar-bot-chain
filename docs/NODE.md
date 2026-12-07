@@ -37,8 +37,25 @@ offwindow_builds_global_per_hour = 6
 max_pending_handshakes = 64          # inbound connections still in the handshake
 max_pending_handshakes_per_ip = 8
 tx_request_secs = 30                 # an unanswered GetTxs frees the wtxid after this
+state_snapshot_interval = 500        # persistent state snapshot every N blocks (16..=1000000)
+state_snapshots_kept = 2             # newest snapshots on the active chain kept (1..=16)
 # ... see crates/bbc-node/src/config.rs; NodeConfig::validate range-checks every value
 # (NaN and out-of-range values are refused, so no limit can be disabled from the file)
+
+recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
+rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)
+
+[rpc_limits]                # per client IP token buckets (bounds in config.rs)
+burst = 100                 # 1..=10000
+per_sec = 20                # 1..=10000, <= burst
+max_clients = 65536         # 16..=1000000 tracked IPs
+max_concurrency = 256       # in-flight requests, 1..=4096
+mining_burst = 2000         # loopback getWork/submitWork budget (only with rpc_allow_writes)
+mining_per_sec = 1000       # 1..=50000, <= mining_burst
+
+[log]
+filter = "info"             # or e.g. "info,bbc_node::net=debug"; env BBC_LOG overrides
+format = "text"             # text | json; env BBC_LOG_FORMAT overrides
 ```
 
 Unknown keys are an error (`deny_unknown_fields`), so a typo cannot silently fall back
@@ -178,17 +195,123 @@ coinbase Merkle branch so the miner can check that every output pays it and that
 branch folds to `tx_root`. They return METHOD_NOT_FOUND unless both the listener and the
 peer address are loopback (plain HTTP is never exposed for mining). Templates are kept in
 a bounded ring (`work_templates`) keyed by `H(WORK_TEMPLATE, pow_preimage ‖ payout)`;
-`submitWork` for a template whose parent is no longer the tip is `stale`.
+`submitWork` for a template whose parent is no longer the tip is `stale`. `getWork` answers
+`unavailable` (miners retry with backoff) while the median-time rule forces a template
+timestamp past `now + 3/4 · max_future_drift_secs`: such a solution would be rejected as
+too new on submission (seen on regtest when a CPU miner is no longer rate limited and
+blocks come several per second; before, the miner got three `invalid` answers and quit
+with a misleading "chain parameters differ" error). Test:
+`getwork_waits_while_chain_time_is_near_the_future_limit`.
 
 ## Persistence
 
-`store::ChainStore` (trait): blocks and the active-tip pointer. `MemStore` (in memory)
-and `FileStore` (`<data_dir>/blocks/<id>.blk`, `<data_dir>/tip`; write-temp, fsync,
-rename; reads capped at `MAX_BLOCK_BYTES` and re-verified against the id and `tx_root`,
-so a torn or edited file is ignored). State is not persisted yet: on start the node
-follows `tip` back to genesis, re-verifies PoW and replays every block. This is
-O(chain length) at start-up and is replaced by the T4 JMT state store behind a state
-trait; the chain manager only needs "state at block X" and "snapshot/restore".
+`store::ChainStore` (trait) with `MemStore` (in memory) and `FileStore`:
+
+* `<data_dir>/blocks/<id>.blk`: blocks (write-temp, fsync, rename; reads capped at
+  `MAX_BLOCK_BYTES` and re-verified against the id and `tx_root`, so a torn or edited
+  file is ignored). `get_header` reads only the fixed 256-byte header prefix and checks
+  the id.
+* `<data_dir>/tip`: the active-tip pointer.
+* `<data_dir>/headers.log`: every connected header in connect order, one record
+  `u16 len ‖ header ‖ first 8 bytes of H("BBC/node/header-log/v1", header)`. A cache:
+  appends are not fsynced; a torn tail or a bad record cuts the log there and the rest
+  comes from the block files; it is rewritten (atomically) when it was incomplete or has
+  grown past 2 × chain + 1024 records (side branches).
+* `<data_dir>/snapshots/<height:020>-<block id>.snap`: persistent state snapshots,
+  written every `state_snapshot_interval` blocks through the same temp-fsync-rename-
+  fsync(dir) path, streamed (never a second copy of the state in memory). Format v1
+  (`src/snapshot.rs`): magic, version, chain id, genesis id, height, block id, state
+  root, then accounts, storage slots, code and the tx index (strictly ordered, every
+  length capped), then a SHA3-256 trailer over everything (`BBC/node/state-snapshot/v1`).
+  The newest `state_snapshots_kept` on the active chain are kept; stale `.tmp` files are
+  deleted at open.
+
+### Start-up recovery (`ChainManager::recover`)
+
+1. Take the newest snapshot that reads cleanly: integrity trailer, network / genesis,
+   file name (height, block id) equal to its contents, the state root recomputed from
+   the loaded state equal to the recorded root **and** to the `state_root` in the
+   stored, self-authenticating header of that block. Anything else is rejected (logged
+   with the reason) and the next older one is tried; none left = full replay.
+2. Rebuild the header tree by streaming `headers.log` (block files for any gap). Every
+   header goes through the cheap consensus checks again (linkage, height, timestamps,
+   difficulty, checkpoint).
+3. The snapshot block must be on the stored tip's chain; otherwise retry with an older
+   snapshot (a snapshot from a reorged-out branch is never used).
+4. Install the snapshot state and tx index and replay only the blocks above it, one
+   block in memory at a time (never the whole chain: HoS L5). Then normal fork choice.
+
+**Trust model for skipping ProgPoW.** PoW is re-verified for every header above the
+snapshot height and skipped at or below it. That is safe because nothing below the
+snapshot is taken on faith: (a) every header and block was fully validated (PoW
+included) before this node wrote it; (b) header ids are hashes, so the chain of
+`prev_id`s from the snapshot block back to genesis cannot be altered without changing
+the snapshot block's id; (c) the snapshot is accepted only if its recomputed state root
+equals the root committed in that block's header, which itself was PoW-checked when it
+was first accepted. An attacker who can write the data directory can already replace
+the binary or the config, so local disk is in the same trust domain as the node; the
+checks above defend against corruption and accidents, not against a local root user.
+`recovery_full_pow = true` removes even that assumption (every header's PoW is
+re-verified; restart is then O(chain) PoW again). The tx index inside the snapshot is
+covered only by the integrity trailer (it is not part of the state root); it serves
+`bbc_getTransaction` / receipts, which re-read the transaction from its block file by
+index and check its txid.
+
+**JMT.** The snapshot is a flat, ordered dump of the state that the T4 JMT store can
+import or replace: the chain manager only uses "state at block X" + "install snapshot",
+and a JMT backend would persist nodes itself and keep only the root pointer per
+snapshot height, with the same header-root check.
+
+Restart time, release build on the box, empty regtest blocks (`tests/restart_bench.rs`,
+`BBC_BENCH_BLOCKS=… cargo test --release -p bbc-node --test restart_bench -- --ignored
+--nocapture`):
+
+| Blocks | Before (full replay + PoW) | After (snapshot + header log) |
+|---|---|---|
+| 5,000 | 1,445 ms | 37 ms |
+| 50,000 | 13,362 ms | 419 ms |
+
+What remains linear is reading and re-checking the headers (about 8 µs per header,
+no PoW); the replayed tail is at most `state_snapshot_interval` blocks.
+
+Tests: `tests/recovery.rs` (snapshot restart == full replay incl. tx / receipt RPC,
+corrupt / renamed / truncated snapshots, reorged-out snapshot, torn and corrupt header
+log, a snapshot writer killed with SIGKILL mid-write in a child process, a writer error
+mid-stream), `snapshot::tests` (every truncation and bit flip rejected).
+
+## RPC rate limits
+
+`[rpc_limits]` configures the per-IP token bucket (bounded; `per_sec <= burst`). When
+mining is enabled (`rpc_allow_writes`), requests made up **only** of `bbc_getWork` /
+`bbc_submitWork` from a loopback peer on a loopback listener draw from a separate
+`mining_*` budget, so a local miner polling hard does not starve or get starved by other
+callers. Everything else, including any remote caller or a mixed batch, uses the strict
+general budget. Refusals are logged at most once per 10 s with counts (`bbc_rpc` target).
+Tests: `bbc-rpc/tests/api.rs` `loopback_mining_budget_is_separate_and_remote_stays_strict`,
+`read_only_peer_list_flag`; `bbc-node/tests/rpc.rs` `server_config_maps_rpc_limits_and_flags`.
+
+## Logging
+
+Structured logs via `tracing` with the node's own subscriber (`src/logging.rs`):
+text or JSON lines on stderr (stdout keeps the one JSON status line). `[log] filter`
+/ `format`, overridden by `BBC_LOG` / `BBC_LOG_FORMAT`. Targets and events:
+
+* `bbc_node::net`: peer connected / disconnected (direction, duration, reason), handshake
+  failures (our own error enum only), refusals, bans (violation, score, duration, by id
+  or IP), sync peer selection, IBD presync reached; misbehaviour below the threshold and
+  dial failures at `debug`.
+* `bbc_node::chain`: reorgs (depth, fork height, old / new tip), invalid blocks, tip and
+  sync progress (at most one line per 10 s), mempool evictions; stale / expired drops at
+  `debug`.
+* `bbc_node::snapshot`: snapshot saved (height, bytes, ms), loaded (tail replayed, ms),
+  rejected (reason), full replay.
+* `bbc_rpc`: rate-limit refusals (rate limited).
+
+Remote-triggerable lines (handshake failures, refused connections, evictions) go through
+a token bucket and report how many were suppressed. Values are length-capped and
+control characters escaped; peer-supplied text is never logged. The node key seed and
+admin token are never logged (`NodeConfig`'s `Debug` redacts the seed; tests
+`debug_never_shows_the_node_key_seed`, `tests/logging.rs`).
 
 ## Devnet (T8 acceptance)
 
@@ -200,8 +323,20 @@ side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
 
 ## Deferred (not in this change)
 
-* Prometheus metrics and structured logs (the node prints one JSON status line); a
-  multi-process devnet script (the in-process test covers the acceptance run).
+* Prometheus metrics; a multi-process devnet script (the in-process test covers the
+  acceptance run).
+* In-memory reorg snapshots are still full state clones (HoS L6); the JMT store replaces
+  them.
+* Found by the wave2-node-ops soak (logs made it visible; not changed here, P2P DoS
+  policy needs HoS review): at regtest burst rates (~40 blocks/s from an un-throttled
+  local miner) an honest relaying peer exceeds `peer_msgs_per_sec` (200) and is banned
+  for 24 h with `RateLimited` (each over-limit message scores 5, so ~20 drops ban). Fix
+  options: do not charge solicited replies (blocks we asked for, `Headers` answering our
+  `GetHeaders`) to the message bucket, or drop without scoring until a sustained
+  overrun. Testnet's 30 s target makes this unreachable there; regtest soaks set
+  `peer_msgs_per_sec = 2000`.
+* The dial loop re-dials a manual (`connect`) peer every tick even when that peer has
+  banned us (handshake ok, then refused); now visible as budgeted log lines.
 * ASN-based netgroups, anchors and feeler connections; compact blocks.
 * Per-identity (rather than per-connection) build budgets; the global budget bounds
   reconnect churn.

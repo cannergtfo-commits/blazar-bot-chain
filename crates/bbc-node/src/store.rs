@@ -1,21 +1,31 @@
 //! Block storage behind a trait (T3/T8 persistence).
 //!
-//! There is no state database yet (T4 brings the JMT). The node keeps **state in memory**
-//! and rebuilds it by replaying stored blocks from genesis at start-up; reorgs restore a
-//! bounded in-memory snapshot and replay forward. What is persisted is only what cannot
-//! be recomputed: block bodies (header included) and the active-tip pointer. A JMT-backed
-//! state store slots in behind [`ChainStore`] (plus a state trait) without touching the
-//! chain manager's logic.
+//! There is no state database yet (T4 brings the JMT). The node keeps **state in memory**;
+//! reorgs restore a bounded in-memory snapshot and replay forward. What is persisted:
 //!
-//! [`FileStore`] writes each block to `<dir>/blocks/<id>.blk` (and the tip to `<dir>/tip`)
-//! via write-to-temp, fsync, rename (atomic on POSIX), and re-verifies the id when reading, so a torn or edited
-//! file is ignored instead of trusted. Reads are capped at `MAX_BLOCK_BYTES`.
+//! * block bodies (header included) and the active-tip pointer;
+//! * a **header log** (`headers.log`): every connected header, appended in connect order
+//!   with a per-record checksum. It is a cache: start-up reads it sequentially instead of
+//!   opening one block file per height, and anything missing or torn is recovered from the
+//!   block files themselves (see [`crate::chain::ChainManager::recover`]);
+//! * periodic **state snapshots** ([`crate::snapshot`]) so start-up replays only the tail.
+//!
+//! A JMT-backed state store slots in behind [`ChainStore`] (plus a state trait) without
+//! touching the chain manager's logic: a snapshot then becomes a pointer to a persisted
+//! root version, and the recovery checks (root vs. the canonical header) stay the same.
+//!
+//! [`FileStore`] writes each block to `<dir>/blocks/<id>.blk`, the tip to `<dir>/tip` and
+//! snapshots to `<dir>/snapshots/<height>-<id>.snap` via write-to-temp, fsync, rename
+//! (atomic on POSIX; leftover temp files are deleted at open), and re-verifies ids and
+//! hashes when reading, so a torn or edited file is ignored instead of trusted. Reads are
+//! capped (`MAX_BLOCK_BYTES` for blocks).
 
+use bbc_crypto::hash::tagged_hash;
 use bbc_types::block::MAX_BLOCK_BYTES;
 use bbc_types::encode::Canonical;
-use bbc_types::{Block, Hash32};
+use bbc_types::{Block, BlockHeader, Hash32};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -26,6 +36,14 @@ pub enum StoreError {
     #[error("store i/o error: {0}")]
     Io(String),
 }
+
+/// Domain tag of the header-log record checksum.
+const HEADER_LOG_TAG: &str = "BBC/node/header-log/v1";
+/// Max encoded header bytes accepted from the header log or a block file prefix.
+const MAX_HEADER_BYTES: usize = 1_024;
+
+/// A snapshot writer callback: streams the snapshot bytes into the given sink.
+pub type SnapshotWriter<'a> = &'a mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>;
 
 /// Persistent block store.
 pub trait ChainStore: Send + Sync {
@@ -41,6 +59,94 @@ pub trait ChainStore: Send + Sync {
     fn put_tip(&self, id: &Hash32) -> Result<(), StoreError>;
     /// The persisted active tip.
     fn tip(&self) -> Option<Hash32>;
+
+    /// Header of a stored block, verified against its id (cheaper than [`Self::get_block`]:
+    /// no body decode, no `tx_root`).
+    fn get_header(&self, id: &Hash32) -> Option<BlockHeader> {
+        self.get_block(id).map(|b| b.header)
+    }
+    /// Append connected headers to the header log (a cache; losing its tail is harmless).
+    fn append_headers(&self, headers: &[BlockHeader]) -> Result<(), StoreError>;
+    /// Visit the header log in append order until `f` returns `false`. A torn or corrupt
+    /// record ends the log (and is cut off, so later appends are readable). Returns the
+    /// number of records visited.
+    fn for_each_header(&self, f: &mut dyn FnMut(BlockHeader) -> bool) -> u64;
+    /// Atomically replace the header log with `headers` (compaction).
+    fn rewrite_headers(
+        &self,
+        headers: &mut dyn Iterator<Item = BlockHeader>,
+    ) -> Result<(), StoreError>;
+    /// Atomically store the state snapshot taken after block `id` at `height`.
+    fn put_snapshot(
+        &self,
+        height: u64,
+        id: &Hash32,
+        write: SnapshotWriter<'_>,
+    ) -> Result<(), StoreError>;
+    /// Stored snapshots `(height, block id)`, newest first.
+    fn snapshots(&self) -> Vec<(u64, Hash32)>;
+    /// Open a stored snapshot for streaming (integrity is checked by the reader).
+    fn open_snapshot(&self, height: u64, id: &Hash32) -> Option<Box<dyn BufRead + Send>>;
+    /// Delete a stored snapshot.
+    fn remove_snapshot(&self, height: u64, id: &Hash32) -> Result<(), StoreError>;
+}
+
+/// One header-log record: `u16 len | header bytes | first 8 bytes of
+/// tagged_hash(HEADER_LOG_TAG, header bytes)`.
+fn header_record(h: &BlockHeader) -> Vec<u8> {
+    let bytes = h.to_canonical_bytes();
+    let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+    let check = tagged_hash(HEADER_LOG_TAG, &[&bytes]);
+    let mut out = Vec::with_capacity(bytes.len().saturating_add(10));
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&bytes);
+    out.extend_from_slice(check.as_bytes().get(..8).unwrap_or(&[]));
+    out
+}
+
+/// Read one header-log record. `Ok(None)` at a clean end; `Err(())` for a torn or corrupt
+/// record. Returns the header and the record length.
+#[allow(clippy::result_unit_err)]
+fn read_header_record(r: &mut dyn Read) -> Result<Option<(BlockHeader, u64)>, ()> {
+    let mut len = [0u8; 2];
+    match read_full(r, &mut len) {
+        Ok(0) => return Ok(None),
+        Ok(2) => {}
+        _ => return Err(()),
+    }
+    let n = usize::from(u16::from_le_bytes(len));
+    if n == 0 || n > MAX_HEADER_BYTES {
+        return Err(());
+    }
+    let mut buf = vec![0u8; n.saturating_add(8)];
+    if read_full(r, &mut buf).map_err(|_| ())? != buf.len() {
+        return Err(());
+    }
+    let (bytes, check) = buf.split_at(n);
+    let want = tagged_hash(HEADER_LOG_TAG, &[bytes]);
+    if want.as_bytes().get(..8) != Some(check) {
+        return Err(());
+    }
+    let h = BlockHeader::from_canonical_bytes(bytes).map_err(|_| ())?;
+    let rec = u64::try_from(n.saturating_add(10)).map_err(|_| ())?;
+    Ok(Some((h, rec)))
+}
+
+/// Read until `buf` is full or EOF; returns the bytes read.
+fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0usize;
+    while got < buf.len() {
+        let Some(rest) = buf.get_mut(got..) else {
+            break;
+        };
+        match r.read(rest) {
+            Ok(0) => break,
+            Ok(k) => got = got.saturating_add(k),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
 }
 
 /// In-memory store (tests, `data_dir = None`).
@@ -48,6 +154,8 @@ pub trait ChainStore: Send + Sync {
 pub struct MemStore {
     blocks: Mutex<BTreeMap<Hash32, Block>>,
     tip: Mutex<Option<Hash32>>,
+    headers: Mutex<Vec<u8>>,
+    snapshots: Mutex<BTreeMap<(u64, Hash32), Vec<u8>>>,
 }
 
 impl MemStore {
@@ -83,24 +191,124 @@ impl ChainStore for MemStore {
     fn tip(&self) -> Option<Hash32> {
         *lock(&self.tip)
     }
+    fn append_headers(&self, headers: &[BlockHeader]) -> Result<(), StoreError> {
+        let mut log = lock(&self.headers);
+        for h in headers {
+            log.extend_from_slice(&header_record(h));
+        }
+        Ok(())
+    }
+    fn for_each_header(&self, f: &mut dyn FnMut(BlockHeader) -> bool) -> u64 {
+        let mut log = lock(&self.headers);
+        let mut cur = std::io::Cursor::new(log.as_slice());
+        let (n, good) = visit_log(&mut cur, f);
+        if let Some(good) = good.and_then(|g| usize::try_from(g).ok()) {
+            log.truncate(good);
+        }
+        n
+    }
+    fn rewrite_headers(
+        &self,
+        headers: &mut dyn Iterator<Item = BlockHeader>,
+    ) -> Result<(), StoreError> {
+        let mut log = Vec::new();
+        for h in headers {
+            log.extend_from_slice(&header_record(&h));
+        }
+        *lock(&self.headers) = log;
+        Ok(())
+    }
+    fn put_snapshot(
+        &self,
+        height: u64,
+        id: &Hash32,
+        write: SnapshotWriter<'_>,
+    ) -> Result<(), StoreError> {
+        let mut buf = Vec::new();
+        write(&mut buf).map_err(io)?;
+        lock(&self.snapshots).insert((height, *id), buf);
+        Ok(())
+    }
+    fn snapshots(&self) -> Vec<(u64, Hash32)> {
+        lock(&self.snapshots).keys().rev().copied().collect()
+    }
+    fn open_snapshot(&self, height: u64, id: &Hash32) -> Option<Box<dyn BufRead + Send>> {
+        let b = lock(&self.snapshots).get(&(height, *id)).cloned()?;
+        Some(Box::new(std::io::Cursor::new(b)))
+    }
+    fn remove_snapshot(&self, height: u64, id: &Hash32) -> Result<(), StoreError> {
+        lock(&self.snapshots).remove(&(height, *id));
+        Ok(())
+    }
 }
 
-/// Simple on-disk store (one file per block plus a `tip` file).
+impl MemStore {
+    /// Corrupt or truncate the in-memory header log / a snapshot (tests).
+    pub fn with_raw(&self, f: impl FnOnce(&mut Vec<u8>, &mut BTreeMap<(u64, Hash32), Vec<u8>>)) {
+        let mut h = lock(&self.headers);
+        let mut s = lock(&self.snapshots);
+        f(&mut h, &mut s);
+    }
+}
+
+/// Visit header-log records; returns (records visited, `Some(valid prefix length)` if a
+/// torn or corrupt tail was found and should be cut off).
+fn visit_log(r: &mut dyn Read, f: &mut dyn FnMut(BlockHeader) -> bool) -> (u64, Option<u64>) {
+    let mut n = 0u64;
+    let mut good = 0u64;
+    loop {
+        match read_header_record(r) {
+            Ok(None) => return (n, None),
+            Ok(Some((h, len))) => {
+                n = n.saturating_add(1);
+                good = good.saturating_add(len);
+                if !f(h) {
+                    return (n, None);
+                }
+            }
+            Err(()) => return (n, Some(good)),
+        }
+    }
+}
+
+/// Simple on-disk store (one file per block plus a `tip` file, the header log and
+/// snapshot files).
 pub struct FileStore {
     dir: PathBuf,
     /// Serialises writers of the same file.
     write: Mutex<()>,
+    /// Serialises header-log appends / reads / rewrites.
+    headers: Mutex<()>,
 }
+
+/// Max snapshot file name length considered when listing.
+const MAX_SNAPSHOT_NAME: usize = 128;
 
 fn io(e: std::io::Error) -> StoreError {
     StoreError::Io(e.kind().to_string())
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    atomic_write_with(path, &mut |w| w.write_all(bytes))
+}
+
+/// Write `path` atomically: stream into `<path>.tmp`, fsync, rename over `path`, fsync the
+/// directory. A crash at any point leaves either the old file or the new one (plus maybe
+/// a stale `.tmp`, which readers never open and `FileStore::open` deletes).
+fn atomic_write_with(
+    path: &Path,
+    write: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<(), StoreError> {
     let tmp = path.with_extension("tmp");
     {
-        let mut f = std::fs::File::create(&tmp).map_err(io)?;
-        f.write_all(bytes).map_err(io)?;
+        let f = std::fs::File::create(&tmp).map_err(io)?;
+        let mut w = std::io::BufWriter::new(f);
+        if let Err(e) = write(&mut w) {
+            drop(w);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io(e));
+        }
+        let f = w.into_inner().map_err(|e| io(e.into_error()))?;
         f.sync_all().map_err(io)?;
     }
     std::fs::rename(&tmp, path).map_err(io)?;
@@ -124,15 +332,48 @@ impl FileStore {
     /// Open (creating) `dir`.
     pub fn open(dir: &Path) -> Result<FileStore, StoreError> {
         std::fs::create_dir_all(dir.join("blocks")).map_err(io)?;
+        std::fs::create_dir_all(dir.join("snapshots")).map_err(io)?;
+        // A crash mid-write leaves `<name>.tmp`; it was never renamed into place.
+        if let Ok(rd) = std::fs::read_dir(dir.join("snapshots")) {
+            for e in rd.flatten() {
+                if e.path().extension().is_some_and(|x| x == "tmp") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
         Ok(FileStore {
             dir: dir.to_path_buf(),
             write: Mutex::new(()),
+            headers: Mutex::new(()),
         })
     }
 
     fn block_path(&self, id: &Hash32) -> PathBuf {
         self.dir.join("blocks").join(format!("{}.blk", id.to_hex()))
     }
+
+    fn header_log(&self) -> PathBuf {
+        self.dir.join("headers.log")
+    }
+
+    /// Path of the snapshot after block `id` at `height` (tests corrupt it on purpose).
+    pub fn snapshot_path(&self, height: u64, id: &Hash32) -> PathBuf {
+        self.dir
+            .join("snapshots")
+            .join(format!("{height:020}-{}.snap", id.to_hex()))
+    }
+}
+
+fn parse_snapshot_name(name: &str) -> Option<(u64, Hash32)> {
+    if name.len() > MAX_SNAPSHOT_NAME {
+        return None;
+    }
+    let stem = name.strip_suffix(".snap")?;
+    let (h, id) = stem.split_once('-')?;
+    let height: u64 = h.parse().ok()?;
+    let b = hex::decode(id).ok()?;
+    let id = <[u8; 32]>::try_from(b.as_slice()).ok()?;
+    Some((height, Hash32(id)))
 }
 
 impl ChainStore for FileStore {
@@ -175,6 +416,100 @@ impl ChainStore for FileStore {
     fn tip(&self) -> Option<Hash32> {
         let b = read_capped(&self.dir.join("tip"), 32)?;
         <[u8; 32]>::try_from(b.as_slice()).ok().map(Hash32)
+    }
+
+    fn get_header(&self, id: &Hash32) -> Option<BlockHeader> {
+        // The header is the fixed-size prefix of the block encoding; its id authenticates it.
+        let f = std::fs::File::open(self.block_path(id)).ok()?;
+        let mut buf = Vec::new();
+        f.take(u64::try_from(MAX_HEADER_BYTES).ok()?)
+            .read_to_end(&mut buf)
+            .ok()?;
+        let mut r = bbc_types::encode::Reader::new(&buf);
+        let h = BlockHeader::decode_from(&mut r).ok()?;
+        (h.id() == *id).then_some(h)
+    }
+
+    fn append_headers(&self, headers: &[BlockHeader]) -> Result<(), StoreError> {
+        let mut buf = Vec::new();
+        for h in headers {
+            buf.extend_from_slice(&header_record(h));
+        }
+        let _g = lock(&self.headers);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.header_log())
+            .map_err(io)?;
+        // No fsync: the log is a cache. A lost or torn tail is cut off at the next start
+        // and the missing headers are read back from the block files.
+        f.write_all(&buf).map_err(io)
+    }
+
+    fn for_each_header(&self, f: &mut dyn FnMut(BlockHeader) -> bool) -> u64 {
+        let _g = lock(&self.headers);
+        let Ok(file) = std::fs::File::open(self.header_log()) else {
+            return 0;
+        };
+        let mut r = std::io::BufReader::with_capacity(1 << 20, file);
+        let (n, cut) = visit_log(&mut r, f);
+        if let Some(good) = cut
+            && let Ok(file) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.header_log())
+        {
+            let _ = file.set_len(good);
+        }
+        n
+    }
+
+    fn rewrite_headers(
+        &self,
+        headers: &mut dyn Iterator<Item = BlockHeader>,
+    ) -> Result<(), StoreError> {
+        let _g = lock(&self.headers);
+        atomic_write_with(&self.header_log(), &mut |w| {
+            for h in &mut *headers {
+                w.write_all(&header_record(&h))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn put_snapshot(
+        &self,
+        height: u64,
+        id: &Hash32,
+        write: SnapshotWriter<'_>,
+    ) -> Result<(), StoreError> {
+        let _g = lock(&self.write);
+        atomic_write_with(&self.snapshot_path(height, id), write)
+    }
+
+    fn snapshots(&self) -> Vec<(u64, Hash32)> {
+        let mut v: Vec<(u64, Hash32)> = std::fs::read_dir(self.dir.join("snapshots"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.file_name().to_str().and_then(parse_snapshot_name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v
+    }
+
+    fn open_snapshot(&self, height: u64, id: &Hash32) -> Option<Box<dyn BufRead + Send>> {
+        let f = std::fs::File::open(self.snapshot_path(height, id)).ok()?;
+        Some(Box::new(std::io::BufReader::with_capacity(1 << 20, f)))
+    }
+
+    fn remove_snapshot(&self, height: u64, id: &Hash32) -> Result<(), StoreError> {
+        let _g = lock(&self.write);
+        match std::fs::remove_file(self.snapshot_path(height, id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io(e)),
+        }
     }
 }
 

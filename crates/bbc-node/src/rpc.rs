@@ -3,12 +3,28 @@
 use crate::node::{Node, lock};
 use bbc_rpc::backend::*;
 use bbc_rpc::fees::TxFees;
-use bbc_rpc::mock::{receipt_status, rejection};
+use bbc_rpc::mock::rejection;
 use bbc_state::StateView;
 use bbc_types::encode::Canonical;
 use bbc_types::params::ChainParams;
 use bbc_types::{Address, Hash32, SignedTx};
 use std::sync::Arc;
+
+/// RPC server settings from the node config: bind, writes, the peer-list flag, the
+/// general rate limit, and (only with writes on, i.e. mining enabled) the separate
+/// loopback mining budget.
+pub fn server_config(cfg: &crate::NodeConfig) -> bbc_rpc::server::ServerConfig {
+    let mut sc = bbc_rpc::server::ServerConfig {
+        bind: cfg.rpc_bind,
+        rate: cfg.rpc_limits.general(),
+        mining_rate: cfg.rpc_allow_writes.then(|| cfg.rpc_limits.mining()),
+        max_concurrency: cfg.rpc_limits.max_concurrency,
+        ..bbc_rpc::server::ServerConfig::default()
+    };
+    sc.api.allow_writes = cfg.rpc_allow_writes;
+    sc.api.peer_list = cfg.rpc_peer_list;
+    sc
+}
 
 /// Backend wrapping a node.
 pub struct NodeBackend {
@@ -75,11 +91,22 @@ impl StateBackend for NodeBackend {
     fn transaction(&self, txid: &Hash32) -> Result<TxInfo, BackendError> {
         let c = lock(&self.node.chain);
         if let Some(loc) = c.tx(txid) {
+            // Raw bytes come from the stored block (the index keeps only the location).
+            let raw = c
+                .store()
+                .get_block(&loc.block)
+                .and_then(|b| {
+                    b.txs
+                        .get(usize::try_from(loc.index).ok()?)
+                        .filter(|t| t.body.txid() == *txid)
+                        .map(|t| t.to_canonical_bytes())
+                })
+                .ok_or(BackendError::NotFound)?;
             return Ok(TxInfo {
                 txid: txid.to_hex(),
                 height: Some(loc.height),
                 confirmations: c.tip_height().saturating_sub(loc.height).saturating_add(1),
-                raw: hex::encode(&loc.raw),
+                raw: hex::encode(raw),
             });
         }
         if let Some(t) = c.mempool.get_by_txid(txid) {
@@ -98,9 +125,9 @@ impl StateBackend for NodeBackend {
         let loc = c.tx(txid).ok_or(BackendError::NotFound)?;
         Ok(ReceiptInfo {
             txid: txid.to_hex(),
-            status: receipt_status(&loc.receipt.status).to_string(),
+            status: loc.receipt.status.as_str().to_string(),
             gas_used: loc.receipt.gas_used,
-            fees: TxFees::from_receipt(&loc.receipt, c.params().network),
+            fees: TxFees::from_receipt(&loc.receipt.to_receipt(*txid), c.params().network),
             events: Vec::new(),
         })
     }

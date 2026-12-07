@@ -83,6 +83,8 @@ pub struct Node {
     presync: Mutex<Option<Presync>>,
     /// Peers whose chain ended below `min_chain_work` recently (not re-chosen for a while).
     presync_skip: Mutex<VecDeque<(NodeId, std::time::Instant)>>,
+    /// Start-up recovery report and its duration (set once by `Node::new`).
+    recovery: std::sync::OnceLock<(crate::chain::Recovery, std::time::Duration)>,
 }
 
 /// Outcome of one header offered to the IBD presync.
@@ -198,14 +200,25 @@ impl Node {
             shutdown: tokio::sync::watch::channel(false).0,
             presync: Mutex::new(None),
             presync_skip: Mutex::new(VecDeque::new()),
+            recovery: std::sync::OnceLock::new(),
             cfg,
         });
         {
             let mut c = lock(&node.chain);
             c.set_min_chain_work(min_work);
-            c.recover(&node.gate, unix_now());
+            c.set_recovery_full_pow(node.cfg.recovery_full_pow);
+            let t = std::time::Instant::now();
+            let rep = c.recover(&node.gate, unix_now());
+            let took = t.elapsed();
+            crate::logging::recovery(&rep, took);
+            let _ = node.recovery.set((rep, took));
         }
         Ok(node)
+    }
+
+    /// What start-up recovery did (snapshot used, blocks replayed, ...) and how long it took.
+    pub fn recovery(&self) -> Option<&(crate::chain::Recovery, std::time::Duration)> {
+        self.recovery.get()
     }
 
     /// Stop networking: the accept and dial loops end and every peer connection closes.
@@ -447,8 +460,28 @@ impl Node {
     }
 
     /// Mining template for `payout` (kept for `submit_work`).
+    ///
+    /// Refused (the RPC answers "unavailable", which miners retry with backoff) while the
+    /// chain's median-time rule forces a timestamp within a quarter of
+    /// `max_future_drift_secs` of the future-time limit: a solution for such a template
+    /// would be rejected as too far in the future by the time it is submitted. Happens
+    /// only when blocks come faster than one per second for a while (regtest).
     pub fn work(&self, payout: Address) -> Result<(Hash32, crate::chain::Template), String> {
-        let t = lock(&self.chain).template(payout, unix_now())?;
+        let now = unix_now();
+        let (t, drift) = {
+            let mut c = lock(&self.chain);
+            let drift = c.params().max_future_drift_secs;
+            (c.template(payout, now)?, drift)
+        };
+        let limit = now.saturating_add(drift.saturating_sub(drift / 4));
+        if t.block.header.timestamp > limit {
+            tracing::debug!(
+                target: "bbc_node::chain",
+                ahead_secs = t.block.header.timestamp.saturating_sub(now),
+                "mining template refused: chain time ahead of the clock"
+            );
+            return Err("chain time is ahead of the clock; retry later".into());
+        }
         let id = tagged_hash(
             tags::WORK_TEMPLATE,
             &[t.block.header.pow_preimage_hash().as_bytes(), &payout.0],

@@ -278,9 +278,11 @@ dependencies = [
  "quinn",
  "serde",
  "serde_json",
+ "sha3",
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -325,6 +327,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "tracing",
 ]
 
 [[package]]

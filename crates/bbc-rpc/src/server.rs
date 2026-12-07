@@ -51,8 +51,12 @@ pub struct ServerConfig {
     pub max_concurrency: usize,
     /// Per-request timeout.
     pub timeout: Duration,
-    /// Rate limiter.
+    /// Rate limiter (every caller, every method).
     pub rate: RateConfig,
+    /// Separate budget for requests made up only of `bbc_getWork` / `bbc_submitWork` from a
+    /// loopback peer on a loopback listener (a local miner). `None` (default): those
+    /// requests use `rate` like everything else. Remote callers always use `rate`.
+    pub mining_rate: Option<RateConfig>,
     /// Dispatcher config (writes on/off).
     pub api: ApiConfig,
     /// Admin token; `None` disables admin methods entirely. Never logged.
@@ -78,6 +82,7 @@ impl Default for ServerConfig {
             max_concurrency: 256,
             timeout: Duration::from_secs(10),
             rate: RateConfig::default(),
+            mining_rate: None,
             api: ApiConfig::default(),
             admin_token: None,
             max_sse: 64,
@@ -191,10 +196,20 @@ pub fn check_config(cfg: &ServerConfig) -> Result<(), ServerError> {
     Ok(())
 }
 
+/// Refusals since the last rate-limit log line (at most one line per 10 s).
+#[derive(Debug, Default)]
+struct LimitLog {
+    last: Option<std::time::Instant>,
+    general: u64,
+    mining: u64,
+}
+
 #[derive(Clone)]
 struct AppState {
     api: Api,
     limiter: Arc<RateLimiter>,
+    mining_limiter: Option<Arc<RateLimiter>>,
+    limit_log: Arc<std::sync::Mutex<LimitLog>>,
     admin_token: Option<Arc<[u8]>>,
     loopback_listener: bool,
     sse: Arc<Semaphore>,
@@ -220,6 +235,44 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl AppState {
+    /// Charge `cost` to the right budget: the mining budget only for a mining-only request
+    /// from a loopback peer on a loopback listener (when configured); else the general one.
+    fn charge(&self, peer: SocketAddr, cost: u32, mining_only: bool) -> Result<(), Duration> {
+        let local = self.loopback_listener && peer.ip().is_loopback();
+        let (lim, mining) = match &self.mining_limiter {
+            Some(m) if local && mining_only => (m, true),
+            _ => (&self.limiter, false),
+        };
+        let r = lim.check(peer.ip(), cost);
+        if r.is_err() {
+            self.note_limited(mining);
+        }
+        r
+    }
+
+    fn note_limited(&self, mining: bool) {
+        let mut l = self.limit_log.lock().unwrap_or_else(|e| e.into_inner());
+        if mining {
+            l.mining = l.mining.saturating_add(1);
+        } else {
+            l.general = l.general.saturating_add(1);
+        }
+        let now = std::time::Instant::now();
+        if l.last
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+        {
+            tracing::warn!(
+                target: "bbc_rpc",
+                refused_general = l.general,
+                refused_mining = l.mining,
+                "RPC rate limit hit (counts since the last report)"
+            );
+            l.last = Some(now);
+            l.general = 0;
+            l.mining = 0;
+        }
+    }
+
     fn caller(&self, peer: SocketAddr, headers: &HeaderMap) -> Caller {
         let admin = self.loopback_listener
             && peer.ip().is_loopback()
@@ -239,6 +292,8 @@ pub fn router(backend: Arc<dyn StateBackend>, cfg: &ServerConfig, listener: Sock
     let state = AppState {
         api: Api::new(backend, cfg.api),
         limiter: Arc::new(RateLimiter::new(cfg.rate)),
+        mining_limiter: cfg.mining_rate.map(|r| Arc::new(RateLimiter::new(r))),
+        limit_log: Arc::new(std::sync::Mutex::new(LimitLog::default())),
         admin_token: cfg.admin_token.as_ref().map(|t| Arc::from(t.as_bytes())),
         loopback_listener: listener.ip().is_loopback(),
         sse: Arc::new(Semaphore::new(cfg.max_sse)),
@@ -358,7 +413,7 @@ async fn rpc_handler(
         Ok(r) => r,
         Err(e) => {
             // Still charge one token so malformed floods are limited too.
-            if let Err(retry) = s.limiter.check(peer.ip(), 1) {
+            if let Err(retry) = s.charge(peer, 1, false) {
                 let e =
                     json!({ "jsonrpc": "2.0", "id": null, "error": rate_limited(retry).to_json() });
                 return (
@@ -371,7 +426,7 @@ async fn rpc_handler(
             return json_response(StatusCode::OK, &e);
         }
     };
-    if let Err(retry) = s.limiter.check(peer.ip(), jsonrpc::cost(&req)) {
+    if let Err(retry) = s.charge(peer, jsonrpc::cost(&req), jsonrpc::mining_only(&req)) {
         let e = json!({ "jsonrpc": "2.0", "id": null, "error": rate_limited(retry).to_json() });
         let mut r = json_response(StatusCode::TOO_MANY_REQUESTS, &e);
         let (k, v) = retry_header(retry);
@@ -422,7 +477,8 @@ async fn rest_handler(
         return rest_error(&RpcError::new(errors::METHOD_NOT_FOUND, "no such route"));
     };
     let m = route.method;
-    if let Err(retry) = s.limiter.check(peer.ip(), m.cost) {
+    let mining = crate::api::LOOPBACK_ONLY.contains(&m.name);
+    if let Err(retry) = s.charge(peer, m.cost, mining) {
         let mut r = rest_error(&rate_limited(retry));
         let (k, v) = retry_header(retry);
         r.headers_mut().insert(k, v);
@@ -494,7 +550,7 @@ async fn sse_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Response {
     let cost = method("bbc_subscribe").map_or(5, |m| m.cost);
-    if let Err(retry) = s.limiter.check(peer.ip(), cost) {
+    if let Err(retry) = s.charge(peer, cost, false) {
         let mut r = rest_error(&rate_limited(retry));
         let (k, v) = retry_header(retry);
         r.headers_mut().insert(k, v);
