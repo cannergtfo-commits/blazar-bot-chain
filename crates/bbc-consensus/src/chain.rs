@@ -70,6 +70,10 @@ pub struct ChainIndex {
     genesis: Hash32,
     entries: BTreeMap<Hash32, Entry>,
     best: Hash32,
+    /// Best chain by height (index = height), maintained on extend/reorg (T8).
+    best_chain: Vec<Hash32>,
+    /// Number of stored children per header (leaf = 0 or absent).
+    children: BTreeMap<Hash32, u32>,
 }
 
 impl ChainIndex {
@@ -108,6 +112,8 @@ impl ChainIndex {
             genesis: id,
             entries,
             best: id,
+            best_chain: vec![id],
+            children: BTreeMap::new(),
         })
     }
 
@@ -202,6 +208,8 @@ impl ChainIndex {
             .ok_or(ChainError::WorkOverflow)?;
         let parent_id = header.prev_id;
         self.entries.insert(id, Entry { header, work });
+        let c = self.children.entry(parent_id).or_insert(0);
+        *c = c.saturating_add(1);
 
         let current = self.best_tip().ok_or(ChainError::UnknownParent)?;
         let candidate = TipInfo {
@@ -213,17 +221,203 @@ impl ChainIndex {
         }
         if parent_id == self.best {
             self.best = id;
+            self.best_chain.push(id);
             return Ok(InsertOutcome::Extended);
         }
         let (fork_point, disconnected, connected) = self
             .reorg_path(&self.best, &id)
             .ok_or(ChainError::UnknownParent)?;
         self.best = id;
+        self.rebuild_best_chain();
         Ok(InsertOutcome::Reorg {
             fork_point,
             disconnected,
             connected,
         })
+    }
+
+    /// Rebuild the height index of the best chain from `self.best` (walks back only to
+    /// the first height where the old index already agrees).
+    fn rebuild_best_chain(&mut self) {
+        let Some(tip_h) = self.entries.get(&self.best).map(|e| e.header.height) else {
+            return;
+        };
+        let tip_len = usize::try_from(tip_h)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let mut fresh = Vec::new();
+        let mut cur = self.best;
+        while let Some(e) = self.entries.get(&cur) {
+            let h = usize::try_from(e.header.height).unwrap_or(usize::MAX);
+            if self.best_chain.get(h) == Some(&cur) {
+                break;
+            }
+            fresh.push(cur);
+            if e.header.height == 0 {
+                break;
+            }
+            cur = e.header.prev_id;
+        }
+        let keep = tip_len.saturating_sub(fresh.len());
+        self.best_chain.truncate(keep);
+        fresh.reverse();
+        self.best_chain.extend(fresh);
+    }
+
+    /// Best-chain header id at `height`.
+    pub fn best_at(&self, height: u64) -> Option<Hash32> {
+        self.best_chain.get(usize::try_from(height).ok()?).copied()
+    }
+
+    /// Whether `id` is on the best chain.
+    pub fn on_best_chain(&self, id: &Hash32) -> bool {
+        self.entries
+            .get(id)
+            .and_then(|e| self.best_at(e.header.height))
+            .is_some_and(|b| b == *id)
+    }
+
+    /// Height of a known header.
+    pub fn height_of(&self, id: &Hash32) -> Option<u64> {
+        self.entries.get(id).map(|e| e.header.height)
+    }
+
+    /// Last best-chain ancestor of `id` (itself if on the best chain), walking back at
+    /// most `max_steps` headers; `None` if unknown or deeper than that.
+    pub fn fork_point(&self, id: &Hash32, max_steps: u64) -> Option<Hash32> {
+        let mut cur = *id;
+        let mut steps = 0u64;
+        loop {
+            if self.on_best_chain(&cur) {
+                return Some(cur);
+            }
+            if steps >= max_steps {
+                return None;
+            }
+            cur = self.entries.get(&cur)?.header.prev_id;
+            steps = steps.saturating_add(1);
+        }
+    }
+
+    /// Block locator of the best chain: the last 10 ids, then exponentially spaced ids,
+    /// always ending with genesis. At most 64 entries.
+    pub fn locator(&self) -> Vec<Hash32> {
+        let mut out = Vec::new();
+        let Some(mut h) = self.entries.get(&self.best).map(|e| e.header.height) else {
+            return out;
+        };
+        let mut step = 1u64;
+        while out.len() < 63 {
+            if let Some(id) = self.best_at(h) {
+                out.push(id);
+            }
+            if h == 0 {
+                break;
+            }
+            if out.len() >= 10 {
+                step = step.saturating_mul(2);
+            }
+            h = h.saturating_sub(step);
+        }
+        if out.last() != Some(&self.genesis) {
+            out.push(self.genesis);
+        }
+        out
+    }
+
+    /// Best-chain headers after the first locator id found on the best chain (genesis if
+    /// none matches), at most `max`.
+    pub fn headers_after(&self, locator: &[Hash32], max: usize) -> Vec<BlockHeader> {
+        let start = locator
+            .iter()
+            .find(|id| self.on_best_chain(id))
+            .and_then(|id| self.height_of(id))
+            .unwrap_or(0);
+        let from = usize::try_from(start)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        self.best_chain
+            .iter()
+            .skip(from)
+            .take(max)
+            .filter_map(|id| self.header(id).cloned())
+            .collect()
+    }
+
+    /// Remove `id` and all its stored descendants (an invalid block body or a pruned
+    /// branch; never genesis). If the best tip was removed, the best tip becomes the
+    /// remaining header with the most work (lowest height, then lowest id on ties, so
+    /// every node picks the same one). Returns the removed ids.
+    pub fn remove_subtree(&mut self, id: &Hash32) -> Vec<Hash32> {
+        if *id == self.genesis || !self.entries.contains_key(id) {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut stack = vec![*id];
+        while let Some(cur) = stack.pop() {
+            if self.children.get(&cur).copied().unwrap_or(0) > 0 {
+                let kids: Vec<Hash32> = self
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| e.header.prev_id == cur)
+                    .map(|(k, _)| *k)
+                    .collect();
+                stack.extend(kids);
+            }
+            if let Some(e) = self.entries.remove(&cur) {
+                if let Some(c) = self.children.get_mut(&e.header.prev_id) {
+                    *c = c.saturating_sub(1);
+                }
+                self.children.remove(&cur);
+                removed.push(cur);
+            }
+        }
+        if !self.entries.contains_key(&self.best) {
+            self.recompute_best();
+        }
+        removed
+    }
+
+    fn recompute_best(&mut self) {
+        let best = self
+            .entries
+            .iter()
+            .max_by(|(ia, a), (ib, b)| {
+                a.work
+                    .cmp(&b.work)
+                    .then(b.header.height.cmp(&a.header.height))
+                    .then(ib.cmp(ia))
+            })
+            .map(|(k, _)| *k)
+            .unwrap_or(self.genesis);
+        self.best = best;
+        self.best_chain.clear();
+        self.rebuild_best_chain();
+    }
+
+    /// Evict side-branch leaves (never on the best chain) with the least cumulative work
+    /// until at most `max_entries` headers are stored (side-branch memory bound, T8).
+    /// Returns how many headers were evicted.
+    pub fn prune_side_leaves(&mut self, max_entries: usize) -> usize {
+        let mut evicted = 0usize;
+        while self.entries.len() > max_entries {
+            let mut leaves: Vec<(U256, Hash32)> = self
+                .entries
+                .iter()
+                .filter(|(k, _)| self.children.get(*k).copied().unwrap_or(0) == 0)
+                .filter(|(k, _)| !self.on_best_chain(k))
+                .map(|(k, e)| (e.work, *k))
+                .collect();
+            if leaves.is_empty() {
+                break;
+            }
+            leaves.sort();
+            let need = self.entries.len().saturating_sub(max_entries);
+            for (_, k) in leaves.into_iter().take(need) {
+                evicted = evicted.saturating_add(self.remove_subtree(&k).len());
+            }
+        }
+        evicted
     }
 
     /// Path from `old` to `new`: (common ancestor, old blocks tip-first, new blocks
@@ -423,5 +617,47 @@ mod tests {
         let mut h = mine(&c, &ids[14], 30, 1);
         h.timestamp = crate::validate::median_time_past(&rt).unwrap();
         assert!(c.insert(h, u64::MAX / 2, &DevSha3).is_err());
+    }
+
+    #[test]
+    fn best_chain_index_locator_and_subtree_removal() {
+        let p = params();
+        let g = genesis(&p);
+        let gid = g.id();
+        let mut c = ChainIndex::new(p, g).unwrap();
+        let main = extend(&mut c, gid, 30, 30, 1);
+        for (h, id) in main.iter().enumerate() {
+            assert_eq!(c.best_at(h as u64 + 1), Some(*id));
+            assert!(c.on_best_chain(id));
+        }
+        let loc = c.locator();
+        assert_eq!(loc[0], *main.last().unwrap());
+        assert_eq!(*loc.last().unwrap(), gid);
+        assert!(loc.len() < 30);
+        // headers_after a locator ending mid-chain returns the continuation.
+        let hs = c.headers_after(&[main[9]], 5);
+        assert_eq!(hs.len(), 5);
+        assert_eq!(hs[0].id(), main[10]);
+        // Side branch off main[19] with more work, then reorg and index rebuild.
+        let side = extend(&mut c, main[19], 12, 20, 2);
+        assert_eq!(c.best(), *side.last().unwrap());
+        assert_eq!(c.best_at(20), Some(main[19]));
+        assert_eq!(c.best_at(21), Some(side[0]));
+        assert!(!c.on_best_chain(&main[25]));
+        assert_eq!(c.fork_point(&main[29], 100), Some(main[19]));
+        assert_eq!(c.fork_point(&main[29], 3), None);
+        // Removing the side subtree (an invalid body) falls back to the old main tip.
+        let removed = c.remove_subtree(&side[0]);
+        assert_eq!(removed.len(), 12);
+        assert_eq!(c.best(), *main.last().unwrap());
+        assert_eq!(c.best_at(30), Some(main[29]));
+        // Side leaves are pruned least-work first, never the best chain.
+        let _side2 = extend(&mut c, main[5], 3, 30, 3);
+        let before = c.len();
+        assert_eq!(c.prune_side_leaves(before - 3), 3);
+        for id in &main {
+            assert!(c.on_best_chain(id));
+        }
+        assert_eq!(c.remove_subtree(&gid), Vec::<Hash32>::new());
     }
 }
