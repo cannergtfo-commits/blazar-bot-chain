@@ -398,13 +398,30 @@ pub fn game(c: &mut Ctx) -> Outcome {
         let _ = tri!(call(c, w3, &g, "step", vec![dir]));
     }
     ensure!(hits == 3, "could not land 3 hits (last {last})");
-    // 4th hit defeats w4 and mints a trophy through native module 2
+    // 4th hit defeats w4 and mints a trophy through native module 2. Simulate it first to
+    // read the revert data (receipts on the node carry the status only).
+    let o = tri!(big_opts(c, w3, CALL_GAS));
+    let probe = tri!(c.sign(
+        w3,
+        &o,
+        Action::CallContract {
+            contract: g,
+            value: Amount(0),
+            entry: b"attack".to_vec(),
+            args: a4.0.to_vec(),
+        }
+    ));
+    let sim = tri!(c.rpc(0).call(
+        "bbc_simulate",
+        serde_json::json!([crate::wallet::hex_tx(&probe)])
+    ));
     let rc = tri!(call(c, w3, &g, "attack", a4.0.to_vec()));
     if rc["status"] == "success" {
         return Pass("game: join (once), step validation, 3 hits, defeat minted a trophy via native module 2".into());
     }
     crate::report::Fail(format!(
-        "game: the defeating attack did not succeed ({rc}); it mints the trophy through native module 2"
+        "game: the defeating attack did not succeed ({rc}); it mints the trophy through native module 2 (simulation status {} revert_data {})",
+        sim["status"], sim["revert_data"]
     ))
 }
 

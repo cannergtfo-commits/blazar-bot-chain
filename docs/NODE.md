@@ -18,7 +18,7 @@ network = "regtest"          # regtest | testnet
 data_dir = "/var/lib/bbc"    # omit = in-memory store
 p2p_bind = "0.0.0.0:18645"
 rpc_bind = "127.0.0.1:8645"  # loopback only: a non-loopback address is a config error
-                             # (no public RPC in this release; see "Public RPC" below)
+                             # (public RPC is not supported yet; see "Public RPC")
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds
@@ -224,6 +224,14 @@ top of the sender's lower-nonce pending txs. `bbc-adversarial` `million_tx_flood
 memory bounded under 10^6 txs. A tx whose `gas_limit` exceeds the block gas limit is
 refused at admission (`TX_REJECTED`, reason `GasLimitAboveBlockLimit`): it could never be
 mined and would block the sender's later nonces until `valid_until`.
+Per sender, admission also caps the pending gas: the sum of `gas_limit` over the sender's
+pending txs (a same-nonce replacement excluded) may not exceed
+`MAX_PENDING_GAS_BLOCKS` (2) × the block gas limit (`SenderPendingGasLimit`). And the
+cumulative max cost (`gas_limit × max_fee_per_gas + value`) of the sender's lower-nonce
+pending txs plus the new one must fit the balance (`InsufficientFunds`) and the balance
+minus coinbase outputs still locked at tip + 1 (`ImmatureCoinbase`). This is the same
+arithmetic the reorg re-check uses (below), so the re-check never evicts what admission
+accepted on an unchanged state.
 `bbc_sendRawTransaction` answers the txid (signature-independent; what
 `bbc_getTransaction` / `bbc_getReceipt` take) and is idempotent: resubmitting a pending or
 included tx answers the same txid and never includes it twice.
@@ -237,15 +245,31 @@ senders:
 | `ImmatureCoinbase` | max fee + value needs coinbase outputs that are not mature yet (SPEC §4.6) | `{locked, spendable_from_height}` (`null` = never with this balance) |
 | `ReplacementUnderpriced` | a tx with this sender and nonce is pending; the replacement bumps the fee rate by less than 10 % | `{min_bump_percent: 10, hint}` |
 | `SenderLimit` | the sender has too many pending txs (`limits.mempool_per_sender`) | `{hint}` |
+| `SenderPendingGasLimit` | the sender's pending txs plus this one would exceed `MAX_PENDING_GAS_BLOCKS` × block gas limit | `{max_pending_gas, hint}` |
 | `PoolFull` | the pool is full and the tx's fee rate does not out-bid enough cheaper entries | `{hint}` |
 | `TooLargeForPool` | the tx alone exceeds the pool's byte budget | none |
 | `RecentlyRejected` | the same wtxid failed a permanent check recently (reject cache) | none |
 | others | the runtime's tx checks (`BadNonce`, `FeeTooLow`, `InsufficientFunds`, ...) | per reason |
 
-After a reorg, pending txs of every account the reorg touched are re-run against the new
-tip; one that no longer passes (for example a spend of a coinbase that is immature on the
-new branch) is evicted with its higher-nonce successors (log line `mempool: evicted txs
-invalid after reorg`).
+After any reorg, every sender with pending txs is re-checked against the new tip (HoS
+F1/F3). The re-check is arithmetic only: no re-execution and no signature checks. Per
+sender, in nonce order, the nonce must continue from the account nonce, and the running
+`balance − locked` (coinbase lock at tip + 1) must cover each tx's max cost. The first
+tx that fails is evicted with its higher-nonce successors (log line `mempool: evicted txs
+invalid after reorg`). Checking every pending sender, not a "touched" set, covers funds
+credited by contract `transfer`s and vault payouts that vanish with the old branch. Cost:
+O(pending txs), bounded by the pool size; the per-sender gas cap bounds what a block
+builder can still have to execute. A tx that would now fail during execution for another
+reason (contract state changed) stays pending and fails at block building like any other.
+Tests: `bbc-node/tests/maturity.rs` (`reorg_evicts_txs_spending_a_coinbase_that_is_immature_again`,
+`reorg_evicts_spends_of_funds_credited_by_a_contract`, `reorg_keeps_still_valid_pending_txs`,
+`pending_gas_cap_and_balance_lock_fields`); `tests/adversarial/tests/e2e_maturity_review.rs`
+`finding_reorg_revalidation_has_no_gas_budget` (flipped: cap enforced, no execution).
+
+`bbc_getBalance` answers `locked_base_units` (coinbase outputs not spendable at tip + 1),
+`spendable_base_units` and `spendable_bbc`; `bbc_getAccount` answers `locked` and
+`spendable`. `bbc_simulate` answers the receipt `status` and, for a revert, `revert_data`
+(hex; a failed native call reverts with the little-endian code `0x1000 + host error`).
 
 ## Mining (getwork v2)
 
@@ -351,14 +375,20 @@ mid-stream), `snapshot::tests` (every truncation and bit flip rejected).
 
 ## RPC rate limits
 
-**Do not put a reverse proxy (nginx, Caddy, a tunnel agent, …) on the same host in front
-of the RPC listener (N3).** Loopback privileges (admin with the token, `rpc_peer_list`,
-the mining budget for `bbc_getWork` / `bbc_submitWork`, and per-client rate-limit keys)
-are keyed on the TCP peer address; a same-host proxy makes every remote client look like
-`127.0.0.1`. `Forwarded` / `X-Forwarded-For` are deliberately ignored (they can be
-spoofed). There is no supported public RPC topology in this release (see "Public RPC"
-below). Test (pins the behaviour):
-`tests/adversarial/tests/node_ops_review.rs` `finding_loopback_proxy_inherits_loopback_privileges`.
+**Do not put a reverse proxy (nginx, Caddy, a tunnel agent, …) in front of the RPC
+listener (N3).** Loopback privileges (admin with the token, `rpc_peer_list`, the mining
+budget for `bbc_getWork` / `bbc_submitWork`, and per-client rate-limit keys) are keyed on
+the TCP peer address, so through a same-host proxy every remote client is `127.0.0.1`.
+Forwarding headers are never trusted as a client address (they can be spoofed). As a
+safety net only (HoS F2), a request carrying any `Forwarded`, `X-Forwarded-For` or
+`X-Real-IP` header (any value) is never treated as local: no admin (even with the token),
+no `rpc_peer_list`, no mining methods, no mining budget. This does **not** make a proxy
+safe: any path that delivers a request without such a header (a second vhost, a stream
+proxy, a tunnel agent, a proxy that honours hop-by-hop header removal) is local again
+(HoS E2R-a). See "Public RPC" below. Tests: `tests/adversarial/tests/node_ops_review.rs`
+`finding_loopback_proxy_inherits_loopback_privileges`; `bbc-rpc/tests/api.rs`
+`forwarded_requests_lose_loopback_privileges`; `tests/adversarial/tests/e2e_r2_review.rs`;
+e2e A7.
 
 `[rpc_limits]` configures the per-IP token bucket (bounded; `per_sec <= burst`). When
 mining is enabled (`rpc_allow_writes`), requests made up **only** of `bbc_getWork` /
@@ -371,22 +401,18 @@ Tests: `bbc-rpc/tests/api.rs` `loopback_mining_budget_is_separate_and_remote_sta
 
 ## Public RPC
 
-Not supported in this release. Two rules together leave no safe public topology:
+Not supported yet. `rpc_bind` must be loopback: a non-loopback address is a config error
+at start-up (exit 2, BUG-7), and the node does not expose `bbc-rpc`'s
+`allow_public_bind` / `allowed_hosts`. Do not front the RPC listener (or `/mcp`, see
+"MCP") with a reverse proxy: the forwarding-header rule above is a safety net, not a
+supported topology, and a header-less path hands remote callers the loopback privileges
+and the operator's rate-limit bucket (e2e A7 / BUG-6, HoS E2R-a / E2R-b). The
+`Host` check (DNS-rebinding guard) does not help: a non-browser client sets any `Host`
+it likes.
 
-* `rpc_bind` must be loopback: a non-loopback address is a config error at start-up
-  (exit 2, BUG-7). The node does not expose `bbc-rpc`'s `allow_public_bind` /
-  `allowed_hosts`, which a public listener would need. So a proxy on **another host**
-  cannot reach the listener.
-* **No same-host reverse proxy (N3, above).** Through a transparent same-host proxy,
-  every remote caller is `127.0.0.1`. Remote callers then get the loopback-only methods
-  (`bbc_getWork` / `bbc_submitWork` with the mining budget, `admin_peers` with
-  `rpc_peer_list`), and they all share one rate-limit bucket. The `Host` check
-  (DNS-rebinding guard) does not help: a non-browser client sets any `Host` it likes.
-  (e2e A7 / BUG-6, `tests/adversarial/tests/node_ops_review.rs`
-  `finding_loopback_proxy_inherits_loopback_privileges`.)
-
-Operators reach their own node over loopback, or over an SSH tunnel (`ssh -L`). A safe
-public read-only mode is tracked as HoS finding F2 (review-5e650aa).
+Operators reach their own node over loopback, or over an SSH tunnel (`ssh -L`). A
+fail-closed proxied-listener mode (no loopback privileges on that listener, a separate
+operator listener) is planned before public RPC is offered.
 
 ## Logging
 

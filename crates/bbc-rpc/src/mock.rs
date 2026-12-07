@@ -69,7 +69,15 @@ fn network_name(n: Network) -> &'static str {
     }
 }
 
-/// Stable receipt status string.
+/// Revert data of a reverted receipt (hex), else `None`.
+pub fn revert_data_hex(s: &TxStatus) -> Option<String> {
+    match s {
+        TxStatus::Failed(ExecFailure::Revert(d)) => Some(hex::encode(d)),
+        _ => None,
+    }
+}
+
+/// Stable receipt status name.
 pub fn receipt_status(s: &TxStatus) -> &'static str {
     match s {
         TxStatus::Success => "success",
@@ -366,6 +374,8 @@ impl MockBackend {
                     height: env.height,
                     storage_deposit_needed: needed.to_string(),
                     error: None,
+                    status: Some(receipt_status(&r.status).to_string()),
+                    revert_data: revert_data_hex(&r.status),
                     state_diff,
                 }
             }
@@ -377,6 +387,8 @@ impl MockBackend {
                 height: env.height,
                 storage_deposit_needed: "0".to_string(),
                 error: Some(rejection(&e)),
+                status: None,
+                revert_data: None,
                 state_diff: Vec::new(),
             },
         }
@@ -459,6 +471,9 @@ impl StateBackend for MockBackend {
                 .saturating_add(u64::try_from(pending).unwrap_or(u64::MAX)),
             key_scheme: a.auth_key.as_ref().map(|(s, _)| *s),
             storage_deposit: a.storage_deposit.0.to_string(),
+            // The mock never pays a coinbase, so nothing is ever locked.
+            locked: "0".into(),
+            spendable: a.balance.0.to_string(),
         }
     }
 

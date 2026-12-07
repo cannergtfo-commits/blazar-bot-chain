@@ -1022,3 +1022,50 @@ async fn read_only_peer_list_flag() {
         errors::METHOD_NOT_FOUND
     );
 }
+
+/// HoS F2: a request carrying a proxy forwarding header (any value) never gets loopback
+/// privileges, even from a loopback peer on a loopback listener with the admin token:
+/// mining, admin and the `rpc_peer_list` view are refused; reads still work.
+#[tokio::test]
+async fn forwarded_requests_lose_loopback_privileges() {
+    let (b, _, _) = setup();
+    let cfg = ServerConfig {
+        admin_token: Some(TOKEN.into()),
+        api: ApiConfig {
+            allow_writes: true,
+            peer_list: true,
+            ..ApiConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    let app = http_app(&b, &cfg, "127.0.0.1:8645", "127.0.0.1:41000");
+    let rpc = |m: &str| json!({"jsonrpc":"2.0","id":1,"method":m,"params":[]}).to_string();
+    // Baseline: a plain local caller has the privileges.
+    assert!(send(&app, post_rpc(rpc("admin_peers"), None)).await.1["result"]["peers"].is_array());
+    assert!(
+        send(&app, post_rpc(rpc("bbc_getWork"), None)).await.1["error"]["code"]
+            != errors::METHOD_NOT_FOUND
+    );
+    for h in bbc_rpc::server::FORWARDING_HEADERS {
+        for (m, token) in [
+            ("admin_peers", None),
+            ("admin_peers", Some(TOKEN)),
+            ("bbc_getWork", None),
+            ("bbc_submitWork", None),
+        ] {
+            let mut req = post_rpc(rpc(m), token);
+            req.headers_mut()
+                .insert(h, HeaderValue::from_static("127.0.0.1"));
+            let (_, v) = send(&app, req).await;
+            assert!(v.get("result").is_none(), "{h} {m} token={token:?}: {v}");
+            assert!(v["error"]["code"].is_i64(), "{h} {m}: {v}");
+        }
+        let mut req = post_rpc(rpc("bbc_chainInfo"), None);
+        req.headers_mut()
+            .insert(h, HeaderValue::from_static("203.0.113.9"));
+        assert!(
+            send(&app, req).await.1["result"].is_object(),
+            "{h}: reads still served"
+        );
+    }
+}

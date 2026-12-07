@@ -219,6 +219,7 @@ pub fn oversized(c: &mut Ctx) -> Outcome {
     o.max_storage_deposit = 0;
     let n0 = o.nonce;
     let mut sent = 0;
+    let mut stop_reason = String::from("none");
     let filler = {
         let mut v =
             wat::parse_str(r#"(module (memory (export "memory") 1 1) (func (export "f")))"#)
@@ -262,6 +263,14 @@ pub fn oversized(c: &mut Ctx) -> Outcome {
                 if sent == 0 {
                     return crate::report::Fail(format!("large deploy refused: {e:?}"));
                 }
+                stop_reason = match e {
+                    Ok(r) => r
+                        .data
+                        .as_ref()
+                        .and_then(|d| d["reason"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| r.message.clone()),
+                    Err(t) => t,
+                };
                 break;
             }
         }
@@ -291,7 +300,7 @@ pub fn oversized(c: &mut Ctx) -> Outcome {
         tri!(c.mine_checked(0, &ma));
     }
     Pass(format!(
-        "tx > MAX_TX_BYTES refused (HTTP {st}); 1 MiB body → 413; {sent} × {} KiB deploys queued, next block took {ntx} (gas {gas} ≤ 30M, ≈{} KiB ≤ 2 MiB), rest in later blocks",
+        "tx > MAX_TX_BYTES refused (HTTP {st}); 1 MiB body → 413; {sent} × {} KiB deploys queued (next refused: {stop_reason}), next block took {ntx} (gas {gas} ≤ 30M, ≈{} KiB ≤ 2 MiB), rest in later blocks",
         filler.len() / 1024,
         bytes_est / 1024
     ))
@@ -655,23 +664,51 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
             }
         }
     });
-    let call = |host: &str,
-                method: &str,
-                params: serde_json::Value|
+    let call_h = |host: &str,
+                  extra: &str,
+                  method: &str,
+                  params: serde_json::Value|
      -> Result<crate::http::Resp, String> {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let head = format!(
-            "POST /rpc HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}",
+            "POST /rpc HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}",
             body.len()
         );
         http::raw(front, &head, body.as_bytes(), Duration::from_secs(10))
     };
+    let call =
+        |host: &str, method: &str, params: serde_json::Value| call_h(host, "", method, params);
     let pay = c.kv_wallet("miner-a");
     let foreign = call(&front.to_string(), "bbc_chainInfo", json!([]));
     let gw = call("127.0.0.1", "bbc_getWork", json!([pay]));
     let ap = call("127.0.0.1", "admin_peers", json!([]));
+    // HoS F2: a proxy that sets a forwarding header must not pass loopback privileges on.
+    let mut fwd = Vec::new();
+    for h in [
+        "X-Forwarded-For: 198.51.100.7\r\n",
+        "Forwarded: for=198.51.100.7\r\n",
+        "X-Real-IP: 198.51.100.7\r\n",
+    ] {
+        fwd.push((
+            h.trim_end().to_string(),
+            call_h("127.0.0.1", h, "bbc_getWork", json!([pay])),
+        ));
+        fwd.push((
+            h.trim_end().to_string(),
+            call_h("127.0.0.1", h, "admin_peers", json!([])),
+        ));
+    }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = th.join();
+    for (h, r) in fwd {
+        let r = tri!(r);
+        let served = r.json().ok().is_some_and(|v| v.get("result").is_some());
+        ensure!(
+            !served,
+            "F2: a proxied request carrying `{h}` was served a loopback-only method: {}",
+            crate::http::trunc(&String::from_utf8_lossy(&r.body))
+        );
+    }
     let foreign = tri!(foreign);
     let gw = tri!(gw);
     let ap = tri!(ap);
@@ -684,13 +721,13 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
     let ap_served = ap.json().ok().is_some_and(|v| v.get("result").is_some());
     if gw_served || ap_served {
         return Fail(format!(
-            "BUG-6: behind a plain TCP proxy on {front} every caller looks loopback: a remote client that sends `Host: 127.0.0.1` gets bbc_getWork {} and admin_peers {} (rate limits also collapse into one bucket). The DNS-rebinding guard only stops browsers.",
+            "BUG-6: behind a plain TCP proxy on {front} every caller looks loopback: a remote client that sends `Host: 127.0.0.1` gets bbc_getWork {} and admin_peers {} (rate limits also collapse into one bucket). The DNS-rebinding guard only stops browsers. Requests carrying Forwarded / X-Forwarded-For / X-Real-IP are refused both (F2 fix); a proxy that adds none stays unsafe (NODE.md \"Public RPC\": not supported yet).",
             if gw_served { "SERVED" } else { "hidden" },
             if ap_served { "SERVED" } else { "hidden" }
         ));
     }
     Pass(format!(
-        "via a TCP proxy on {front}: public Host → 403; getWork / admin_peers hidden"
+        "via a TCP proxy on {front}: public Host → 403; getWork / admin_peers hidden, also with forwarding headers"
     ))
 }
 

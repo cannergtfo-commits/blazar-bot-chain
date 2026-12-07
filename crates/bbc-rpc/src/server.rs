@@ -4,11 +4,13 @@
 //! Hardening:
 //! * binds `127.0.0.1:8645` by default and refuses a non-loopback address unless
 //!   `allow_public_bind` is set; `bbc-node` does not set it (public RPC is not supported
-//!   yet, docs/NODE.md "Public RPC"). **Never put a same-host reverse proxy in front of
-//!   the loopback listener** (N3): loopback privileges (admin, peer list, mining budget,
+//!   yet, docs/NODE.md "Public RPC"). **Never put a reverse proxy in front of the
+//!   loopback listener** (N3): loopback privileges (admin, peer list, mining budget,
 //!   rate-limit key) are keyed on the TCP peer address, and a local proxy makes every
-//!   remote client loopback. `Forwarded` / `X-Forwarded-For` are ignored on purpose
-//!   (spoofable);
+//!   remote client loopback. Forwarding headers are never trusted as a client address
+//!   (spoofable); as a safety net, a request carrying `Forwarded`, `X-Forwarded-For` or
+//!   `X-Real-IP` loses loopback privileges (HoS F2). That does not make a proxy safe: a
+//!   request without the header is local again. See docs/NODE.md;
 //! * body limit (413), JSON content type required on POST (forces a CORS preflight, which
 //!   fails because no CORS headers are sent: blocks browser CSRF against localhost);
 //! * global concurrency limit, per-request timeout, backend work on the blocking pool;
@@ -232,6 +234,13 @@ struct Docs {
     agent: String,
 }
 
+/// Proxy forwarding headers: their presence (any value) marks a relayed request.
+pub const FORWARDING_HEADERS: [&str; 3] = ["forwarded", "x-forwarded-for", "x-real-ip"];
+
+fn forwarded(headers: &HeaderMap) -> bool {
+    FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -242,8 +251,14 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 impl AppState {
     /// Charge `cost` to the right budget: the mining budget only for a mining-only request
     /// from a loopback peer on a loopback listener (when configured); else the general one.
-    fn charge(&self, peer: SocketAddr, cost: u32, mining_only: bool) -> Result<(), Duration> {
-        let local = self.loopback_listener && peer.ip().is_loopback();
+    fn charge(
+        &self,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+        cost: u32,
+        mining_only: bool,
+    ) -> Result<(), Duration> {
+        let local = self.is_local(peer, headers);
         let (lim, mining) = match &self.mining_limiter {
             Some(m) if local && mining_only => (m, true),
             _ => (&self.limiter, false),
@@ -278,16 +293,24 @@ impl AppState {
         }
     }
 
+    /// Loopback listener, loopback peer, and no proxy forwarding headers. A request that
+    /// carries `Forwarded`, `X-Forwarded-For` or `X-Real-IP` was relayed by a proxy for
+    /// someone else (HoS F2 / BUG-6), so it never gets loopback privileges: mining,
+    /// admin, `rpc_peer_list` and the mining rate budget are refused, whatever the header
+    /// values say (they are never trusted as a client address either).
+    fn is_local(&self, peer: SocketAddr, headers: &HeaderMap) -> bool {
+        self.loopback_listener && peer.ip().is_loopback() && !forwarded(headers)
+    }
+
     fn caller(&self, peer: SocketAddr, headers: &HeaderMap) -> Caller {
-        let admin = self.loopback_listener
-            && peer.ip().is_loopback()
+        let admin = self.is_local(peer, headers)
             && match (&self.admin_token, headers.get(ADMIN_HEADER)) {
                 (Some(t), Some(h)) => ct_eq(t, h.as_bytes()),
                 _ => false,
             };
         Caller {
             admin,
-            loopback: self.loopback_listener && peer.ip().is_loopback(),
+            loopback: self.is_local(peer, headers),
         }
     }
 }
@@ -418,7 +441,7 @@ async fn rpc_handler(
         Ok(r) => r,
         Err(e) => {
             // Still charge one token so malformed floods are limited too.
-            if let Err(retry) = s.charge(peer, 1, false) {
+            if let Err(retry) = s.charge(peer, &headers, 1, false) {
                 let e =
                     json!({ "jsonrpc": "2.0", "id": null, "error": rate_limited(retry).to_json() });
                 return (
@@ -431,7 +454,12 @@ async fn rpc_handler(
             return json_response(StatusCode::OK, &e);
         }
     };
-    if let Err(retry) = s.charge(peer, jsonrpc::cost(&req), jsonrpc::mining_only(&req)) {
+    if let Err(retry) = s.charge(
+        peer,
+        &headers,
+        jsonrpc::cost(&req),
+        jsonrpc::mining_only(&req),
+    ) {
         let e = json!({ "jsonrpc": "2.0", "id": null, "error": rate_limited(retry).to_json() });
         let mut r = json_response(StatusCode::TOO_MANY_REQUESTS, &e);
         let (k, v) = retry_header(retry);
@@ -483,7 +511,7 @@ async fn rest_handler(
     };
     let m = route.method;
     let mining = crate::api::LOOPBACK_ONLY.contains(&m.name);
-    if let Err(retry) = s.charge(peer, m.cost, mining) {
+    if let Err(retry) = s.charge(peer, &headers, m.cost, mining) {
         let mut r = rest_error(&rate_limited(retry));
         let (k, v) = retry_header(retry);
         r.headers_mut().insert(k, v);
@@ -555,7 +583,8 @@ async fn sse_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Response {
     let cost = method("bbc_subscribe").map_or(5, |m| m.cost);
-    if let Err(retry) = s.charge(peer, cost, false) {
+    // Never the mining budget, so forwarding headers do not matter here.
+    if let Err(retry) = s.charge(peer, &HeaderMap::new(), cost, false) {
         let mut r = rest_error(&rate_limited(retry));
         let (k, v) = retry_header(retry);
         r.headers_mut().insert(k, v);

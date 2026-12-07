@@ -335,6 +335,11 @@ pub struct AccountInfo {
     pub key_scheme: Option<u8>,
     /// Storage deposit (decimal string, base units).
     pub storage_deposit: String,
+    /// Part of `balance` that is immature coinbase at the next block (SPEC §4.6): it
+    /// cannot pay fees or value yet (decimal string, base units).
+    pub locked: String,
+    /// `balance - locked`: what a tx sent now may spend (decimal string, base units).
+    pub spendable: String,
 }
 
 /// One token/NFT holding. `name`/`symbol` are chain-sourced and untrusted.
@@ -403,6 +408,11 @@ pub struct Simulation {
     pub storage_deposit_needed: String,
     /// Typed error when `ok == false`.
     pub error: Option<Rejection>,
+    /// Receipt status the tx would get when `ok` (`success`, `reverted`, `out_of_gas`,
+    /// `failed`, `storage_deposit_limit`, `vault_failed`); `null` when invalid.
+    pub status: Option<String>,
+    /// Revert data (hex) when `status == "reverted"`. Untrusted contract output.
+    pub revert_data: Option<String>,
     /// Account changes.
     pub state_diff: Vec<AccountDiff>,
 }

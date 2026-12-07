@@ -348,8 +348,11 @@ async fn admin_peers(app: &axum::Router, xff: bool) -> serde_json::Value {
 /// same-host reverse proxy, which server.rs:6 recommends for public nodes, turns every
 /// remote client into "loopback": with `rpc_peer_list = true` remote callers get the
 /// peer IP list, with writes on they get getWork/submitWork and the 1,000/s mining
-/// budget, and all of them share one rate-limit key. Requests carrying
-/// Forwarded / X-Forwarded-For are not treated as remote.
+/// budget, and all of them share one rate-limit key.
+/// Partly fixed (e2e-r2, HoS F2 of review-5e650aa): a request carrying Forwarded /
+/// X-Forwarded-For / X-Real-IP is never local, so a proxy that adds them no longer
+/// leaks the privileges. A transparent proxy that adds no header still does: that case
+/// stays pinned here (N3: no same-host proxy).
 #[tokio::test]
 async fn finding_loopback_proxy_inherits_loopback_privileges() {
     let b = Arc::new(MockBackend::new(ChainParams::regtest()).unwrap());
@@ -366,8 +369,13 @@ async fn finding_loopback_proxy_inherits_loopback_privileges() {
     ));
     let r = admin_peers(&proxy, true).await;
     assert!(
+        r["result"].is_null() && r["error"].is_object(),
+        "proxied request with forwarding headers must not be local: {r}"
+    );
+    let r = admin_peers(&proxy, false).await;
+    assert!(
         r["result"]["peers"].is_array(),
-        "proxied request served: {r}"
+        "header-less same-host proxy still looks local (N3): {r}"
     );
     // Guard: a genuinely remote TCP peer is refused even with spoofed headers.
     let remote = router(b, &cfg, l).layer(MockConnectInfo(

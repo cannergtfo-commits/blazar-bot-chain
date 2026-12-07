@@ -166,6 +166,29 @@ pub enum AdmitError {
         /// The block gas limit.
         block_gas_limit: u64,
     },
+    /// The sender's pending txs would carry more than [`MAX_PENDING_GAS_BLOCKS`] blocks'
+    /// worth of `gas_limit` (HoS F1: bounds the admission dry runs and the pool's
+    /// claim on future blocks per sender). Policy, not misbehaviour.
+    SenderPendingGas {
+        /// Σ `gas_limit` the sender may have pending.
+        max_pending_gas: u64,
+    },
+}
+
+/// Σ `gas_limit` of one sender's pending txs is capped at this many block gas limits.
+pub const MAX_PENDING_GAS_BLOCKS: u64 = 2;
+
+/// Most a tx can take from its sender's spendable balance up front: `gas_limit ×
+/// max_fee_per_gas + value` (the runtime's own pre-check). `None` on overflow.
+pub fn max_cost(tx: &SignedTx) -> Option<u128> {
+    let value = match &tx.body.action {
+        bbc_types::Action::Transfer { amount, .. }
+        | bbc_types::Action::CallContract { value: amount, .. } => amount.0,
+        _ => 0,
+    };
+    u128::from(tx.body.gas_limit)
+        .checked_mul(tx.body.max_fee_per_gas)?
+        .checked_add(value)
 }
 
 /// A block template for mining.
@@ -714,16 +737,8 @@ impl ChainManager {
         Some(st)
     }
 
-    /// Disconnect to `height`: block txs go to `back`, and every address whose balance or
-    /// coinbase-maturity ledger the disconnected blocks changed visibly (senders,
-    /// transfer recipients, coinbase recipients) to `touched`.
-    fn disconnect_to(
-        &mut self,
-        height: u64,
-        act: &mut Activation,
-        back: &mut Vec<SignedTx>,
-        touched: &mut BTreeSet<Address>,
-    ) {
+    /// Disconnect to `height`; the disconnected blocks' txs go to `back`.
+    fn disconnect_to(&mut self, height: u64, act: &mut Activation, back: &mut Vec<SignedTx>) {
         let Some(st) = self.state_at(height) else {
             return;
         };
@@ -732,12 +747,7 @@ impl ChainManager {
             if let Some(b) = self.store.get_block(&id) {
                 for t in &b.txs {
                     self.txs.remove(&t.body.txid());
-                    touched.insert(t.body.sender);
-                    if let bbc_types::Action::Transfer { to, .. } = &t.body.action {
-                        touched.insert(*to);
-                    }
                 }
-                touched.extend(b.coinbase.iter().map(|o| o.address));
                 back.extend(b.txs);
             }
             act.disconnected.push(id);
@@ -862,7 +872,6 @@ impl ChainManager {
         let (old_tip, old_height) = (self.tip_id(), self.tip_height());
         let mut act = Activation::default();
         let mut back = Vec::new();
-        let mut touched = BTreeSet::new();
         for _round in 0..8 {
             let fork = self.fork_with_best();
             // Candidate: furthest best-chain block above the fork with contiguous bodies.
@@ -886,7 +895,7 @@ impl ChainManager {
                 break;
             }
             if self.tip_height() > fork {
-                self.disconnect_to(fork, &mut act, &mut back, &mut touched);
+                self.disconnect_to(fork, &mut act, &mut back);
                 if self.tip_height() != fork {
                     break; // replay failed: keep what we have
                 }
@@ -905,7 +914,6 @@ impl ChainManager {
                 };
                 match self.execute(&b) {
                     Ok(r) => {
-                        touched.extend(b.coinbase.iter().map(|o| o.address));
                         self.after_connect(&b, r);
                         act.connected.push(id);
                     }
@@ -935,10 +943,14 @@ impl ChainManager {
         for t in back {
             let _ = self.admit(t);
         }
-        // Pending txs of the touched accounts may no longer be valid on the new branch
-        // (funds gone, or a coinbase they spend is immature again): evict them.
+        // Pending txs may no longer be valid on the new branch (nonce taken, funds gone,
+        // or a coinbase they spend is immature again). The check is arithmetic only (no
+        // execution, HoS F1), so it covers every sender with pending txs, including
+        // accounts credited by contract transfers or vault payouts in the disconnected
+        // blocks (HoS F3), not just the ones visible in block bodies.
         if !act.disconnected.is_empty() {
-            let evicted = self.revalidate_senders(&touched);
+            let all: BTreeSet<Address> = self.mempool.senders().into_iter().collect();
+            let evicted = self.revalidate_senders(&all);
             if evicted > 0 {
                 tracing::info!(evicted, "mempool: evicted txs invalid after reorg");
             }
@@ -946,14 +958,62 @@ impl ChainManager {
         act
     }
 
-    /// Re-run the pending txs of `senders` (nonce order) against the active state at the
-    /// next height. The first failing tx of a sender and its higher-nonce successors are
-    /// evicted. Bounded by `max_per_sender` dry runs per sender. Returns the evictions.
+    /// Cheap per-sender admission budget, the same rule [`Self::revalidate_senders`]
+    /// re-checks after a reorg (HoS F1): Σ pending `gas_limit` (the tx it would replace
+    /// excluded) stays within [`MAX_PENDING_GAS_BLOCKS`] block gas limits, and the sender's
+    /// pending chain up to `tx` is funded at its [`max_cost`] by `balance - locked`.
+    fn check_pending_budget(
+        &self,
+        tx: &SignedTx,
+        lower: &[SignedTx],
+        height: u64,
+    ) -> Result<(), AdmitError> {
+        let sender = &tx.body.sender;
+        let max_pending_gas = self
+            .params
+            .block_gas_limit
+            .saturating_mul(MAX_PENDING_GAS_BLOCKS);
+        let pending_gas = self
+            .mempool
+            .sender_txs(sender)
+            .into_iter()
+            .filter(|p| p.body.nonce != tx.body.nonce)
+            .fold(0u64, |acc, p| acc.saturating_add(p.body.gas_limit));
+        if pending_gas.saturating_add(tx.body.gas_limit) > max_pending_gas {
+            return Err(AdmitError::SenderPendingGas { max_pending_gas });
+        }
+        let need = lower
+            .iter()
+            .chain(std::iter::once(tx))
+            .try_fold(0u128, |acc, p| acc.checked_add(max_cost(p)?))
+            .ok_or(AdmitError::Invalid(TxError::Overflow))?;
+        let balance = self.state.account(sender).balance.0;
+        if need > balance {
+            return Err(AdmitError::Invalid(TxError::InsufficientFunds));
+        }
+        let locked = bbc_runtime::maturity::locked_at(&self.state, sender, height);
+        if need > balance.saturating_sub(locked) {
+            return Err(AdmitError::Invalid(TxError::ImmatureCoinbase {
+                locked,
+                spendable_from: bbc_runtime::maturity::spendable_from(
+                    &self.state,
+                    sender,
+                    balance,
+                    need,
+                ),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Re-check the pending txs of `senders` against the active state at the next height,
+    /// without executing anything (HoS F1): in nonce order, each tx must carry the next
+    /// nonce and the running sum of [`max_cost`] must fit in `balance - locked` (immature
+    /// coinbase, SPEC §4.6). The first tx that fails and its higher-nonce successors are
+    /// evicted. Cost: a few arithmetic ops and two state reads per sender, no signature
+    /// checks or VM runs. Returns the evictions.
     pub fn revalidate_senders(&mut self, senders: &BTreeSet<Address>) -> usize {
-        let ts = self.tip_header().timestamp.saturating_add(1);
-        let Some(env) = self.next_env(ts, Address([0; 32])) else {
-            return 0;
-        };
+        let height = self.tip_height().saturating_add(1);
         let mut evicted = 0usize;
         for s in senders {
             let mut pending: Vec<SignedTx> =
@@ -962,24 +1022,31 @@ impl ChainManager {
                 continue;
             }
             pending.sort_by_key(|p| p.body.nonce);
-            let first_bad = {
-                let mut j = Journaled::new(&mut self.state);
-                let mark = j.checkpoint();
-                let mut bad = None;
-                for (i, p) in pending.iter().enumerate() {
-                    if let Err(e) = apply_tx(&mut j, &env, p) {
-                        tracing::debug!(
-                            txid = %p.body.txid().to_hex(),
-                            error = %e,
-                            "mempool: pending tx invalid after reorg"
-                        );
-                        bad = Some(i);
-                        break;
-                    }
+            let acct = self.state.account(s);
+            let locked = bbc_runtime::maturity::locked_at(&self.state, s, height);
+            let mut avail = acct.balance.0.saturating_sub(locked);
+            let mut next = acct.nonce;
+            let mut first_bad = None;
+            for (i, p) in pending.iter().enumerate() {
+                let fits = p.body.nonce == next
+                    && max_cost(p)
+                        .and_then(|c| avail.checked_sub(c))
+                        .is_some_and(|r| {
+                            avail = r;
+                            true
+                        });
+                if !fits {
+                    tracing::debug!(
+                        txid = %p.body.txid().to_hex(),
+                        nonce = p.body.nonce,
+                        expected_nonce = next,
+                        "mempool: pending tx no longer valid after reorg"
+                    );
+                    first_bad = Some(i);
+                    break;
                 }
-                j.rollback(mark);
-                bad
-            };
+                next = next.saturating_add(1);
+            }
             if let Some(i) = first_bad {
                 for p in pending.get(i..).unwrap_or_default() {
                     if self.mempool.remove(&p.body.txid()).is_some() {
@@ -1068,6 +1135,7 @@ impl ChainManager {
             .cloned()
             .collect();
         pending.sort_by_key(|p| p.body.nonce);
+        self.check_pending_budget(&tx, &pending, env.height)?;
         let result = {
             let mut j = Journaled::new(&mut self.state);
             let mark = j.checkpoint();

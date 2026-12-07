@@ -428,10 +428,14 @@ impl Api {
             "bbc_getBalance" => {
                 let a = b.account(&self.req_address(&p, "address")?);
                 let units: u128 = a.balance.parse().unwrap_or(0);
+                let spendable: u128 = a.spendable.parse().unwrap_or(0);
                 Ok(json!({
                     "address": a.address,
                     "base_units": a.balance,
                     "bbc": format_bbc(units),
+                    "locked_base_units": a.locked,
+                    "spendable_base_units": a.spendable,
+                    "spendable_bbc": format_bbc(spendable),
                     "ticker": bbc_types::TICKER,
                 }))
             }
