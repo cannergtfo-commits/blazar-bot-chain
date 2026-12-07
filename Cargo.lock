@@ -154,6 +154,7 @@ name = "bbc-mempool"
 version = "0.0.1"
 dependencies = [
  "bbc-crypto",
+ "bbc-runtime",
  "bbc-types",
  "thiserror",
 ]

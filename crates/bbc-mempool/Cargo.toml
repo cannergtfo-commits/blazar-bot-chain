@@ -12,5 +12,8 @@ bbc-crypto.workspace = true
 bbc-types.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+bbc-runtime.workspace = true
+
 [lints]
 workspace = true

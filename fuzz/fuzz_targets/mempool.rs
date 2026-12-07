@@ -92,6 +92,8 @@ fuzz_target!(|i: Input| {
             }
         }
         assert!(pool.len() <= limits.max_txs, "pool exceeded max_txs");
+        // T3: every index agrees, byte cap holds (atomic eviction, R27-M3).
+        assert!(pool.check_invariants(), "mempool index invariant broken");
     }
     for (id, _) in &seen {
         let _ = pool.remove(id);
