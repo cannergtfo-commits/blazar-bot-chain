@@ -35,7 +35,7 @@ use bbc_types::params::ChainParams;
 use bbc_types::{Address, Block, BlockHeader, Hash32, SignedTx};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Max bodies of one activation attempt (bounds work per call; the rest follows).
 const MAX_CONNECT_PER_CALL: usize = 512;
@@ -188,6 +188,8 @@ pub struct ChainManager {
     recovering: bool,
     /// Re-verify PoW of every stored header at start-up (no snapshot trust).
     recovery_full_pow: bool,
+    /// Last tip / sync progress log line and blocks connected since (rate limit).
+    progress_log: (Option<Instant>, u64),
     /// Mempool (wtxid-keyed).
     pub mempool: Mempool,
     /// Recently rejected wtxids (never witness failures).
@@ -264,6 +266,7 @@ impl ChainManager {
             txs: HashMap::new(),
             recovering: false,
             recovery_full_pow: false,
+            progress_log: (None, 0),
             mempool,
             rejects,
         })
@@ -680,11 +683,20 @@ impl ChainManager {
             let _ = self.store.append_headers(std::slice::from_ref(&b.header));
         }
         let senders: BTreeSet<Address> = b.txs.iter().map(|t| t.body.sender).collect();
+        let mut stale = 0usize;
         for s in senders {
             let n = self.state.account(&s).nonce;
-            self.mempool.remove_stale(&s, n);
+            stale = stale.saturating_add(self.mempool.remove_stale(&s, n));
         }
-        self.mempool.expire(h);
+        let expired = self.mempool.expire(h);
+        if stale > 0 || expired > 0 {
+            tracing::debug!(
+                height = h,
+                stale,
+                expired,
+                "mempool entries dropped after block"
+            );
+        }
         self.active.push(id);
         let iv = self.limits.snapshot_interval.max(1);
         if h.is_multiple_of(iv) {
@@ -752,6 +764,7 @@ impl ChainManager {
 
     /// Move the active chain to the most-work header chain with all bodies present.
     pub fn activate(&mut self) -> Activation {
+        let (old_tip, old_height) = (self.tip_id(), self.tip_height());
         let mut act = Activation::default();
         let mut back = Vec::new();
         for _round in 0..8 {
@@ -799,7 +812,13 @@ impl ChainManager {
                         self.after_connect(&b, r);
                         act.connected.push(id);
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        tracing::warn!(
+                            height = h,
+                            block = %id.to_hex(),
+                            error = ?e,
+                            "block failed execution; header subtree marked invalid"
+                        );
                         self.mark_invalid(&id);
                         act.invalid.push(id);
                         failed = true;
@@ -813,12 +832,54 @@ impl ChainManager {
         }
         if !act.connected.is_empty() || !act.disconnected.is_empty() {
             let _ = self.store.put_tip(&self.tip_id());
+            self.log_activation(&act, old_tip, old_height);
         }
         // Re-admit transactions of disconnected blocks (best effort, bounded by the pool).
         for t in back {
             let _ = self.admit(t);
         }
         act
+    }
+
+    /// Reorg lines (always) and tip / sync progress (at most one line per 10 s, or at
+    /// once when the node catches up with its best header).
+    fn log_activation(&mut self, act: &Activation, old_tip: Hash32, old_height: u64) {
+        let (height, tip) = (self.tip_height(), self.tip_id());
+        if !act.disconnected.is_empty() {
+            let depth = act.disconnected.len();
+            let fork = old_height.saturating_sub(u64::try_from(depth).unwrap_or(u64::MAX));
+            tracing::info!(
+                depth,
+                fork_height = fork,
+                old_height,
+                old_tip = %old_tip.to_hex(),
+                new_height = height,
+                new_tip = %tip.to_hex(),
+                connected = act.connected.len(),
+                "chain reorganized"
+            );
+        }
+        let n = u64::try_from(act.connected.len()).unwrap_or(u64::MAX);
+        self.progress_log.1 = self.progress_log.1.saturating_add(n);
+        let best = self.header_tip_height();
+        let behind = best.saturating_sub(height);
+        let now = Instant::now();
+        let due = self
+            .progress_log
+            .0
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10));
+        // Catching up (behind -> 0) is reported at once; steady state is rate limited.
+        let caught_up = behind == 0 && n > 1;
+        if due || caught_up {
+            let blocks = self.progress_log.1;
+            if behind > 0 {
+                tracing::info!(height, best_header = best, behind, blocks, "sync progress");
+            } else {
+                tracing::info!(height, tip = %tip.to_hex(), blocks, "new tip");
+            }
+            self.progress_log = (Some(now), 0);
+        }
+        tracing::debug!(height, tip = %tip.to_hex(), connected = n, "tip updated");
     }
 
     // ------------------------------------------------------------------ transactions
@@ -869,10 +930,21 @@ impl ChainManager {
             }
             return Err(AdmitError::Invalid(e));
         }
-        self.mempool
-            .insert_detailed(tx)
-            .map_err(AdmitError::Pool)
-            .map(|i| i.wtxid)
+        let ins = self.mempool.insert_detailed(tx).map_err(AdmitError::Pool)?;
+        if !ins.evicted.is_empty()
+            && let Some(suppressed) = crate::logging::EVICT_BUDGET.allow()
+        {
+            tracing::info!(
+                evicted = ins.evicted.len(),
+                pool = self.mempool.len(),
+                suppressed,
+                "mempool full: evicted lower-fee transactions"
+            );
+        }
+        if ins.replaced.is_some() {
+            tracing::debug!(wtxid = %ins.wtxid.to_hex(), "mempool replacement");
+        }
+        Ok(ins.wtxid)
     }
 
     /// Dry-run `tx` on the active state (never mutates).

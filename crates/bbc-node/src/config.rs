@@ -153,8 +153,15 @@ impl RpcLimits {
         range(self.mining_burst, 2, 100_000, "rpc_limits.mining_burst")?;
         range(self.mining_per_sec, 1, 50_000, "rpc_limits.mining_per_sec")?;
         range(self.max_concurrency, 1, 4_096, "rpc_limits.max_concurrency")?;
-        if self.per_sec > self.burst || self.mining_per_sec > self.mining_burst {
-            return Err(ConfigError::Range("rpc_limits: per_sec above burst"));
+        if self.per_sec > self.burst {
+            return Err(ConfigError::Range(
+                "rpc_limits.per_sec above rpc_limits.burst",
+            ));
+        }
+        if self.mining_per_sec > self.mining_burst {
+            return Err(ConfigError::Range(
+                "rpc_limits.mining_per_sec above rpc_limits.mining_burst",
+            ));
         }
         Ok(())
     }

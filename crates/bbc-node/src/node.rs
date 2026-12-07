@@ -83,6 +83,8 @@ pub struct Node {
     presync: Mutex<Option<Presync>>,
     /// Peers whose chain ended below `min_chain_work` recently (not re-chosen for a while).
     presync_skip: Mutex<VecDeque<(NodeId, std::time::Instant)>>,
+    /// Start-up recovery report and its duration (set once by `Node::new`).
+    recovery: std::sync::OnceLock<(crate::chain::Recovery, std::time::Duration)>,
 }
 
 /// Outcome of one header offered to the IBD presync.
@@ -198,6 +200,7 @@ impl Node {
             shutdown: tokio::sync::watch::channel(false).0,
             presync: Mutex::new(None),
             presync_skip: Mutex::new(VecDeque::new()),
+            recovery: std::sync::OnceLock::new(),
             cfg,
         });
         {
@@ -206,9 +209,16 @@ impl Node {
             c.set_recovery_full_pow(node.cfg.recovery_full_pow);
             let t = std::time::Instant::now();
             let rep = c.recover(&node.gate, unix_now());
-            crate::logging::recovery(&rep, t.elapsed());
+            let took = t.elapsed();
+            crate::logging::recovery(&rep, took);
+            let _ = node.recovery.set((rep, took));
         }
         Ok(node)
+    }
+
+    /// What start-up recovery did (snapshot used, blocks replayed, ...) and how long it took.
+    pub fn recovery(&self) -> Option<&(crate::chain::Recovery, std::time::Duration)> {
+        self.recovery.get()
     }
 
     /// Stop networking: the accept and dial loops end and every peer connection closes.

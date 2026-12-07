@@ -463,6 +463,9 @@ pub fn recovery(r: &crate::chain::Recovery, took: Duration) {
             ms,
             "state snapshot loaded"
         ),
+        None if r.height == 0 && r.replayed == 0 && r.rejected_snapshots.is_empty() => {
+            tracing::info!(target: "bbc_node::snapshot", "no stored chain: starting at genesis");
+        }
         None => tracing::info!(
             target: "bbc_node::snapshot",
             replayed = r.replayed,

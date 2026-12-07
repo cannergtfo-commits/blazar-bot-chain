@@ -25,6 +25,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
+use tracing::{debug, info, warn};
 
 /// QUIC idle timeout.
 pub const IDLE: Duration = Duration::from_secs(60);
@@ -116,6 +117,16 @@ impl NetState {
     }
 }
 
+/// First 16 hex chars of a node id (enough to correlate log lines).
+fn short_id(id: &NodeId) -> String {
+    let h = id.to_hex();
+    h.get(..16).unwrap_or(&h).to_string()
+}
+
+fn dir(inbound: bool) -> &'static str {
+    if inbound { "in" } else { "out" }
+}
+
 /// Peer-facing handle (connected peer list for RPC `admin_peers`).
 pub fn peer_list(node: &Node) -> Vec<String> {
     let n = lock(&node.net);
@@ -144,16 +155,29 @@ pub fn misbehave(node: &Node, key: u64, v: Violation) {
     };
     p.score = p.score.saturating_add(penalty(v));
     if p.score < BAN_THRESHOLD {
+        debug!(peer = key, addr = %p.addr, violation = ?v, score = p.score, "peer misbehaved");
         return;
     }
-    let (ip, id, close) = (p.addr.ip(), p.node_id, p.close.clone());
+    let (addr, score, ip, id, close) = (p.addr, p.score, p.addr.ip(), p.node_id, p.close.clone());
     let now = Instant::now();
     let dur = Duration::from_secs(node.cfg.limits.ban_secs);
-    if ip.is_loopback() {
+    let by = if ip.is_loopback() {
         n.bans.ban_id(id, now, dur);
+        "node_id"
     } else {
         n.bans.ban(ip, Some(id), now, dur);
-    }
+        "ip+node_id"
+    };
+    warn!(
+        peer = key,
+        %addr,
+        node_id = %short_id(&id),
+        reason = ?v,
+        score,
+        ban_secs = dur.as_secs(),
+        by,
+        "peer banned"
+    );
     n.bans_issued = n.bans_issued.saturating_add(1);
     close.notify_one();
 }
@@ -238,6 +262,9 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
             }
         };
         let Some(guard) = guard else {
+            if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
+                debug!(addr = %remote, suppressed, "inbound connection refused (ban or slot limits)");
+            }
             inc.refuse();
             continue;
         };
@@ -245,7 +272,12 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
         tokio::spawn(async move {
             let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, inc).await {
                 Ok(Ok(c)) => c,
-                _ => return,
+                Ok(Err(_)) | Err(_) => {
+                    if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
+                        debug!(addr = %remote, suppressed, "inbound QUIC/TLS setup failed");
+                    }
+                    return;
+                }
             };
             run_connection(node, conn, Role::Listener, remote, false, Some(guard)).await;
         });
@@ -284,6 +316,9 @@ fn admit_inbound(node: &Node, n: &mut NetState, ip: &IpAddr) -> bool {
     match select_inbound_eviction(&cands, 4) {
         Some(k) => {
             if let Some(p) = n.peers.get(&k) {
+                if let Some(suppressed) = crate::logging::EVICT_BUDGET.allow() {
+                    info!(peer = k, addr = %p.addr, suppressed, "evicting an inbound peer for a newcomer");
+                }
                 p.close.notify_one();
             }
             true
@@ -346,6 +381,7 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                         run_connection(node.clone(), conn, Role::Dialer, addr, manual, None).await;
                     }
                     _ => {
+                        debug!(%addr, manual, "dial failed");
                         lock(&node.net).addrman.mark_bad(&addr);
                     }
                 }
@@ -384,9 +420,14 @@ async fn run_connection(
     drop(pending); // the handshake slot is free either way
     let est = match hs {
         Ok(e) => e,
-        Err(_) => {
+        Err(e) => {
             let mut n = lock(&node.net);
             n.handshakes_refused = n.handshakes_refused.saturating_add(1);
+            drop(n);
+            // `e` is our own enum with static messages (never peer-supplied text).
+            if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
+                info!(%addr, dir = dir(role == Role::Listener), error = %e, suppressed, "handshake failed");
+            }
             conn.close(1u32.into(), b"handshake");
             return;
         }
@@ -403,9 +444,20 @@ async fn run_connection(
         let mut n = lock(&node.net);
         let now = Instant::now();
         let dup = n.peers.values().any(|p| p.node_id == node_id);
-        if dup || n.bans.id_banned(&node_id, now) || node_id == node.identity.id() {
+        let banned = n.bans.id_banned(&node_id, now);
+        if dup || banned || node_id == node.identity.id() {
             n.handshakes_refused = n.handshakes_refused.saturating_add(1);
             drop(n);
+            let reason = if banned {
+                "banned"
+            } else if dup {
+                "duplicate"
+            } else {
+                "self"
+            };
+            if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
+                info!(%addr, node_id = %short_id(&node_id), reason, suppressed, "peer refused after handshake");
+            }
             conn.close(2u32.into(), b"refused");
             return;
         }
@@ -429,8 +481,19 @@ async fn run_connection(
         if role == Role::Dialer {
             n.addrman.mark_good(&addr);
         }
+        info!(
+            peer = key,
+            %addr,
+            dir = dir(role == Role::Listener),
+            manual,
+            node_id = %short_id(&node_id),
+            best_height = remote.best_height,
+            peers = n.peers.len(),
+            "peer connected"
+        );
         key
     };
+    let since = Instant::now();
     let writer = tokio::spawn(writer_task(fsend, rx));
     let relay = tokio::spawn(relay_task(node.clone(), key, tx.clone()));
     // Outbound also asks for addresses; header sync starts below (IBD-aware).
@@ -440,19 +503,32 @@ async fn run_connection(
     let mut peer = PeerLoop::new(&node, key, addr, tx, node_id, role == Role::Dialer);
     peer.start_sync();
     let mut stop = node.shutdown_signal();
-    tokio::select! {
-        _ = peer.run(frecv) => {}
-        _ = close.notified() => {}
-        _ = stop.wait_for(|v| *v) => {}
-    }
+    let mut reason = tokio::select! {
+        _ = peer.run(frecv) => "connection closed or protocol violation",
+        _ = close.notified() => "closed locally (eviction)",
+        _ = stop.wait_for(|v| *v) => "shutdown",
+    };
     writer.abort();
     relay.abort();
     conn.close(0u32.into(), b"bye");
     let mut n = lock(&node.net);
+    if n.bans.id_banned(&node_id, Instant::now()) {
+        reason = "banned";
+    }
     n.peers.remove(&key);
     n.blocks_in_flight.retain(|_, (p, _)| *p != key);
     n.txs_in_flight.retain(|_, (p, _)| *p != key);
+    let peers = n.peers.len();
     drop(n);
+    info!(
+        peer = key,
+        %addr,
+        dir = dir(role == Role::Listener),
+        secs = since.elapsed().as_secs(),
+        reason,
+        peers,
+        "peer disconnected"
+    );
     node.release_sync_peer(key, None);
 }
 
@@ -589,6 +665,7 @@ impl PeerLoop {
         }
         let had = self.node.sync_peer().is_some_and(|(p, _)| p == self.key);
         if self.node.claim_sync_peer(self.key, &self.node_id) && !had {
+            info!(peer = self.key, addr = %self.addr, ibd = self.node.in_ibd(), "header sync peer selected");
             self.get_headers();
         }
     }
@@ -718,6 +795,10 @@ impl PeerLoop {
             match node.presync_header(self.key, h).await {
                 PresyncOutcome::Continue => progressed = true,
                 PresyncOutcome::Reached => {
+                    info!(
+                        peer = self.key,
+                        "IBD presync reached min_chain_work; downloading for real"
+                    );
                     // Proven: download the same chain again, this time storing it.
                     self.useful();
                     self.get_headers();

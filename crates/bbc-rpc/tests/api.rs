@@ -894,3 +894,130 @@ fn mock_blocks_pay_the_receipt_split_and_tips_once() {
     assert_eq!(alice_before - bal(&alice.addr), 5 + pool + vault + tip);
     assert_eq!(bal(&bob.addr), 5);
 }
+
+// ---- configurable limits: loopback mining budget, read-only peer list ----
+
+fn status_of(app: &axum::Router, body: &Value) -> impl std::future::Future<Output = StatusCode> {
+    let (app, body) = (app.clone(), body.to_string());
+    async move { send(&app, post_rpc(body, None)).await.0 }
+}
+
+#[tokio::test]
+async fn loopback_mining_budget_is_separate_and_remote_stays_strict() {
+    let (b, _, _) = setup();
+    let strict = RateConfig {
+        burst: 4,
+        per_sec: 1,
+        max_clients: 16,
+    };
+    let cfg = ServerConfig {
+        rate: strict,
+        mining_rate: Some(RateConfig {
+            burst: 100,
+            per_sec: 1,
+            max_clients: 16,
+        }),
+        api: ApiConfig {
+            allow_writes: true,
+            ..ApiConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    let gw = json!({"jsonrpc":"2.0","id":1,"method":"bbc_getWork","params":[]});
+    let ci = json!({"jsonrpc":"2.0","id":1,"method":"bbc_chainInfo"});
+    let mixed = json!([
+        {"jsonrpc":"2.0","id":1,"method":"bbc_getWork","params":[]},
+        {"jsonrpc":"2.0","id":2,"method":"bbc_chainInfo"}
+    ]);
+
+    // Local miner: 40 getWork calls (cost 2 each = 80) fit the mining budget...
+    let local = http_app(&b, &cfg, "127.0.0.1:8645", "127.0.0.1:40000");
+    for i in 0..40 {
+        assert_ne!(
+            status_of(&local, &gw).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "call {i}"
+        );
+    }
+    // ... without touching the general budget (4 cheap calls still pass) ...
+    for _ in 0..4 {
+        assert_eq!(status_of(&local, &ci).await, StatusCode::OK);
+    }
+    assert_eq!(status_of(&local, &ci).await, StatusCode::TOO_MANY_REQUESTS);
+    // ... and a batch mixing getWork with anything else is general traffic.
+    assert_eq!(
+        status_of(&local, &mixed).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // getWork alone still has mining budget left.
+    assert_ne!(status_of(&local, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+    // The mining budget is bounded too: 100 tokens, refill 1/s.
+    let mut limited = false;
+    for _ in 0..20 {
+        if status_of(&local, &gw).await == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "the mining budget must run out");
+
+    // A remote caller (even through the loopback listener, e.g. a proxy) never gets the
+    // mining budget: two getWork calls (cost 4) exhaust the strict limit.
+    let remote = http_app(&b, &cfg, "127.0.0.1:8645", "203.0.113.9:40000");
+    assert_ne!(status_of(&remote, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(status_of(&remote, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status_of(&remote, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+    // A loopback peer on a public listener is general traffic too.
+    let public = http_app(&b, &cfg, "0.0.0.0:8645", "127.0.0.1:40001");
+    assert_ne!(status_of(&public, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(status_of(&public, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status_of(&public, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+
+    // Without a mining budget (mining off), a local getWork is general traffic.
+    let off = ServerConfig {
+        mining_rate: None,
+        ..cfg.clone()
+    };
+    let local = http_app(&b, &off, "127.0.0.1:8645", "127.0.0.1:40002");
+    assert_ne!(status_of(&local, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(status_of(&local, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status_of(&local, &gw).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn read_only_peer_list_flag() {
+    let (b, _, _) = setup();
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"admin_peers"}).to_string();
+    let on = ServerConfig {
+        api: ApiConfig {
+            peer_list: true,
+            ..ApiConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    // On: loopback callers get the list without the admin token.
+    let local = http_app(&b, &on, "127.0.0.1:8645", "127.0.0.1:5000");
+    assert!(send(&local, post_rpc(call.clone(), None)).await.1["result"]["peers"].is_array());
+    // Remote callers never do, and other admin methods stay hidden.
+    let remote = http_app(&b, &on, "127.0.0.1:8645", "203.0.113.7:5000");
+    assert_eq!(
+        send(&remote, post_rpc(call.clone(), None)).await.1["error"]["code"],
+        errors::METHOD_NOT_FOUND
+    );
+    let public = http_app(&b, &on, "0.0.0.0:8645", "127.0.0.1:5000");
+    assert_eq!(
+        send(&public, post_rpc(call.clone(), None)).await.1["error"]["code"],
+        errors::METHOD_NOT_FOUND
+    );
+    // Off (default): hidden from everyone without the token.
+    let off = http_app(
+        &b,
+        &ServerConfig::default(),
+        "127.0.0.1:8645",
+        "127.0.0.1:5000",
+    );
+    assert_eq!(
+        send(&off, post_rpc(call, None)).await.1["error"]["code"],
+        errors::METHOD_NOT_FOUND
+    );
+}
