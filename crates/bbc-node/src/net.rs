@@ -737,7 +737,9 @@ impl PeerLoop {
                     if i > 0 {
                         self.bad(Violation::NonConnecting);
                     }
-                    node.release_sync_peer(self.key, None);
+                    // Its chain moved away from what it showed us: end its turn and skip
+                    // it for a while (it may have reorged honestly, so no ban).
+                    node.release_sync_peer(self.key, Some(self.node_id));
                     return true;
                 }
                 PresyncOutcome::Rejected(_) | PresyncOutcome::Busy => return true,

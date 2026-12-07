@@ -137,9 +137,12 @@ impl FileStore {
 
 impl ChainStore for FileStore {
     fn put_block(&self, block: &Block) -> Result<(), StoreError> {
-        let path = self.block_path(&block.id());
+        let id = block.id();
+        let path = self.block_path(&id);
         let _g = lock(&self.write);
-        if path.exists() {
+        // Idempotent, but a damaged existing file (bad disk, manual edit) is replaced
+        // rather than trusted forever.
+        if path.exists() && self.get_block(&id).is_some() {
             return Ok(());
         }
         atomic_write(&path, &block.to_canonical_bytes())
@@ -230,6 +233,9 @@ mod tests {
         fs.put_block(&b).unwrap();
         std::fs::write(fs.block_path(&b.id()), b"garbage").unwrap();
         assert_eq!(fs.get_block(&b.id()), None);
+        // Storing it again repairs the damaged file.
+        fs.put_block(&b).unwrap();
+        assert_eq!(fs.get_block(&b.id()), Some(b.clone()));
         // A file renamed to another id is not trusted either.
         let c = block(3);
         std::fs::write(fs.block_path(&c.id()), block(4).to_canonical_bytes()).unwrap();

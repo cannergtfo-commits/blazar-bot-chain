@@ -335,7 +335,12 @@ impl Node {
                 return PresyncOutcome::NotSyncPeer;
             };
             if !p.connects(&h.prev_id) {
-                // (Re)start from a header we store; anything else does not connect.
+                // Start once, from a header we store. A holder that jumps back to start
+                // over (a new low-work chain each time) would keep the slot forever, so a
+                // started presync that stops connecting ends this holder's turn.
+                if p.started() {
+                    return PresyncOutcome::NonConnecting;
+                }
                 match lock(&self.chain).presync_seed(&h.prev_id) {
                     Some((ph, recent, w)) => p.begin(ph, recent, w),
                     None => return PresyncOutcome::NonConnecting,
