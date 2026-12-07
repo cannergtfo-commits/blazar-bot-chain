@@ -102,6 +102,15 @@ pub const LAUNCH_MS_MIN: u64 = 50;
 pub const LAUNCH_MS_MAX: u64 = 250;
 /// Most candidates one [`chunked_search`] returns.
 pub const MAX_HITS: usize = 256;
+/// Diagnostics: with `BBC_LAUNCH_LOG=1`, every search launch writes one JSON line to stderr
+/// (`{"event":"launch","hashes":..,"us":..,"full":..,"target_ms":..,"slow_trips":..}`), for
+/// checking launch lengths against the TDR budget on real cards. Off by default.
+pub const ENV_LAUNCH_LOG: &str = "BBC_LAUNCH_LOG";
+
+fn launch_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(ENV_LAUNCH_LOG).is_ok_and(|v| v == "1"))
+}
 
 /// Which device API a sizer is for (selects the default launch target).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +278,14 @@ pub fn chunked_search(
             // A cut launch is dominated by fixed overhead and would shrink the sizer, so
             // it does not adapt it; it still trips the slow-launch safety.
             sizer.observe(took);
+        }
+        if launch_log_enabled() {
+            eprintln!(
+                "{{\"event\":\"launch\",\"hashes\":{h},\"us\":{},\"full\":{full},\"target_ms\":{},\"slow_trips\":{}}}",
+                took.as_micros(),
+                sizer.target().as_millis(),
+                sizer.slow_trips()
+            );
         }
         let end = start.saturating_add(count);
         hits.extend(
