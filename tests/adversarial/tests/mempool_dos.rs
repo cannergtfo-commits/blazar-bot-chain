@@ -136,7 +136,8 @@ fn million_tx_flood_stays_bounded() {
     let t0 = std::time::Instant::now();
     for i in 0..1_000_000u64 {
         let mut t = tx(0, i % 16, u128::from(i % 1_009) + 1, 128);
-        t.body.sender = Address(bbc_crypto::hash::tagged_hash("flood", &[&(i / 16).to_le_bytes()]).0);
+        t.body.sender =
+            Address(bbc_crypto::hash::tagged_hash("flood", &[&(i / 16).to_le_bytes()]).0);
         if let Ok(ins) = p.insert_detailed(t) {
             evictions += ins.evicted.len();
         }
@@ -146,5 +147,9 @@ fn million_tx_flood_stays_bounded() {
     assert!(p.check_invariants());
     assert!(evictions > 0, "flood never exercised eviction");
     // O(log n) indexes: a 10^6 flood takes seconds, not quadratic minutes.
-    assert!(t0.elapsed() < std::time::Duration::from_secs(120), "{:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(120),
+        "{:?}",
+        t0.elapsed()
+    );
 }

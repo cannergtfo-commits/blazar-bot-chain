@@ -266,7 +266,8 @@ impl Chain {
             Op::Deploy { who } => {
                 gas = 5_000_000;
                 let mut salt = [who as u8; 32];
-                salt[..8].copy_from_slice(&probe.account(&self.users[who].addr).nonce.to_le_bytes());
+                salt[..8]
+                    .copy_from_slice(&probe.account(&self.users[who].addr).nonce.to_le_bytes());
                 (
                     who,
                     Action::DeployContract {
@@ -276,14 +277,28 @@ impl Chain {
                     },
                 )
             }
-            Op::Put { who, c, key, len, tight, revert } => {
+            Op::Put {
+                who,
+                c,
+                key,
+                len,
+                tight,
+                revert,
+            } => {
                 gas = 3_000_000;
                 if tight {
                     cap = TIGHT_CAP;
                 }
                 let mut args = vec![key];
                 args.extend_from_slice(&len.to_le_bytes());
-                (who, call(self.contract(c)?, if revert { "putrev" } else { "put" }, args))
+                (
+                    who,
+                    call(
+                        self.contract(c)?,
+                        if revert { "putrev" } else { "put" },
+                        args,
+                    ),
+                )
             }
             Op::Del { who, c, key } => {
                 gas = 1_000_000;
@@ -489,14 +504,23 @@ impl Chain {
         assert_eq!(rebuilt.state_root(), s.state_root());
         // Deposit ledger (M-2): per contract, locked == code record + Σ slot records.
         for c in &self.contracts {
-            let code = deposit::code_record(s, c).expect("ledger").expect("code record");
+            let code = deposit::code_record(s, c)
+                .expect("ledger")
+                .expect("code record");
             let mut sum = code.amount;
             let mut n = 0usize;
             for (k, _) in s.storage_of(c) {
-                sum += deposit::slot_record(s, c, k).expect("ledger").expect("slot record").amount;
+                sum += deposit::slot_record(s, c, k)
+                    .expect("ledger")
+                    .expect("slot record")
+                    .amount;
                 n += 1;
             }
-            assert_eq!(s.account(c).storage_deposit.0, sum, "deposit ledger of {c:?}");
+            assert_eq!(
+                s.account(c).storage_deposit.0,
+                sum,
+                "deposit ledger of {c:?}"
+            );
             assert_eq!(s.storage_of(&deposit::ledger_address(c)).count(), n + 1);
         }
     }
@@ -532,12 +556,25 @@ fn reorg(c: &mut Chain, hist: &mut VecDeque<(Chain, Rec)>, depth: usize, alt: &[
             .expect("replay of an accepted block");
         assert_eq!(out.state_root, rec.root, "replay diverged");
     }
-    assert_eq!(replay.s.state_root(), c.s.state_root(), "replayed tip differs");
+    assert_eq!(
+        replay.s.state_root(),
+        c.s.state_root(),
+        "replayed tip differs"
+    );
     // A block for the abandoned tip's height does not apply on the fork (stale parent).
     let fork = hist[start].0.clone();
     if d > 1 {
         let tip = &hist[hist.len() - 1].1;
-        assert!(apply_block(&mut fork.s.clone(), &fork.p, &tip.env, &tip.outputs, &tip.txs).is_err());
+        assert!(
+            apply_block(
+                &mut fork.s.clone(),
+                &fork.p,
+                &tip.env,
+                &tip.outputs,
+                &tip.txs
+            )
+            .is_err()
+        );
     }
     *c = fork;
     hist.truncate(start);

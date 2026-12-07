@@ -111,7 +111,12 @@ mod cache_flood {
     }
 
     /// Spawn `n` flooders requesting distinct off-window epochs in a loop.
-    pub fn flood(c: &Arc<EpochCache>, cfg: ProgPowConfig, n: u32, stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
+    pub fn flood(
+        c: &Arc<EpochCache>,
+        cfg: ProgPowConfig,
+        n: u32,
+        stop: &Arc<AtomicBool>,
+    ) -> Vec<std::thread::JoinHandle<()>> {
         (0..n)
             .map(|t| {
                 let (c, stop) = (Arc::clone(c), Arc::clone(stop));
@@ -202,13 +207,18 @@ fn pinned_built_tip_epoch_is_never_delayed_or_evicted_by_a_flood() {
         }
         req_tx.send(99 + (lookups % 3)).expect("probe alive");
         let Ok(d) = rsp_rx.recv_timeout(HARD_STALL) else {
-            violation = Some(format!("tip hit blocked for more than {HARD_STALL:?} (lookup {})", lookups + 1));
+            violation = Some(format!(
+                "tip hit blocked for more than {HARD_STALL:?} (lookup {})",
+                lookups + 1
+            ));
             break;
         };
         worst = worst.max(d);
         lookups += 1;
         if d >= HIT_BOUND && violation.is_none() {
-            violation = Some(format!("tip hit delayed {d:?} (lookup {lookups}, {built} flood builds so far)"));
+            violation = Some(format!(
+                "tip hit delayed {d:?} (lookup {lookups}, {built} flood builds so far)"
+            ));
         }
         if lookups % 8 == 0 {
             resident_checks += 1;
@@ -243,7 +253,10 @@ fn pinned_built_tip_epoch_is_never_delayed_or_evicted_by_a_flood() {
         "flood only completed {builds_in_window} of {MIN_BUILDS} builds in {DEADLINE:?} ({lookups} lookups): \
          the flood is not building, so the property was not exercised (not passing vacuously)"
     );
-    assert!(resident_checks >= 30, "too few residency checks: {resident_checks}");
+    assert!(
+        resident_checks >= 30,
+        "too few residency checks: {resident_checks}"
+    );
     println!(
         "ok: {lookups} hits, worst {worst:?}, {builds_in_window} flood builds in {:?}, {resident_checks} residency checks",
         start.elapsed()
@@ -255,8 +268,8 @@ fn pinned_built_tip_epoch_is_never_delayed_or_evicted_by_a_flood() {
 #[test]
 #[ignore = "measurement: ~30 s, needs ~300 MiB"]
 fn measure_tip_miss_behind_flooded_build_lock() {
-    use cache_flood::*;
     use bbc_pow::progpow::EpochCache;
+    use cache_flood::*;
     use std::sync::Arc;
     let cfg = real_cfg();
     for flooders in [0u32, 4, 8] {
@@ -271,7 +284,10 @@ fn measure_tip_miss_behind_flooded_build_lock() {
         for h in hs {
             h.join().expect("flooder");
         }
-        println!("{flooders} flooders: tip+1 miss latency {d:?}, total builds {}", c.builds());
+        println!(
+            "{flooders} flooders: tip+1 miss latency {d:?}, total builds {}",
+            c.builds()
+        );
     }
 }
 
@@ -314,7 +330,9 @@ fn precheck_reorder_does_not_change_acceptance() {
         let mut cases = Vec::new();
         for t in [h.target, U256::MAX >> 48] {
             h.target = t;
-            let out = algo.evaluate(&h.pow_preimage_hash(), h.height, h.nonce).expect("eval");
+            let out = algo
+                .evaluate(&h.pow_preimage_hash(), h.height, h.nonce)
+                .expect("eval");
             let mut bad = out.mix_hash;
             bad.0[0] ^= 1;
             cases.push((out.mix_hash, t, out));
@@ -325,12 +343,22 @@ fn precheck_reorder_does_not_change_acceptance() {
             h.target = target;
             let reference_ok = mix == out.mix_hash && out.value <= target;
             let v = algo.verify(&h);
-            assert_eq!(v.is_ok(), reference_ok, "height {} mix_ok {} value<=target {}", h.height, mix == out.mix_hash, out.value <= target);
+            assert_eq!(
+                v.is_ok(),
+                reference_ok,
+                "height {} mix_ok {} value<=target {}",
+                h.height,
+                mix == out.mix_hash,
+                out.value <= target
+            );
             if reference_ok {
                 accepted += 1;
                 assert_eq!(v, Ok(out.value));
             } else {
-                assert!(matches!(v, Err(PowError::BadMix | PowError::InsufficientWork)), "{v:?}");
+                assert!(
+                    matches!(v, Err(PowError::BadMix | PowError::InsufficientWork)),
+                    "{v:?}"
+                );
             }
         }
     }

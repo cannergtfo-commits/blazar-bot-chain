@@ -44,7 +44,8 @@ use bbc_consensus::miner_pool::MinerPool;
 use bbc_types::Address;
 use bbc_types::params::ChainParams;
 
-static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x0BBC_5EED_0000_0001);
+static SEED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x0BBC_5EED_0000_0001);
 static NOISE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // f64 bits; 0.0 = no demand noise
 static DENOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(8);
 const B_STAR: u128 = 20_000_000_000; // equilibrium base fee: 20 gwei-equivalent per gas
@@ -121,7 +122,8 @@ fn run(regime: Regime, h: f64, eps: f64, fill: Option<f64>, warmup: u64, blocks:
         let attacker = rng.next_f64() < h;
         let u = rng.next_f64(); // drawn every block in every run, so honest/stuffed runs stay aligned
         let noise = f64::from_bits(NOISE.load(std::sync::atomic::Ordering::Relaxed));
-        let organic = ((organic_gas(&p, base, eps) as f64) * (1.0 + noise * (2.0 * u - 1.0))) as u64;
+        let organic =
+            ((organic_gas(&p, base, eps) as f64) * (1.0 + noise * (2.0 * u - 1.0))) as u64;
         let organic = organic.min(p.block_gas_limit);
         let stuff = match (attacker && measuring, fill) {
             (true, Some(f)) => {
@@ -237,7 +239,6 @@ fn print(rows: &[Row]) {
     }
 }
 
-
 /// Wider grid under several seeds. Claims checked (security review of 5af7a67):
 /// * smoothing never makes stuffing more attractive than the immediate rule (any seed);
 /// * pure self-dealing (no stake, s = 0) is a loss under smoothing in every cell;
@@ -252,26 +253,45 @@ fn wide_grid_multi_seed() {
     let mut worst_s0 = f64::NEG_INFINITY;
     let mut positive = 0;
     let mut cells = 0;
-    for seed in [0x0BBC_5EED_0000_0001u64, 0x1234_5678_9ABC_DEF1, 0xDEAD_BEEF_0BBC_0003] {
+    for seed in [
+        0x0BBC_5EED_0000_0001u64,
+        0x1234_5678_9ABC_DEF1,
+        0xDEAD_BEEF_0BBC_0003,
+    ] {
         SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
         println!("seed {seed:#x}");
         let rows = grid(&hs, &ss, &epss, &fills, 8_640, 20_000);
         for r in &rows {
             cells += 1;
-            assert!(r.best_smo.1 <= r.best_imm.1 + 0.5, "smoothing worse than immediate: {:?} {} {} {}", seed, r.h, r.s, r.eps);
+            assert!(
+                r.best_smo.1 <= r.best_imm.1 + 0.5,
+                "smoothing worse than immediate: {:?} {} {} {}",
+                seed,
+                r.h,
+                r.s,
+                r.eps
+            );
             if r.s == 0.0 {
                 worst_s0 = worst_s0.max(r.best_smo.1);
             }
             if r.best_smo.1 > 0.0 {
                 positive += 1;
-                println!("RESIDUAL h={:.2} s={:.2} eps={:.2} fill={:.2} delta={:+.2}% rec/spent={:.3}", r.h, r.s, r.eps, r.best_smo.0, r.best_smo.1, r.best_smo.2);
+                println!(
+                    "RESIDUAL h={:.2} s={:.2} eps={:.2} fill={:.2} delta={:+.2}% rec/spent={:.3}",
+                    r.h, r.s, r.eps, r.best_smo.0, r.best_smo.1, r.best_smo.2
+                );
             }
         }
     }
-    println!("cells {cells}, positive-residual cells {positive}, worst s=0 smoothed delta {worst_s0:+.2}%");
+    println!(
+        "cells {cells}, positive-residual cells {positive}, worst s=0 smoothed delta {worst_s0:+.2}%"
+    );
     // FINDING (not an assertion): with eps <= 0.1 pure self-dealing (s = 0) is profitable
     // even under smoothing; see review-5af7a67.md. Keep this a printed measurement.
-    println!("pure self-dealing (s=0) stays a loss under smoothing in every cell: {}", worst_s0 < 0.0);
+    println!(
+        "pure self-dealing (s=0) stays a loss under smoothing in every cell: {}",
+        worst_s0 < 0.0
+    );
 }
 
 /// Same claim with demand noise (+-20% / +-50% of the organic gas per block): the
@@ -284,12 +304,29 @@ fn noisy_demand_low_elasticity() {
         NOISE.store(noise.to_bits(), std::sync::atomic::Ordering::Relaxed);
         for seed in [0x0BBC_5EED_0000_0001u64, 0x1234_5678_9ABC_DEF1] {
             SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
-            let rows = grid(&[0.10, 0.25, 0.40], &[0.0, 0.5], &[0.0, 0.1, 0.25], &[0.55, 0.6, 0.8, 1.0], 8_640, 20_000);
+            let rows = grid(
+                &[0.10, 0.25, 0.40],
+                &[0.0, 0.5],
+                &[0.0, 0.1, 0.25],
+                &[0.55, 0.6, 0.8, 1.0],
+                8_640,
+                20_000,
+            );
             for r in &rows {
                 if r.s == 0.0 {
                     worst_s0 = worst_s0.max(r.best_smo.1);
                 }
-                println!("NOISE {noise} seed {seed:#x} h={:.2} s={:.2} eps={:.2} imm {:+.1}% (fill {:.2}) smo {:+.1}% (fill {:.2}, rec/spent {:.2})", r.h, r.s, r.eps, r.best_imm.1, r.best_imm.0, r.best_smo.1, r.best_smo.0, r.best_smo.2);
+                println!(
+                    "NOISE {noise} seed {seed:#x} h={:.2} s={:.2} eps={:.2} imm {:+.1}% (fill {:.2}) smo {:+.1}% (fill {:.2}, rec/spent {:.2})",
+                    r.h,
+                    r.s,
+                    r.eps,
+                    r.best_imm.1,
+                    r.best_imm.0,
+                    r.best_smo.1,
+                    r.best_smo.0,
+                    r.best_smo.2
+                );
             }
         }
     }
@@ -303,9 +340,19 @@ fn denominator_sensitivity() {
     NOISE.store(0.2f64.to_bits(), std::sync::atomic::Ordering::Relaxed);
     for d in [8u64, 16, 32] {
         DENOM.store(d, std::sync::atomic::Ordering::Relaxed);
-        let rows = grid(&[0.25, 0.40], &[0.0, 0.5], &[0.1, 0.25], &[0.55, 0.6, 0.8, 1.0], 8_640, 20_000);
+        let rows = grid(
+            &[0.25, 0.40],
+            &[0.0, 0.5],
+            &[0.1, 0.25],
+            &[0.55, 0.6, 0.8, 1.0],
+            8_640,
+            20_000,
+        );
         for r in &rows {
-            println!("DENOM {d} h={:.2} s={:.2} eps={:.2} smo {:+.1}% (fill {:.2}, rec/spent {:.2})", r.h, r.s, r.eps, r.best_smo.1, r.best_smo.0, r.best_smo.2);
+            println!(
+                "DENOM {d} h={:.2} s={:.2} eps={:.2} smo {:+.1}% (fill {:.2}, rec/spent {:.2})",
+                r.h, r.s, r.eps, r.best_smo.1, r.best_smo.0, r.best_smo.2
+            );
         }
     }
 }

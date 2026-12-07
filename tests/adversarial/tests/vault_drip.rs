@@ -1,7 +1,9 @@
 //! Re-check ca0fc54 (R-FE-L1): vault carry streaming. Conservation with empty blocks and
 //! the T4 requirement that `credit` is called once for every block.
 
-use bbc_consensus::vault::{CARRY_DRIP_BLOCKS, MIN_STAKE, VaultAcc, acc_precision, entitlement_scaled, pending};
+use bbc_consensus::vault::{
+    CARRY_DRIP_BLOCKS, MIN_STAKE, VaultAcc, acc_precision, entitlement_scaled, pending,
+};
 use bbc_types::U256;
 use proptest::prelude::*;
 
@@ -92,6 +94,9 @@ fn skipping_empty_block_credits_changes_state() {
             only_when_fees.credit(inflow).unwrap();
         }
     }
-    assert_ne!(every_block, only_when_fees, "drip depends on how many times credit is called");
+    assert_ne!(
+        every_block, only_when_fees,
+        "drip depends on how many times credit is called"
+    );
     assert!(every_block.acc_per_share > only_when_fees.acc_per_share);
 }
