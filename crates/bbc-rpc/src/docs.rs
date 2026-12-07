@@ -369,4 +369,36 @@ mod tests {
         let agent = agent_md();
         assert!(agent.contains("`bbc_getAccount`") && agent.contains("code_hash"));
     }
+
+    /// Review W3R5-b: OpenRPC / llms carry the omit-0 / status rule from the
+    /// `bbc_estimateFee` summary (no checked-in snapshots).
+    #[test]
+    fn estimate_fee_generated_docs_mention_omit_zero_and_status() {
+        let summary = crate::method("bbc_estimateFee").unwrap().summary;
+        assert!(summary.contains("untrustworthy"), "{summary}");
+        assert!(summary.contains("`status`"), "{summary}");
+        assert!(summary.contains("storage_deposit_needed"), "{summary}");
+        let doc = openrpc();
+        let rec = doc["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "bbc_estimateFee")
+            .unwrap();
+        let s = rec["summary"].as_str().unwrap();
+        assert!(s.contains("untrustworthy") && s.contains("`status`"), "{s}");
+        let tx = rec["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "tx")
+            .unwrap();
+        let d = tx["description"].as_str().unwrap();
+        assert!(d.contains("untrustworthy") && d.contains("status"), "{d}");
+        let llms = llms_txt();
+        assert!(
+            llms.contains("bbc_estimateFee") && llms.contains("untrustworthy"),
+            "{llms}"
+        );
+    }
 }

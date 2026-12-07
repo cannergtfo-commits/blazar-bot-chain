@@ -217,7 +217,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_estimateFee",
         rest: "GET /v1/fees",
         kind: Kind::Read,
-        summary: "Exact next-block base fee plus suggested tips, the no-burn 50/50 miner/vault split of gas_limit × base fee, and the exact gas of a plain transfer (first spend with the public key, and later); deterministic from the head header.",
+        summary: "Exact next-block base fee plus suggested tips, the no-burn 50/50 miner/vault split of gas_limit × base fee, and the exact gas of a plain transfer (first spend with the public key, and later); deterministic from the head header. With `tx`, a dry run adds `storage_deposit_needed` when it succeeded (including a real 0) or when a failed run still computed a non-zero figure (typically `storage_deposit_limit`); a failed run whose figure would be 0 omits it as untrustworthy and copies `status`; a refused or invalid dry run has `storage_deposit_error` and no figure (review W3R4-b / W3R5-b).",
         params: &[
             p(
                 "gas_limit",
@@ -229,7 +229,7 @@ pub const METHODS: &[Method] = &[
                 "tx",
                 T::Hex,
                 false,
-                "Optional signed tx (hex): adds storage_deposit_needed (the max_storage_deposit to sign) from a dry run, or storage_deposit_error when the dry run is refused/invalid. Costs as much as bbc_simulate (10 rate tokens).",
+                "Optional signed tx (hex): dry-runs to add storage_deposit_needed (the max_storage_deposit to sign) when the dry run succeeded (including a real 0) or a failed run still computed a non-zero figure (typically storage_deposit_limit). A failed run whose figure would be 0 omits it as untrustworthy and copies status. A refused or invalid dry run has storage_deposit_error and no figure. Costs as much as bbc_simulate (10 rate tokens).",
             ),
         ],
         cost: 1,

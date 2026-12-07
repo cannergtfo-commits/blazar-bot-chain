@@ -131,6 +131,72 @@ mod rate {
         assert!((2..=3).contains(&ok), "{codes:?}");
     }
 
+    /// W3R5-a: REST request-shape errors (400/415) charge 1 token, like a JSON-RPC
+    /// parse error, so a burst of malformed requests is limited.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rest_error_paths_are_charged_one() {
+        let a = listener(5).await;
+        let codes = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            // GET with a body
+            for _ in 0..8 {
+                out.push(http(
+                    a,
+                    "GET /v1/fees HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+                ));
+            }
+            out
+        })
+        .await
+        .unwrap();
+        let limited = codes.iter().filter(|c| **c == 429).count();
+        let rejected = codes.iter().filter(|c| **c == 400 || **c == 415).count();
+        assert_eq!(rejected + limited, 8, "{codes:?}");
+        assert!(limited >= 2, "expected the burst-5 bucket to start 429-ing: {codes:?}");
+        assert!(rejected >= 5 && rejected <= 6, "{codes:?}");
+
+        // Each listed error path returns 400 or 415 when the bucket is not empty.
+        let a = listener(20).await;
+        let cases: Vec<(&str, u16, String)> = vec![
+            (
+                "GET with body",
+                400,
+                "GET /v1/fees HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+            ),
+            (
+                "POST with query",
+                400,
+                "POST /v1/simulate?tx=00 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+            ),
+            (
+                "unsupported media type",
+                415,
+                "POST /v1/simulate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+            ),
+            (
+                "non-object body",
+                400,
+                "POST /v1/simulate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]".into(),
+            ),
+            (
+                "malformed body",
+                400,
+                "POST /v1/simulate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{".into(),
+            ),
+        ];
+        for (name, want, req) in cases {
+            let c = http(a, req);
+            assert_eq!(c, want, "{name} -> {c}");
+        }
+        // duplicate key: path param + query `address`
+        let u = user(1);
+        let addr = u.addr.encode(bbc_types::Network::Regtest);
+        let req = format!(
+            "GET /v1/accounts/{addr}?address={addr} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(http(a, req), 400, "duplicate key");
+    }
+
     fn api_no_slots() -> Api {
         let b = Arc::new(MockBackend::new(ChainParams::regtest()).unwrap());
         Api::new(

@@ -694,6 +694,27 @@ fn rest_error(e: &RpcError) -> Response {
     json_response(http_status(e), &json!({ "error": e.to_json() }))
 }
 
+/// Review W3R5-a: charge one token on REST request-shape errors, matching
+/// JSON-RPC's parse-error charge, so a flood of 400/415s is still limited.
+/// Returns `None` if the charge succeeded (caller then returns the 400/415);
+/// `Some` is the 429 response when the bucket is empty.
+fn rest_charge_one(s: &AppState, peer: SocketAddr, headers: &HeaderMap) -> Option<Response> {
+    if let Err(retry) = s.charge(peer, headers, 1, false) {
+        let mut r = rest_error(&rate_limited(retry));
+        let (k, v) = retry_header(retry);
+        r.headers_mut().insert(k, v);
+        return Some(r);
+    }
+    None
+}
+
+fn rest_reject(s: &AppState, peer: SocketAddr, headers: &HeaderMap, e: RpcError) -> Response {
+    if let Some(r) = rest_charge_one(s, peer, headers) {
+        return r;
+    }
+    rest_error(&e)
+}
+
 async fn rest_handler(
     State(s): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -711,40 +732,59 @@ async fn rest_handler(
     let mut params: Map<String, Value> = route.path_params;
     if verb == HttpMethod::POST {
         if !query.is_empty() {
-            return rest_error(&RpcError::new(
-                errors::INVALID_REQUEST,
-                "POST parameters go in the JSON body",
-            ));
+            return rest_reject(
+                &s,
+                peer,
+                &headers,
+                RpcError::new(
+                    errors::INVALID_REQUEST,
+                    "POST parameters go in the JSON body",
+                ),
+            );
         }
         if !body.is_empty() {
             if !is_json(&headers) {
+                if let Some(r) = rest_charge_one(&s, peer, &headers) {
+                    return r;
+                }
                 return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
             }
             let Ok(Value::Object(b)) = serde_json::from_slice::<Value>(&body) else {
-                return rest_error(&RpcError::new(
-                    errors::INVALID_REQUEST,
-                    "body must be a JSON object",
-                ));
+                return rest_reject(
+                    &s,
+                    peer,
+                    &headers,
+                    RpcError::new(errors::INVALID_REQUEST, "body must be a JSON object"),
+                );
             };
             for (k, v) in b {
                 if params.insert(k, v).is_some() {
-                    return rest_error(&RpcError::new(
-                        errors::INVALID_PARAMS,
-                        "parameter given twice",
-                    ));
+                    return rest_reject(
+                        &s,
+                        peer,
+                        &headers,
+                        RpcError::new(errors::INVALID_PARAMS, "parameter given twice"),
+                    );
                 }
             }
         }
     } else {
         if !body.is_empty() {
-            return rest_error(&RpcError::new(errors::INVALID_REQUEST, "GET takes no body"));
+            return rest_reject(
+                &s,
+                peer,
+                &headers,
+                RpcError::new(errors::INVALID_REQUEST, "GET takes no body"),
+            );
         }
         for (k, v) in query {
             if params.insert(k, Value::String(v)).is_some() {
-                return rest_error(&RpcError::new(
-                    errors::INVALID_PARAMS,
-                    "parameter given twice",
-                ));
+                return rest_reject(
+                    &s,
+                    peer,
+                    &headers,
+                    RpcError::new(errors::INVALID_PARAMS, "parameter given twice"),
+                );
             }
         }
     }

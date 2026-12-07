@@ -209,8 +209,11 @@ overturn any of these before launch.
   (A *valid* tx that needs no deposit still reports `"0"`.)
 * Review c89d733 W3R4-a: `call_cost` also applies to REST. `rest_handler` assembles
   query/body params first, then charges `call_cost` (so `GET /v1/fees?tx=` is 10,
-  same as JSON-RPC). Charging after parse means a malformed REST body is not
-  rate-limited; that is accepted (it never reaches the dry run).
+  same as JSON-RPC).
+* Review ce12e41 W3R5-a: REST request-shape errors (malformed or non-object body,
+  GET with a body, POST with a query, duplicate key, or 415 unsupported media type)
+  charge 1 rate token, matching JSON-RPC's parse-error charge, so those 400/415s
+  cannot flood the limiter for free.
 * Review c89d733 W3R4-b: `storage_deposit_needed` is present when the dry run
   *succeeded* (`ok` and `status == "success"`, including a real `"0"`), or when a
   failed run still computed a non-zero figure (typically `storage_deposit_limit`,
@@ -218,6 +221,10 @@ overturn any of these before launch.
   another reason (can't afford the deposit, revert, out of gas) copies `status`
   and omits a `"0"` figure, which was runtime's `unwrap_or(0)` and must not be
   trusted.
+* Review ce12e41 W3R5-b: the omit-0 / `status` / non-zero-on-`storage_deposit_limit`
+  rule is also in the `bbc_estimateFee` OpenRPC summary and `tx` param text, so
+  generated `llms.txt` (which uses the summary) and agent docs carry it. The
+  result schema stays a generic object.
 * Review d3d39c7 W3R3-f: `transfer_gas` assumes ML-DSA-65's fixed-width key and signature.
   It is pinned to the executed gas of real transfers by `estimate_transfer_gas_is_exact`
   (tests/adversarial, run by `scripts/ci.sh`) and, in the default `cargo test
