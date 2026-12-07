@@ -478,11 +478,13 @@ fn header_and_payout_are_rebuilt_locally() {
     ] {
         assert!(Job::from_work(&w, &policy()).is_err(), "{tag} accepted");
     }
-    // d8f5f79 (GB-20): an empty coinbase is valid (claim below the dust floor); "every
-    // output pays --address" holds vacuously, and leaf 0 of tx_root must still match.
+    // TD-2: an empty coinbase at regtest height 5 (full subsidy) is refused.
+    // "Every output pays --address" still holds vacuously only when the official
+    // subsidy at this height is below the dust floor (testnet slow-start 1–3).
+    let empty = Job::from_work(&work_paying(&[], t), &policy()).expect_err("must refuse");
     assert!(
-        Job::from_work(&work_paying(&[], t), &policy()).is_ok(),
-        "empty coinbase must be accepted"
+        matches!(empty, MinerError::BadWork(ref m) if m.contains("dust floor")),
+        "{empty:?}"
     );
     // Header fields that do not hash to the claimed pow_preimage.
     for (k, v) in [

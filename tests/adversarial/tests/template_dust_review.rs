@@ -451,29 +451,51 @@ fn miner_accepts_honest_empty_template_but_not_a_disguised_payout() {
     assert!(Job::from_work(&v, &pol).is_err());
 }
 
-/// FINDING TD-2 (INFO): the miner cannot tell a legitimate below-dust slow-start block
-/// from a node that simply offers free work: any template with an empty coinbase and a
-/// consistent `tx_root` is mined. (Amounts were never checked by the miner either: a node
-/// can already offer a sub-dust payout to `--address`.) Pinned so a future "expect a
-/// non-empty coinbase beyond the slow start" check shows up as a deliberate change.
+/// TD-2: the miner accepts an honest empty coinbase only when the official subsidy
+/// at `height` is below the dust floor (testnet slow-start blocks 1–3). A consistent
+/// empty template at a height that should pay is BadWork. Non-empty output amounts
+/// are still not checked against the schedule (a sub-dust payout to `--address`
+/// remains accepted by the miner; consensus would refuse the block).
 #[test]
-fn finding_miner_mines_an_empty_coinbase_at_any_height() {
+fn finding_miner_refuses_empty_coinbase_when_subsidy_meets_dust() {
     let who = pay(7);
-    let mut r = rig(flat(DUST - 1), &[]);
+    let mut r = rig(ChainParams::testnet(), &[]);
     let t = r.template(who);
     assert!(t.block.coinbase.is_empty());
-    let mut v = work_json(&r, &t, &[]);
-    // Same header at a much later height cannot be forged without re-hashing; but the
-    // wire has no field the miner checks "is this height below the slow start?" against.
-    v["height"] = json!(t.block.header.height); // unchanged: documents the absence of a rule
+    assert_eq!(t.block.header.height, 1);
     let pol = policy(r.c.params(), who, r.c.genesis_id());
-    assert!(Job::from_work(&v, &pol).is_ok());
-    // A sub-dust *paying* output is accepted by the miner too (consensus would refuse it).
+    Job::from_work(&work_json(&r, &t, &[]), &pol).expect("testnet height 1 empty accepted");
+
+    // A consistent empty template at height 4 (first testnet subsidy ≥ dust).
+    let p = ChainParams::testnet();
+    assert!(bbc_consensus::block_reward(&p, 4) >= DUST);
+    let header = t.block.header.clone();
+    let header = bbc_types::BlockHeader {
+        height: 4,
+        ..header
+    };
+    let w = Work::build(
+        &p,
+        &r.c.genesis_id(),
+        &bbc_types::Hash32([5; 32]),
+        header,
+        &[],
+        &[],
+    );
+    let v = serde_json::to_value(&w).unwrap();
+    let e = Job::from_work(&v, &pol).expect_err("height 4 empty must be refused");
+    assert!(
+        matches!(e, MinerError::BadWork(ref m) if m.contains("dust floor")),
+        "{e:?}"
+    );
+
+    // A sub-dust *paying* output is still accepted by the miner (amounts of
+    // non-empty outputs are not checked).
     let dust1 = [out(who, 1)];
     let w = work_json(&r, &t, &dust1);
     assert!(
         Job::from_work(&w, &pol).is_ok(),
-        "miner does not check amounts"
+        "miner does not check non-empty amounts"
     );
 }
 
