@@ -74,6 +74,79 @@ pub struct BlockInfo {
     pub gas_used: u64,
     /// Transaction ids (hex).
     pub tx_ids: Vec<String>,
+    /// Every header field (enough to recompute the block id and re-check the PoW).
+    /// `None` only on backends without real headers (the mock).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<HeaderInfo>,
+    /// Coinbase payouts and the fee totals they are checked against (`None` for genesis
+    /// and on the mock).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coinbase: Option<CoinbaseInfo>,
+}
+
+/// A full block header. `id = tagged_hash("BBC/v1/header", raw)`; the PoW pre-image is
+/// `pow_preimage = tagged_hash("BBC/v1/pow-header", raw without nonce and mix_hash)`
+/// (docs/ENCODING.md). Chain-sourced: verify, don't trust.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeaderInfo {
+    /// Header format version.
+    pub version: u32,
+    /// Chain id.
+    pub chain_id: u32,
+    /// Height.
+    pub height: u64,
+    /// Parent id (hex).
+    pub prev_id: String,
+    /// Unix seconds.
+    pub timestamp: u64,
+    /// `merkle_root([coinbase_id, wtxid...])` (hex).
+    pub tx_root: String,
+    /// Post-state root (hex).
+    pub state_root: String,
+    /// Receipts root (hex).
+    pub receipts_root: String,
+    /// PoW target (hex, big-endian 32 bytes): valid iff `pow_value <= target`.
+    pub target: String,
+    /// Base fee per gas (decimal string).
+    pub base_fee: String,
+    /// Gas used.
+    pub gas_used: u64,
+    /// Gas limit.
+    pub gas_limit: u64,
+    /// PoW nonce.
+    pub nonce: u64,
+    /// PoW mix digest (hex).
+    pub mix_hash: String,
+    /// PoW pre-image hash (hex), what the miner hashed with `nonce`.
+    pub pow_preimage: String,
+    /// Canonical header bytes (hex); the block id is the tagged hash of these.
+    pub raw: String,
+}
+
+/// Coinbase of a block. Consensus (`settle_coinbase`) checks
+/// `paid <= subsidy + pool_release + tips` and claims in the order tips, then the pool
+/// release, then new subsidy. `pool_release` depends on the parent's pool balance, which
+/// the node does not keep per block, so the release/subsidy split of
+/// `paid_from_pool_and_subsidy` is not served.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CoinbaseInfo {
+    /// Payout outputs in block order (address, decimal base units).
+    pub outputs: Vec<WorkOutput>,
+    /// Sum of the outputs.
+    pub paid: String,
+    /// Block subsidy this height is entitled to (`block_reward(height)`).
+    pub subsidy: String,
+    /// Sum of the block's tx tips (claimable only by this coinbase; unclaimed go to the
+    /// vault).
+    pub tips: String,
+    /// Part of `paid` that claimed tips (`min(paid, tips)`).
+    pub tips_paid: String,
+    /// The rest of `paid`: pool release first, then new subsidy.
+    pub paid_from_pool_and_subsidy: String,
+    /// Miner half of the block's base fees, credited to the miner pool.
+    pub base_fee_to_miner_pool: String,
+    /// Vault half of the block's base fees.
+    pub base_fee_to_vault: String,
 }
 
 /// Transaction lookup.
@@ -318,6 +391,8 @@ pub struct ReceiptInfo {
     /// stored copy failed the receipts-root check); `events` is then empty and is **not**
     /// evidence that none were emitted.
     pub events_available: bool,
+    /// Address of the contract a successful deploy created (bech32m), else `null`.
+    pub contract_address: Option<String>,
 }
 
 /// Account record.

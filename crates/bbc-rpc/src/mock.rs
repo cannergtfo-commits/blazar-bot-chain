@@ -149,6 +149,8 @@ impl MockBackend {
             base_fee: params.min_base_fee.to_string(),
             gas_used: 0,
             tx_ids: Vec::new(),
+            header: None,
+            coinbase: None,
         };
         let vm = WasmiVm::new(VmLimits::default())?;
         // Real genesis records (miner pool, vault); no allocations (test setup uses `fund`).
@@ -286,6 +288,7 @@ impl MockBackend {
                         .map(|(i, e)| EventInfo::from_event(i, e, self.params.network))
                         .collect(),
                     events_available: true,
+                    contract_address: r.contract_address.map(|a| a.encode(self.params.network)),
                 };
                 block_logs.push((txid, r.events));
                 g.included.insert(
@@ -312,6 +315,8 @@ impl MockBackend {
             base_fee: env.base_fee.to_string(),
             gas_used,
             tx_ids,
+            header: None,
+            coinbase: None,
         };
         g.head = Head {
             height: env.height,

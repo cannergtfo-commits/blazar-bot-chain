@@ -185,6 +185,19 @@ overturn any of these before launch.
   to the simulation inside `bbc_estimateFee` (its `storage_deposit_needed` is then "0",
   as for any failed simulation). Admission and block building are unaffected.
 
+### W3-14 RPC for indexers and wallets: full headers, coinbase, contract_address, transfer gas
+* Not consensus. `bbc_getBlock` adds `header` (every field, `pow_preimage`, canonical
+  `raw`; `id = tagged_hash("BBC/v1/header", raw)`) and `coinbase` (outputs, `paid`,
+  `subsidy`, `tips`, `tips_paid`, `paid_from_pool_and_subsidy`, base-fee halves).
+  Conservative: the pool-release vs new-subsidy split is **not** served, because it needs
+  the parent's miner-pool balance, which the node keeps only for the tip; nothing new is
+  stored. Genesis has `header` and no `coinbase`.
+* `bbc_getReceipt` adds `contract_address` (deploys; else `null`).
+* `bbc_estimateFee` always adds `transfer_gas_first_spend` / `transfer_gas`, the exact
+  intrinsic gas of an ML-DSA-65 transfer with / without the public key in the witness
+  (177,848 / 106,552 with today's constants). There was no 150,000 default in this repo;
+  `gas_limit` stays caller-supplied.
+
 ### W3-11 bbc_call gas cap (review W3-C)
 * `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,
   below the block gas limit that the API allows. The call still runs under the chain lock

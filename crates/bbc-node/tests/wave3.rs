@@ -580,3 +580,133 @@ async fn simulate_gas_is_capped_by_config() {
     assert_eq!(r["error"]["detail"]["rpc_simulate_gas_cap"], 1_000_000);
     assert_eq!(r["gas_used"], 0);
 }
+
+/// Wallet/indexer asks: `bbc_estimateFee` serves the exact gas of a first-spend transfer
+/// (public key in the witness), and a tx signed with exactly that limit simulates OK;
+/// one less is refused (`GasLimitTooLow`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn estimate_covers_a_first_spend_transfer() {
+    let n = node(67);
+    mine(&n, 3, 1).await;
+    let a = api(&n);
+    let est = call(&a, "bbc_estimateFee", json!({}))["result"].clone();
+    let first = est["transfer_gas_first_spend"].as_u64().unwrap();
+    let later = est["transfer_gas"].as_u64().unwrap();
+    assert!(first > 150_000 && first < 400_000, "{est}");
+    assert!(first - later >= 40_000 + 16 * 1952, "{est}");
+    // user(1) is funded at genesis in `cfg` and has never spent.
+    let with_gas = |g: u64| {
+        let mut t = transfer(&n, &user(1), 0, user(2).addr, 1);
+        t.body.gas_limit = g;
+        let (p, gid) = {
+            let c = n.chain.lock().unwrap();
+            (c.params().clone(), c.genesis_id())
+        };
+        let _ = p;
+        t.witness.signature = user(1)
+            .kp
+            .sign_deterministic(
+                t.body.signing_message(&gid).as_bytes(),
+                bbc_crypto::sig::contexts::TX,
+            )
+            .unwrap();
+        t
+    };
+    let sim = |t: &bbc_types::SignedTx| {
+        call(
+            &a,
+            "bbc_simulate",
+            json!([hex::encode(
+                bbc_types::encode::Canonical::to_canonical_bytes(t)
+            )]),
+        )["result"]
+            .clone()
+    };
+    let ok = sim(&with_gas(first));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["gas_used"].as_u64().unwrap(), first, "{ok}");
+    let low = sim(&with_gas(first - 1));
+    assert_eq!(low["error"]["reason"], "GasLimitTooLow", "{low}");
+}
+
+/// Indexer asks: `bbc_getBlock` serves every header field (the block id and PoW
+/// pre-image recompute from them) plus the coinbase with its fee totals, and
+/// `bbc_getReceipt` serves `contract_address` for a deploy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_serves_full_header_and_coinbase_and_receipt_serves_contract_address() {
+    use bbc_crypto::hash::{tagged_hash, tags};
+    let n = node(68);
+    let (contract, ids) = token_chain(&n, 1).await;
+    let a = api(&n);
+    let net = Network::Regtest;
+    let params = n.chain.lock().unwrap().params().clone();
+    for h in 1..=2u64 {
+        let b = call(&a, "bbc_getBlock", json!([h]))["result"].clone();
+        let hd = &b["header"];
+        let raw = hex::decode(hd["raw"].as_str().unwrap()).unwrap();
+        assert_eq!(tagged_hash(tags::HEADER, &[&raw]).to_hex(), b["id"], "{b}");
+        // pre-image = raw without nonce (8) and mix_hash (32)
+        let pre = &raw[..raw.len() - 40];
+        assert_eq!(
+            tagged_hash(tags::POW_HEADER, &[pre]).to_hex(),
+            hd["pow_preimage"]
+        );
+        let dec =
+            <bbc_types::BlockHeader as bbc_types::encode::Canonical>::from_canonical_bytes(&raw)
+                .unwrap();
+        assert_eq!(hd["nonce"], dec.nonce);
+        assert_eq!(hd["mix_hash"], dec.mix_hash.to_hex());
+        assert_eq!(hd["prev_id"], dec.prev_id.to_hex());
+        assert_eq!(hd["tx_root"], dec.tx_root.to_hex());
+        assert_eq!(hd["state_root"], dec.state_root.to_hex());
+        assert_eq!(hd["receipts_root"], dec.receipts_root.to_hex());
+        assert_eq!(hd["target"], hex::encode(dec.target.to_be_bytes::<32>()));
+        assert_eq!(hd["gas_limit"], dec.gas_limit);
+        assert_eq!(hd["version"], dec.version);
+        assert_eq!(hd["chain_id"], dec.chain_id);
+        assert_eq!(hd["timestamp"], dec.timestamp);
+        assert_eq!(hd["base_fee"], dec.base_fee.to_string());
+        let cb = &b["coinbase"];
+        let outs = cb["outputs"].as_array().unwrap();
+        assert!(!outs.is_empty(), "{cb}");
+        assert_eq!(outs[0]["address"], payout(1).encode(net));
+        let paid: u128 = outs
+            .iter()
+            .map(|o| o["amount"].as_str().unwrap().parse::<u128>().unwrap())
+            .sum();
+        assert_eq!(cb["paid"], paid.to_string());
+        assert_eq!(
+            cb["subsidy"],
+            bbc_consensus::emission::block_reward(&params, h).to_string()
+        );
+        let tips: u128 = cb["tips"].as_str().unwrap().parse().unwrap();
+        assert!(tips > 0, "a tx paid a tip: {cb}");
+        assert_eq!(
+            cb["tips_paid"],
+            tips.to_string(),
+            "the miner claims all tips"
+        );
+        let rest: u128 = cb["paid_from_pool_and_subsidy"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(rest + tips, paid);
+        assert!(cb["base_fee_to_miner_pool"].as_str().is_some());
+    }
+    // Genesis: header (no coinbase).
+    let g = call(&a, "bbc_getBlock", json!([0]))["result"].clone();
+    let raw = hex::decode(g["header"]["raw"].as_str().unwrap()).unwrap();
+    assert_eq!(tagged_hash(tags::HEADER, &[&raw]).to_hex(), g["id"]);
+    assert!(g.get("coinbase").is_none(), "{g}");
+    // Receipts: contract_address on the deploy only.
+    let b1 = call(&a, "bbc_getBlock", json!([1]))["result"].clone();
+    let deploy = b1["tx_ids"][0].as_str().unwrap().to_string();
+    let rc = call(&a, "bbc_getReceipt", json!([deploy]))["result"].clone();
+    assert_eq!(rc["contract_address"], contract.encode(net), "{rc}");
+    let rc = call(&a, "bbc_getReceipt", json!([ids[0].to_hex()]))["result"].clone();
+    assert!(rc["contract_address"].is_null(), "{rc}");
+    // Events end to end: the transfer's receipt carries the token's Transfer event.
+    assert_eq!(rc["events_available"], true);
+    assert_eq!(rc["events"][0]["contract"], contract.encode(net), "{rc}");
+}

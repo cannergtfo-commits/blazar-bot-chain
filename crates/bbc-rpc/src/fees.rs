@@ -148,6 +148,12 @@ pub struct FeeEstimate {
     pub storage_deposit_needed: Option<String>,
     /// See [`fee_split_live`]: while `false` the split fields are a preview.
     pub fee_split_live: bool,
+    /// Exact gas of a plain ML-DSA-65 transfer that carries the public key (the
+    /// account's first spend): 21,000 + 16/byte (≈5.4 kB) + 30,000 signature + 40,000 key
+    /// storage. Use at least this as `gas_limit` for a first spend.
+    pub transfer_gas_first_spend: u64,
+    /// Exact gas of a plain ML-DSA-65 transfer from an account whose key is on chain.
+    pub transfer_gas: u64,
 }
 
 /// Compute the estimate.
@@ -183,7 +189,41 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         storage_deposit_per_byte: bbc_runtime::deposit::PER_BYTE.to_string(),
         storage_deposit_needed: None,
         fee_split_live: fee_split_live(params.network),
+        transfer_gas_first_spend: transfer_gas(params, true),
+        transfer_gas: transfer_gas(params, false),
     }
+}
+
+/// Intrinsic gas (= total gas: a plain transfer executes no metered code) of an ML-DSA-65
+/// `Transfer`, with or without the public key in the witness. Every field is fixed-width,
+/// so the size does not depend on the values.
+pub fn transfer_gas(params: &ChainParams, with_key: bool) -> u64 {
+    use bbc_crypto::sig::{ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN, SigScheme};
+    use bbc_types::encode::Canonical;
+    use bbc_types::{Action, Address, Amount, SignedTx, TxBody, Witness};
+    let tx = SignedTx {
+        body: TxBody {
+            chain_id: params.chain_id,
+            sender: Address([0; 32]),
+            nonce: 0,
+            valid_until: 0,
+            gas_limit: 0,
+            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0,
+            action: Action::Transfer {
+                to: Address([0; 32]),
+                amount: Amount(0),
+            },
+            max_storage_deposit: 0,
+        },
+        witness: Witness {
+            scheme: SigScheme::MlDsa65.id(),
+            public_key: with_key.then(|| vec![0; ML_DSA_65_PK_LEN]),
+            signature: vec![0; ML_DSA_65_SIG_LEN],
+        },
+    };
+    let len = tx.to_canonical_bytes().len();
+    bbc_runtime::intrinsic_gas(&tx, len).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
