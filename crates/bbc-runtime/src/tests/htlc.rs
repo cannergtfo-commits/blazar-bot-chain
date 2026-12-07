@@ -369,3 +369,16 @@ fn htlc_native_token_leg_and_freezable_tokens_refused() {
     assert_eq!(native::tokens::balance(&s, &plain, &b.addr).unwrap(), 300);
     assert_eq!(native::tokens::balance(&s, &plain, &c).unwrap(), 0);
 }
+
+/// Review HT-a: the fixture's BBC code hash is pinned (docs/ATOMIC-SWAPS.md "Contract
+/// identity"). A rebuilt or different wasm changes it, and with it every contract address
+/// derived from it, so integrators' pins and the doc must change together.
+#[test]
+fn htlc_fixture_code_hash_is_pinned() {
+    let info = bbc_vm::validate(HTLC, &bbc_vm::VmLimits::default()).unwrap();
+    assert_eq!(HTLC.len(), 28_081);
+    assert_eq!(
+        info.code_hash.to_hex(),
+        "6507177f382e1c469c1c6004f23e258621f63736d577801440c8dfd4ca6b1b7e"
+    );
+}

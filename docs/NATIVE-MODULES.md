@@ -102,6 +102,9 @@ details (scopes, caps, what is never in scope, failure semantics) are in the
 * Session keys (module 6): native token and item methods also need `Recipient` scopes for
   every counterparty, a `TokenCap` per token (MINT counts too) and an `ItemCap` per item
   collection (DECISIONS W3-9a, W3-12).
+* Caps are fixed windows (`height / period_blocks`): a session can spend **up to 2× a cap
+  across two adjacent blocks** straddling a boundary (the BBC cap, `TokenCap` and
+  `ItemCap` alike; review W3R3-e). Size caps for double, or pick a long period.
 * REVOKE kills a session key, **not what it did**: offers, approvals and locks made
   through it stay live. Cancel them with account-signed CANCEL_OFFER / APPROVE 0 /
   UNLOCK (review R2-3).

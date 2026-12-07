@@ -163,6 +163,22 @@ fn backend_err(e: BackendError) -> RpcError {
     }
 }
 
+/// Rate-limit cost of one call (review W3R3-b). Normally the method's weight; a
+/// `bbc_estimateFee` that carries a `tx` runs the same dry run as `bbc_simulate`
+/// (chain lock, up to `rpc_simulate_gas_cap`), so it is charged what `bbc_simulate` is.
+pub fn call_cost(name: &str, params: &Value) -> Option<u32> {
+    let m = crate::method(name)?;
+    let has_tx = name == "bbc_estimateFee"
+        && Params::parse(m, params)
+            .ok()
+            .is_some_and(|p| p.get("tx").is_some());
+    if has_tx {
+        let sim = crate::method("bbc_simulate").map_or(m.cost, |s| s.cost);
+        return Some(m.cost.max(sim));
+    }
+    Some(m.cost)
+}
+
 /// Resolved parameters of one call.
 struct Params<'a> {
     method: &'static Method,
@@ -477,7 +493,13 @@ impl Api {
                 let mut est = fees::estimate(&b.params(), &b.head(), gas);
                 if let Some(tx) = tx {
                     let _slot = self.sim_slot()?;
-                    est.storage_deposit_needed = Some(b.simulate(&tx).storage_deposit_needed);
+                    let sim = b.simulate(&tx);
+                    // Review W3R3-c: a refused / invalid dry run has no deposit figure;
+                    // say so instead of reporting a misleading "0".
+                    match sim.error {
+                        Some(e) => est.storage_deposit_error = Some(e),
+                        None => est.storage_deposit_needed = Some(sim.storage_deposit_needed),
+                    }
                 }
                 to_json(&est)
             }

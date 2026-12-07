@@ -229,7 +229,7 @@ pub const METHODS: &[Method] = &[
                 "tx",
                 T::Hex,
                 false,
-                "Optional signed tx (hex): adds storage_deposit_needed (the max_storage_deposit to sign) from a dry run.",
+                "Optional signed tx (hex): adds storage_deposit_needed (the max_storage_deposit to sign) from a dry run, or storage_deposit_error when the dry run is refused/invalid. Costs as much as bbc_simulate (10 rate tokens).",
             ),
         ],
         cost: 1,

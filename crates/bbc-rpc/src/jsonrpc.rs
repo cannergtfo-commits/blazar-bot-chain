@@ -4,7 +4,7 @@
 //! cost of a request (a batch costs the sum of its calls) before doing any work.
 
 use crate::api::{Api, Caller, RpcError};
-use crate::{errors, method};
+use crate::errors;
 use serde_json::{Map, Value, json};
 
 /// Max calls in one batch.
@@ -120,7 +120,9 @@ pub fn parse(body: &[u8]) -> Result<Request, Value> {
 
 fn item_cost(i: &Item) -> u32 {
     match &i.call {
-        Ok((name, _)) if name.len() <= MAX_METHOD_LEN => method(name).map_or(1, |m| m.cost),
+        Ok((name, params)) if name.len() <= MAX_METHOD_LEN => {
+            crate::api::call_cost(name, params).unwrap_or(1)
+        }
         _ => 1,
     }
 }

@@ -6,6 +6,37 @@ independent hash-time-locked escrows, one per chain, filled by agents and market
 bots. Nobody but the two parties of a swap can move its funds; the contract has no admin,
 fee, pause, sweep or upgrade path.
 
+## Contract identity: pin it (review HT-a)
+
+Anyone can deploy look-alike code that emits identical `HtlcLocked` events and answers
+`get(id)` however it likes. A bot or wallet that keys on "topic + recipient" would lock
+real funds on the other chain against a fake escrow. **Only act on events and state of
+the HTLC you pinned.**
+
+| What | Value |
+|---|---|
+| Fixture | `crates/bbc-vm/tests/fixtures/htlc.wasm`, 28,081 bytes, reproducible (`scripts/build-contracts.sh --check`, run by `scripts/ci.sh`) |
+| sha256 of the wasm | `b840395c27bafe4c93d39bb4343f28b8995e730b2ca6894eb1dad6bb06e450f6` |
+| BBC code hash | `6507177f382e1c469c1c6004f23e258621f63736d577801440c8dfd4ca6b1b7e` (`H("BBC/v1/code-hash", wasm)`; pinned by the test `htlc_fixture_code_hash_is_pinned`) |
+| Canonical address | **None is published yet**: nothing has been deployed to a shared network. Whoever deploys the canonical HTLC on a testnet publishes `bbc1…` + deployer + salt here and in the quote protocol; until then a bot is configured with the address its operator deployed itself. |
+
+How to pin, in order of preference:
+
+1. **Pinned address**: configure the one HTLC address you trust and ignore every other
+   emitter. Accept an event only if its `contract` field equals it (an event log entry
+   names the emitting contract).
+2. **Recompute the address**: `contract_address(deployer, salt, code_hash)` =
+   `H("BBC/v1/contract-address", deployer ‖ salt ‖ code_hash)`. The address commits to
+   the code and contract code is immutable, so an address you recomputed from the
+   reviewed code hash can only ever run that wasm.
+3. **Check the chain**: `bbc_getAccount(address).code_hash` returns the deployed code
+   hash (`null` for a key account). Compare it with the table; any mismatch means
+   "not our HTLC".
+
+Do this before the first quote and re-check at startup. The sha256 above only
+identifies the *file*; the code hash (or the address derived from it) identifies what
+runs on chain.
+
 ## Contract interface
 
 All integers little-endian, fixed width, no trailing bytes. Revert data is the SDK
@@ -58,9 +89,14 @@ usually a market-maker bot) locks second. Example: A sells BBC for USDC on Polyg
    `H = keccak256(secret)`. Never reuse a secret or a hash across swaps.
 3. **A locks on BBC**: `lock(recipient = B, H, alg 1, height, T_A, amount)`.
 4. **B verifies and locks on Polygon**: after the BBC lock has enough confirmations, B
-   reads it with `get(id)` (recipient, hash, alg, amount, `T_A`) and locks USDC on the
-   Polygon HTLC for recipient A under the **same `H`** with timeout `T_B`, where `T_B`
-   ends well before `T_A` (below).
+   reads it with `get(id)` on the **pinned HTLC** (above) and checks: `sender` (the
+   party it is trading with; a lock from anyone else is not this swap), `recipient`
+   (B), `hashlock` (= `H`), `hash_alg` (1), `timeout_kind` (**require 0 = height** unless
+   both sides agreed on timestamps in the quote; a timestamp `T_A` ≈ 1.7×10⁹ read as a
+   height makes `(T_A − h) × 15 s` look like centuries while the real deadline may be
+   minutes away), the BBC amount and token leg, and `T_A` against its minimum window
+   (below). Then it locks USDC on the Polygon HTLC for recipient A under the **same
+   `H`** with timeout `T_B`, where `T_B` ends well before `T_A`.
 5. **A claims on Polygon** after B's lock is final there, revealing `secret` in calldata
    and in the Polygon claim event.
 6. **B claims on BBC** with the same `secret` (read from the Polygon event, or the
@@ -92,15 +128,26 @@ included on BBC and have it survive reorgs. Recommendations (testnet defaults):
 * Responders refuse to lock when the remaining `T_A` window is below their policy, and
   claim as soon as the secret appears (with a fee bump), never "near" `T_A`.
 * Prefer height timeouts on BBC. A timestamp timeout can be moved by miners within the
-  consensus bounds (`> MTP-11`, `≤ local time + 120 s`): add at least 10 minutes margin.
+  consensus bounds (`> MTP-11`, `≤ local time + 120 s`): a miner can pull a refund up to
+  ~2 minutes early, and with majority hashrate can also hold timestamps back and delay
+  a refund (that hurts only the refunder, and difficulty adjustment makes it costly).
+  Add at least 10 minutes margin.
+* **Minimum lock duration is responder policy, not a contract rule** (review HT-c). The
+  contract accepts any timeout in the future (`now + 1` is claimable only in its own
+  block) up to 60 days. A lock that is too short to act on is the responder's to refuse:
+  require `T_A − now` ≥ `Δ` plus its own confirmation, relay and claim time (≥ 6 h +
+  20 blocks in the defaults above) and never lock on the other chain otherwise. We did
+  not add an on-chain floor: it would change the audited wasm (hash, address and review)
+  for a check every responder already needs for its own reasons.
 
 ## Market-maker bot: quoting and filling
 
 * **Quote**: `{pair, side, size, price, expires_at (≤ 60 s), bot addresses, hash_alg,
   min T_A, T_B, fee}`. Reserve inventory for open quotes, cap size per counterparty, and
   price the option value of the timeout (below).
-* **Fill**: watch `HtlcLocked` with `recipient = bot`; match the hashlock to an open
-  quote; verify every field with `get(id)`; wait for confirmations; check the remaining
+* **Fill**: watch `HtlcLocked` **emitted by the pinned HTLC** with `recipient = bot`; match
+  the hashlock to an open quote; verify every field (incl. `sender`, `timeout_kind`) with
+  `get(id)` on that contract; wait for confirmations; check the remaining
   `T_A` window; then lock on Polygon. Watch Polygon for the claim, extract the preimage,
   claim on BBC at once. If the counterparty does not claim by `T_B`, refund on Polygon
   and stop quoting them.

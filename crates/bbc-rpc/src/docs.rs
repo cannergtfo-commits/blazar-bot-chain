@@ -213,7 +213,7 @@ pub fn agent_md() -> String {
     let _ = writeln!(s, "## Send a transaction safely\n");
     let _ = writeln!(
         s,
-        "1. `bbc_getAccount` for `next_nonce`; `bbc_estimateFee` for `max_fee`/`tip` (deterministic for a given head). For a plain transfer use `transfer_gas_first_spend` as `gas_limit` on the account's first spend (the witness carries the 1952-byte ML-DSA-65 key: 177,848 gas today vs 106,552 without it) and `transfer_gas` afterwards; for anything else, `bbc_simulate` and add headroom."
+        "1. `bbc_getAccount` for `next_nonce`; `bbc_estimateFee` for `max_fee`/`tip` (deterministic for a given head). For a plain transfer use `transfer_gas_first_spend` as `gas_limit` on the account's first spend (the witness carries the 1952-byte ML-DSA-65 key: 177,848 gas today vs 106,552 without it) and `transfer_gas` afterwards; for anything else, `bbc_simulate` and add headroom. Passing `tx` to `bbc_estimateFee` runs a dry run (rate-limit weight of `bbc_simulate`, 10); if that is refused or invalid, the response has `storage_deposit_error` and no `storage_deposit_needed`."
     );
     let _ = writeln!(
         s,

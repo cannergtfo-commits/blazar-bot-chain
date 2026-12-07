@@ -299,6 +299,7 @@ impl StateBackend for NodeBackend {
             storage_deposit: a.storage_deposit.0.to_string(),
             locked: locked.to_string(),
             spendable: a.balance.0.saturating_sub(locked).to_string(),
+            code_hash: a.code_hash.as_ref().map(|h| h.to_hex()),
         }
     }
 

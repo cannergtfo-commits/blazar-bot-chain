@@ -12,7 +12,7 @@
 //! The canonical JSON field is `base_fee_to_miner_pool`. `base_fee_to_miner` is kept as a
 //! deprecated serialized alias (same value, one release; R-FM-L1).
 
-use crate::backend::Head;
+use crate::backend::{Head, Rejection};
 use bbc_consensus::fees::next_base_fee;
 use bbc_types::Network;
 use bbc_types::params::ChainParams;
@@ -146,6 +146,12 @@ pub struct FeeEstimate {
     /// i.e. the `max_storage_deposit` to sign (T3). From a dry run on head state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_deposit_needed: Option<String>,
+    /// When a `tx` was given but its dry run was refused or failed validation (for
+    /// example `GasAboveSimulateCap`, see `rpc_simulate_gas_cap`): the typed reason, and
+    /// `storage_deposit_needed` is then **absent** (never a misleading `"0"`; review
+    /// W3R3-c). Don't sign a `max_storage_deposit` from an estimate that carries this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_deposit_error: Option<Rejection>,
     /// See [`fee_split_live`]: while `false` the split fields are a preview.
     pub fee_split_live: bool,
     /// Exact gas of a plain ML-DSA-65 transfer that carries the public key (the
@@ -188,6 +194,7 @@ pub fn estimate(params: &ChainParams, head: &Head, gas_limit: Option<u64>) -> Fe
         tip_to_miner: split.as_ref().map(|s| s.2.clone()),
         storage_deposit_per_byte: bbc_runtime::deposit::PER_BYTE.to_string(),
         storage_deposit_needed: None,
+        storage_deposit_error: None,
         fee_split_live: fee_split_live(params.network),
         transfer_gas_first_spend: transfer_gas(params, true),
         transfer_gas: transfer_gas(params, false),

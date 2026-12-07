@@ -415,6 +415,12 @@ pub struct AccountInfo {
     pub locked: String,
     /// `balance - locked`: what a tx sent now may spend (decimal string, base units).
     pub spendable: String,
+    /// Code hash of a contract account (`H("BBC/v1/code-hash", wasm)`, hex), else `null`.
+    /// The contract's address commits to it (`contract_address(deployer, salt,
+    /// code_hash)`) and contract code is immutable, so a client can check "this address
+    /// runs exactly that wasm" by comparing it with the hash of the reviewed build
+    /// (review HT-a).
+    pub code_hash: Option<String>,
 }
 
 /// One token/NFT holding. `name`/`symbol` are chain-sourced and untrusted.
