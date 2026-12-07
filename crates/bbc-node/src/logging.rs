@@ -189,7 +189,29 @@ enum Val {
     F(f64),
 }
 
-/// Cap and de-fang a string (control characters escaped, length bounded).
+/// Characters that can reorder or hide text, or render as a line break, in a terminal or
+/// log viewer without being Unicode `Cc` (N7): bidi controls and isolates, zero-width and
+/// invisible format characters, U+2028/U+2029 (raw in JSON), soft hyphen, BOM,
+/// interlinear annotation and tag characters.
+fn is_deceptive(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x00AD
+            | 0x061C
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Cap and de-fang a string (control, bidi, invisible and line-separator characters
+/// escaped as `\u{..}`, length bounded).
 fn clean(s: &str) -> String {
     let mut out = String::new();
     for (n, ch) in s.chars().enumerate() {
@@ -197,7 +219,7 @@ fn clean(s: &str) -> String {
             out.push('…');
             break;
         }
-        if ch.is_control() {
+        if ch.is_control() || is_deceptive(ch) {
             let _ = write!(out, "\\u{{{:x}}}", u32::from(ch));
         } else {
             out.push(ch);
@@ -593,5 +615,15 @@ mod tests {
         assert_eq!(b.allow_at(t), None);
         assert_eq!(b.allow_at(t), None);
         assert_eq!(b.allow_at(t + Duration::from_secs(1)), Some(2));
+    }
+
+    #[test]
+    fn clean_escapes_bidi_invisible_and_line_separators() {
+        let c = clean("a\u{202E}b\u{2028}c\u{2029}d\u{200B}e\u{FEFF}f\u{2066}g\u{E0041}h\u{1}i");
+        assert_eq!(
+            c,
+            "a\\u{202e}b\\u{2028}c\\u{2029}d\\u{200b}e\\u{feff}f\\u{2066}g\\u{e0041}h\\u{1}i"
+        );
+        assert_eq!(clean("héllo 世界 ✓"), "héllo 世界 ✓");
     }
 }

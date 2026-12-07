@@ -315,10 +315,57 @@ fn range<T: PartialOrd>(v: T, lo: T, hi: T, what: &'static str) -> Result<(), Co
     Ok(())
 }
 
+/// A TOML parse error without the source snippet the `toml` crate prints (N4: a typo on
+/// the `node_key_seed` line would otherwise echo the seed to stderr / the journal). Only
+/// the line, column and the parser's message are kept; the message is dropped when the
+/// offending line mentions `node_key_seed`, and any long hex run in it is redacted.
+fn parse_error(src: &str, e: &toml::de::Error) -> String {
+    let Some(span) = e.span() else {
+        return redact_hex(e.message());
+    };
+    let before = src.get(..span.start).unwrap_or(src);
+    let line_no = before.matches('\n').count().saturating_add(1);
+    let col = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |l| l.chars().count())
+        .saturating_add(1);
+    let line = src.lines().nth(line_no.saturating_sub(1)).unwrap_or("");
+    let span_text = src.get(span.clone()).unwrap_or("");
+    if line.contains("node_key_seed") || span_text.contains("node_key_seed") {
+        return format!("line {line_no}, column {col}: invalid node_key_seed line (value redacted)");
+    }
+    format!("line {line_no}, column {col}: {}", redact_hex(e.message()))
+}
+
+/// Replace every run of 16+ hex digits with `<redacted>`.
+fn redact_hex(m: &str) -> String {
+    let mut out = String::with_capacity(m.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() >= 16 {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for ch in m.chars() {
+        if ch.is_ascii_hexdigit() {
+            run.push(ch);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 impl NodeConfig {
     /// Parse and validate TOML.
     pub fn from_toml(s: &str) -> Result<NodeConfig, ConfigError> {
-        let c: NodeConfig = toml::from_str(s).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let c: NodeConfig = toml::from_str(s).map_err(|e| ConfigError::Parse(parse_error(s, &e)))?;
         c.validate()?;
         Ok(c)
     }
@@ -540,5 +587,23 @@ mod tests {
         let d = format!("{c:?}");
         assert!(!d.contains(&seed) && !d.contains("abab"), "{d}");
         assert!(d.contains("<redacted>"));
+    }
+
+    #[test]
+    fn parse_error_never_echoes_the_seed() {
+        let seed = "ab".repeat(32);
+        for src in [
+            format!("node_key_seed = \"{seed}\nlisten = true\n"),
+            format!("listen = true\nnode_key_seed = {seed}\n"),
+            format!("node_key_seed = \"{seed}\"\nlisten = 5 5\n"),
+            format!("[limits]\nnode_key_seed = [\"{seed}\"]\n"),
+        ] {
+            let e = NodeConfig::from_toml(&src).unwrap_err();
+            let m = format!("{e} {e:?}");
+            assert!(!m.contains(&seed[..16]), "{m}");
+            assert!(m.contains("line "), "{m}");
+        }
+        let e = NodeConfig::from_toml("listen = maybe\n").unwrap_err();
+        assert!(format!("{e}").contains("line 1, column 10"), "{e}");
     }
 }
