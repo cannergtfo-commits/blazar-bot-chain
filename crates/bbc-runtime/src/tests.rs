@@ -2592,3 +2592,6 @@ fn zero_maturity_records_nothing() {
     let spend = tx(&m, 0, transfer(Address([9; 32]), 10u128.pow(18)), true);
     apply_block(&mut s, &p, &benv(2), &[], &[spend]).unwrap();
 }
+
+// HTLC atomic-swap contract on the real runtime (deposits, maturity, native tokens).
+mod htlc;
