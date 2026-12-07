@@ -98,7 +98,9 @@ pub fn node_id(scheme: SigScheme, pk: &[u8]) -> NodeId {
 
 /// Check the peer's hello against ours (cheap; before any signature work).
 pub fn check_hello(local: &Hello, remote: &Hello) -> Result<(), HandshakeError> {
-    if remote.version != PROTOCOL_VERSION {
+    // Both sides (symmetric: found by the p2p_handshake fuzz target; `local` is always
+    // our own hello in the node, so this was a spec gap, not a reachable bug).
+    if remote.version != PROTOCOL_VERSION || local.version != PROTOCOL_VERSION {
         return Err(HandshakeError::Version);
     }
     if remote.network != local.network {
@@ -281,6 +283,11 @@ mod tests {
         let mut r = hello(2);
         r.version = 2;
         assert_eq!(check_hello(&l, &r), Err(HandshakeError::Version));
+        // Symmetric (fuzz regression p2p_handshake crash-bcdeee15): a local hello with a
+        // foreign version is refused too, whichever side is "local".
+        let mut odd = hello(2);
+        odd.version = 2;
+        assert_eq!(check_hello(&odd, &l), Err(HandshakeError::Version));
         assert_eq!(
             check_hello(&l, &hello(1)),
             Err(HandshakeError::SelfConnection)
