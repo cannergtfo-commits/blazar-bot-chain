@@ -136,6 +136,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbc-gpu-ffi"
+version = "0.0.1"
+dependencies = [
+ "cudarc",
+ "libloading 0.9.1",
+ "opencl3",
+ "sha3",
+ "windows-sys",
+]
+
+[[package]]
 name = "bbc-mcp"
 version = "0.0.1"
 dependencies = [
@@ -178,11 +189,10 @@ name = "bbc-miner-gpu"
 version = "0.0.1"
 dependencies = [
  "bbc-crypto",
+ "bbc-gpu-ffi",
  "bbc-pow",
  "bbc-types",
- "cudarc",
  "keccak",
- "opencl3",
  "sha3",
 ]
 

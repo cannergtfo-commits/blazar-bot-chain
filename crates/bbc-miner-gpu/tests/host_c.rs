@@ -104,6 +104,7 @@ fn host_compiled_kernel_helpers_match_the_verifier() {
             prog_seed,
             &KernelConfig::default()
         )
+        .unwrap()
     );
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bbc-t6-host-c");
     std::fs::create_dir_all(&dir).unwrap();

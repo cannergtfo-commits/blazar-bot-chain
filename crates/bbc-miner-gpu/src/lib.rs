@@ -8,8 +8,10 @@
 //!   compiled locally; nothing is downloaded at runtime (SPEC §9.1).
 //! * [`emulate`]: a CPU interpreter for the generated per-period loop, so CI (which has no
 //!   GPU) proves the generated source computes the verifier's math.
-//! * GPU host code (`cuda`, `opencl` features, off by default) lands behind features; see
-//!   docs/MINING.md for the status of each backend.
+//! * [`host`]: the backend-neutral [`host::GpuMiner`] interface; the CUDA and OpenCL miners
+//!   (`cuda`, `opencl` features, off by default) are built on the primitives of
+//!   `bbc-gpu-ffi`, the only crate in the workspace allowed `unsafe` (R-T6-M1).
+//! * [`layout`]: OpenCL DAG split and launch sizing (no launch near the Windows TDR limit).
 //!
 //! Every candidate a GPU reports is re-verified on the CPU with `bbc-pow` before it is
 //! submitted, so a kernel bug can cost hashrate but never produces an invalid block.
@@ -21,5 +23,6 @@ mod cuda;
 pub mod emulate;
 pub mod host;
 pub mod kernel;
+pub mod layout;
 #[cfg(feature = "opencl")]
 mod opencl;

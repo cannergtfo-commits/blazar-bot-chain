@@ -9,6 +9,11 @@
 //! missing device into a failure (use that on the GPU box so a broken driver can't pass
 //! silently). Case count: `BBC_GPU_CASES` (default 10000); device: `BBC_GPU_DEVICE` (default 0). Needs ~3.5 GiB free VRAM.
 //!
+//! Test knobs: `BBC_GPU_TEST_DAG_MIB=N` runs on a chain config with an N MiB DAG (N >= 256) (fast on
+//! CPU OpenCL such as PoCL; the pinned BBC vectors are skipped since they need the real
+//! DAG). `BBC_OPENCL_MAX_ALLOC_MIB=M` lowers the OpenCL per-buffer cap so the DAG is split
+//! into more buffers; `BBC_OPENCL_ALLOW_CPU=1` admits CPU OpenCL devices.
+//!
 //! ```text
 //! BBC_REQUIRE_GPU=1 cargo test --release -p bbc-miner-gpu --features cuda \
 //!     --test kernel_vs_verifier -- --nocapture --test-threads=1
@@ -28,7 +33,7 @@ mod common;
 
 use bbc_miner_gpu::host::{self, GpuError, GpuMiner};
 use bbc_miner_gpu::kernel::Backend;
-use bbc_pow::progpow::{self, BBC};
+use bbc_pow::progpow::{self, BBC, ProgPowConfig};
 use common::*;
 
 fn require_gpu() -> bool {
@@ -48,6 +53,24 @@ fn device() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
+}
+
+/// The chain config under test: BBC, or BBC with a small DAG (`BBC_GPU_TEST_DAG_MIB`).
+fn config() -> (ProgPowConfig, bool) {
+    let Some(mib) = std::env::var("BBC_GPU_TEST_DAG_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return (BBC, true);
+    };
+    // bbc_pow::progpow::check_params floors: DAG >= 256 MiB, cache >= 1 MiB.
+    let bytes = mib.max(256) << 20;
+    let mut cfg = BBC;
+    cfg.params.dataset_bytes_init = bytes;
+    cfg.params.dataset_bytes_growth = bytes / 128;
+    cfg.params.cache_bytes_init = (bytes / 128).max(1 << 20);
+    cfg.params.cache_bytes_growth = 1 << 12;
+    (cfg, false)
 }
 
 /// Open device `BBC_GPU_DEVICE` of `backend`, or explain why the test is skipped.
@@ -70,8 +93,13 @@ fn open_or_skip(backend: Backend) -> Option<Box<dyn GpuMiner>> {
 }
 
 /// CPU-verify `(nonce, gpu mix, gpu final)` in parallel; returns mismatch descriptions.
-fn cpu_check(height: u64, header: &[u8; 32], got: &[(u64, [u8; 32], [u8; 32])]) -> Vec<String> {
-    let ctx = progpow::context_for(&BBC, height).unwrap();
+fn cpu_check(
+    cfg: &ProgPowConfig,
+    height: u64,
+    header: &[u8; 32],
+    got: &[(u64, [u8; 32], [u8; 32])],
+) -> Vec<String> {
+    let ctx = progpow::context_for(cfg, height).unwrap();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let chunk = got.len().div_ceil(threads).max(1);
     std::thread::scope(|s| {
@@ -107,8 +135,16 @@ fn run_backend(backend: Backend) {
         return;
     };
 
+    let (cfg, real) = config();
+    if !real {
+        eprintln!(
+            "{backend:?}: small-DAG mode ({} MiB), pinned vectors skipped",
+            cfg.params.dataset_bytes_init >> 20
+        );
+    }
+
     // 1. Pinned vectors.
-    for v in &BBC_VECTORS {
+    for v in BBC_VECTORS.iter().filter(|_| real) {
         gpu.prepare(&BBC, v.block).unwrap();
         let out = gpu.hash_debug(&h32(HEADER), &[v.nonce]).unwrap();
         assert_eq!(hex(&out[0].0), v.mix, "{backend:?} mix, block {}", v.block);
@@ -128,7 +164,7 @@ fn run_backend(backend: Backend) {
     let mut checked = 0usize;
     let mut bad = Vec::new();
     for &height in &BOUNDARY_HEIGHTS {
-        gpu.prepare(&BBC, height).unwrap();
+        gpu.prepare(&cfg, height).unwrap();
         for _ in 0..headers_per_height {
             let header = rng.bytes32();
             let nonces: Vec<u64> = (0..per_height.div_ceil(headers_per_height))
@@ -142,7 +178,7 @@ fn run_backend(backend: Backend) {
                 .map(|(n, (m, f))| (*n, m, f))
                 .collect();
             checked += got.len();
-            bad.extend(cpu_check(height, &header, &got));
+            bad.extend(cpu_check(&cfg, height, &header, &got));
         }
     }
     eprintln!(
@@ -159,7 +195,8 @@ fn run_backend(backend: Backend) {
     // 3. Search: every candidate under an easy target verifies on the CPU, and a
     //    full debug pass over the same range finds the same set (no missed shares).
     let height = 5u64;
-    gpu.prepare(&BBC, height).unwrap();
+    gpu.prepare(&cfg, height).unwrap();
+    assert!(gpu.hash_debug(&h32(HEADER), &[]).unwrap().is_empty());
     let header = rng.bytes32();
     let target_hi64 = u64::MAX >> 6; // ~1 in 64
     let start = rng.next();
@@ -175,7 +212,7 @@ fn run_backend(backend: Backend) {
         .map(|(n, _)| *n)
         .collect();
     expect.sort_unstable();
-    let ctx = progpow::context_for(&BBC, height).unwrap();
+    let ctx = progpow::context_for(&cfg, height).unwrap();
     for n in &found {
         let r = progpow::hash(&ctx, height, &header, *n);
         assert!(
@@ -183,14 +220,26 @@ fn run_backend(backend: Backend) {
             "bad candidate {n:#x}"
         );
     }
-    // The kernel reports at most max_results (4) per launch.
-    let cap = expect.len().min(4);
-    assert_eq!(
-        found.len(),
-        cap,
+    // The range is searched in several sized launches; each records at most
+    // max_results (4), so at least min(expect, 4) are found, all inside the range, no
+    // duplicates, and none the debug pass did not expect.
+    assert!(
+        found.len() >= expect.len().min(4),
         "{backend:?}: search found {found:x?}, debug expects {expect:x?}"
     );
-    assert!(found.iter().all(|n| expect.contains(n)));
+    assert!(
+        found.windows(2).all(|w| w[0] != w[1]),
+        "duplicate candidates"
+    );
+    assert!(
+        found.iter().all(|n| expect.contains(n)),
+        "{backend:?}: search found {found:x?}, debug expects {expect:x?}"
+    );
+    eprintln!(
+        "{backend:?}: search found {} of {} expected candidates",
+        found.len(),
+        expect.len()
+    );
 }
 
 #[test]

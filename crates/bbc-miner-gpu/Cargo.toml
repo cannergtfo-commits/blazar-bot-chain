@@ -10,42 +10,20 @@ publish.workspace = true
 [features]
 default = []
 # GPU host backends. OFF by default: CI and machines without a GPU build only the safe
-# kernel generator and its CPU-side checks. Both load the driver library at runtime
-# (no CUDA toolkit or OpenCL SDK is needed to build).
-cuda = ["dep:cudarc"]
-opencl = ["dep:opencl3"]
+# kernel generator and its CPU-side checks. All driver FFI lives in crates/bbc-gpu-ffi;
+# this crate is `unsafe_code = "forbid"` like every other crate.
+cuda = ["bbc-gpu-ffi/cuda"]
+opencl = ["bbc-gpu-ffi/opencl"]
 
 [dependencies]
+bbc-gpu-ffi = { path = "../bbc-gpu-ffi" }
 bbc-pow.workspace = true
 bbc-types.workspace = true
-# Driver API + NVRTC, loaded at runtime (no CUDA toolkit needed to build).
-cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
-# OpenCL loaded at runtime (`dynamic`): no OpenCL SDK needed to build.
-opencl3 = { version = "=0.12.4", optional = true, default-features = false, features = ["dynamic"] }
 
 [dev-dependencies]
 bbc-crypto.workspace = true
 sha3.workspace = true
 keccak.workspace = true
 
-# Own lint table: identical to [workspace.lints] except `unsafe_code = "deny"` (not
-# "forbid"), so the feature-gated `cuda` and `opencl` modules alone may opt in with
-# `#![allow(unsafe_code)]` for driver FFI. scripts/check-unsafe.sh enforces the parity and
-# the file allowlist; SECURITY.md has the rationale.
-[lints.rust]
-unsafe_code = "deny"
-missing_docs = "warn"
-unused_must_use = "deny"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-indexing_slicing = "deny"
-arithmetic_side_effects = "deny"
-cast_possible_truncation = "deny"
-cast_sign_loss = "deny"
-cast_possible_wrap = "deny"
-dbg_macro = "deny"
-todo = "warn"
-unimplemented = "warn"
+[lints]
+workspace = true

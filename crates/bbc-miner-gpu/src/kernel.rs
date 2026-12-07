@@ -6,40 +6,19 @@
 //! the way the ProgPoW reference miners do. The generator never invents ops: it only
 //! renders the verifier's program.
 
+use bbc_gpu_ffi::GpuError;
+use bbc_gpu_ffi::source::{Banner, Shape, assemble};
 use bbc_pow::progpow::{CACHE_WORDS, Op, ProgPowParams, Program, period_program};
 use core::fmt::Write as _;
 
-/// Shared kernel helpers (C99 / CUDA / OpenCL C 1.2).
-pub const COMMON_H: &str = include_str!("../kernels/progpow_common.h");
-/// CUDA kernel template.
-pub const CUDA_TEMPLATE: &str = include_str!("../kernels/progpow.cu.in");
-/// OpenCL kernel template.
-pub const OPENCL_TEMPLATE: &str = include_str!("../kernels/progpow.cl.in");
+pub use bbc_gpu_ffi::source::{
+    Backend, COMMON_H, CUDA_TEMPLATE, ENTRY_DAG, ENTRY_HASH_DEBUG, ENTRY_SEARCH, GROUP_MAX,
+    GROUP_MIN, KernelSource, LOOP_BEGIN, LOOP_END, MAX_DAG_PARTS, MAX_RESULTS_LIMIT,
+    OPENCL_TEMPLATE, clamp_group, clamp_max_results,
+};
 
-/// Marker lines around the generated loop (the CPU emulator parses between them).
-pub const LOOP_BEGIN: &str = "/* BEGIN PERIOD LOOP";
-/// End marker.
-pub const LOOP_END: &str = "/* END PERIOD LOOP */";
-
-/// Kernel entry points.
-pub const ENTRY_SEARCH: &str = "bbc_progpow_search";
-/// DAG generation entry point.
-pub const ENTRY_DAG: &str = "bbc_dag_generate";
-/// One-nonce-per-group debug entry (kernel-vs-verifier test).
-pub const ENTRY_HASH_DEBUG: &str = "bbc_progpow_hash_debug";
-
-/// Which compiler the source is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Backend {
-    /// CUDA C++ compiled with NVRTC.
-    Cuda,
-    /// OpenCL C 1.2.
-    OpenCl,
-    /// Host C99 (CPU-side tests only; no kernels, just the helpers and the loop).
-    HostC,
-}
-
-/// Launch-shape knobs baked into the source.
+/// Launch-shape knobs baked into the source. Out-of-range values are clamped (R-T6-L1):
+/// `opencl_group` to a multiple of 16 in `16..=1024`, `max_results` to `1..=64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelConfig {
     /// Max candidates one search launch records (extra ones are counted, not stored).
@@ -57,45 +36,16 @@ impl Default for KernelConfig {
     }
 }
 
-const PRELUDE_CUDA: &str = "\
-#define PP_FN __device__ __forceinline__
-#define PP_U64 unsigned long long
-#define PP_U64C(x) x##ULL
-#define PP_CONST __constant__
-#define PP_GLOBAL
-#define PP_CDAG
-#define PP_CLZ(x) __clz(x)
-#define PP_POPC(x) __popc(x)
-#define PP_MULHI(a, b) __umulhi((a), (b))
-#define PP_UNROLL _Pragma(\"unroll\")
-";
-
-const PRELUDE_OPENCL: &str = "\
-#define PP_FN
-#define PP_U64 ulong
-#define PP_U64C(x) x##UL
-#define PP_CONST __constant
-#define PP_GLOBAL __global
-#define PP_CDAG __local
-#define PP_CLZ(x) clz(x)
-#define PP_POPC(x) popcount(x)
-#define PP_MULHI(a, b) mul_hi((a), (b))
-#define PP_UNROLL
-";
-
-const PRELUDE_HOST: &str = "\
-#include <stdint.h>
-#define PP_FN static inline
-#define PP_U64 unsigned long long
-#define PP_U64C(x) x##ULL
-#define PP_CONST static const
-#define PP_GLOBAL
-#define PP_CDAG
-#define PP_CLZ(x) __builtin_clz(x)
-#define PP_POPC(x) __builtin_popcount(x)
-#define PP_MULHI(a, b) ((unsigned int)(((unsigned long long)(a) * (unsigned long long)(b)) >> 32))
-#define PP_UNROLL
-";
+impl KernelConfig {
+    /// The OpenCL work-group size actually used (clamped; never 0).
+    pub fn group(&self) -> u32 {
+        clamp_group(self.opencl_group)
+    }
+    /// The results capacity actually used (clamped to `1..=64`).
+    pub fn max_results(&self) -> u32 {
+        clamp_max_results(self.max_results)
+    }
+}
 
 /// Program seed (period number) of `height`: `height / period_length`.
 pub fn prog_seed_of(params: &ProgPowParams, height: u64) -> u64 {
@@ -178,42 +128,48 @@ pub fn period_loop_source(params: &ProgPowParams, prog_seed: u64) -> String {
     render_loop(&period_program(params, prog_seed), prog_seed, params)
 }
 
-/// Full kernel source for `backend`, period `prog_seed` and `params`.
+/// Full kernel source for `backend`, period `prog_seed` and `params`, for a DAG in
+/// `dag_parts` buffers (OpenCL; 1 for CUDA and host C). The entry points come from the
+/// `bbc-gpu-ffi` templates; this crate only supplies the generated loop and integers.
+pub fn build_kernel(
+    backend: Backend,
+    params: &ProgPowParams,
+    prog_seed: u64,
+    cfg: &KernelConfig,
+    dag_parts: u32,
+) -> Result<KernelSource, GpuError> {
+    // R-T6-L7: never render a program for parameters the verifier would refuse (huge
+    // counts would mean a huge allocation here).
+    bbc_pow::progpow::check_params(params)
+        .map_err(|_| GpuError::Invalid("ProgPoW parameters out of range".into()))?;
+    let banner = Banner {
+        prog_seed,
+        cnt_dag: params.cnt_dag,
+        cnt_cache: params.cnt_cache,
+        cnt_math: params.cnt_math,
+        period_length: params.period_length,
+    };
+    let shape = Shape {
+        max_results: cfg.max_results(),
+        group: cfg.group(),
+        dag_parts,
+    };
+    assemble(
+        backend,
+        banner,
+        &period_loop_source(params, prog_seed),
+        shape,
+    )
+}
+
+/// Full kernel source text (one DAG buffer).
 pub fn kernel_source(
     backend: Backend,
     params: &ProgPowParams,
     prog_seed: u64,
     cfg: &KernelConfig,
-) -> String {
-    let prelude = match backend {
-        Backend::Cuda => PRELUDE_CUDA,
-        Backend::OpenCl => PRELUDE_OPENCL,
-        Backend::HostC => PRELUDE_HOST,
-    };
-    let mut s = String::with_capacity(32 * 1024);
-    let _ = writeln!(
-        s,
-        "/* GENERATED by bbc-miner-gpu for ProgPoW 0.9.4 (BBC variant): period {prog_seed}, \
-         cnt_dag={} cnt_cache={} cnt_math={} period_length={}. Do not edit. */",
-        params.cnt_dag, params.cnt_cache, params.cnt_math, params.period_length
-    );
-    s.push_str(prelude);
-    s.push_str(COMMON_H);
-    s.push('\n');
-    s.push_str(&period_loop_source(params, prog_seed));
-    let body = match backend {
-        Backend::Cuda => CUDA_TEMPLATE,
-        Backend::OpenCl => OPENCL_TEMPLATE,
-        Backend::HostC => "",
-    };
-    let group = cfg.opencl_group.max(16).next_multiple_of(16);
-    s.push_str(
-        &body
-            .replace("@CNT_DAG@", &params.cnt_dag.to_string())
-            .replace("@MAX_RESULTS@", &cfg.max_results.max(1).to_string())
-            .replace("@GROUP@", &group.to_string()),
-    );
-    s
+) -> Result<String, GpuError> {
+    build_kernel(backend, params, prog_seed, cfg, 1).map(|k| k.text().to_owned())
 }
 
 #[cfg(test)]
@@ -222,23 +178,25 @@ mod tests {
     use bbc_pow::progpow::PROGPOW_BBC_PROPOSED;
 
     #[test]
+    fn out_of_range_params_are_refused() {
+        let mut p = PROGPOW_BBC_PROPOSED;
+        p.cnt_math = u32::MAX;
+        assert!(build_kernel(Backend::OpenCl, &p, 0, &KernelConfig::default(), 1).is_err());
+    }
+
+    #[test]
     fn source_is_deterministic_and_period_specific() {
         let p = PROGPOW_BBC_PROPOSED;
-        let a = kernel_source(Backend::Cuda, &p, 7, &KernelConfig::default());
-        assert_eq!(
-            a,
-            kernel_source(Backend::Cuda, &p, 7, &KernelConfig::default())
-        );
-        assert_ne!(
-            a,
-            kernel_source(Backend::Cuda, &p, 8, &KernelConfig::default())
-        );
+        let ks = |b, seed| kernel_source(b, &p, seed, &KernelConfig::default()).unwrap();
+        let a = ks(Backend::Cuda, 7);
+        assert_eq!(a, ks(Backend::Cuda, 7));
+        assert_ne!(a, ks(Backend::Cuda, 8));
         for b in [Backend::Cuda, Backend::OpenCl, Backend::HostC] {
-            let s = kernel_source(b, &p, 0, &KernelConfig::default());
+            let s = ks(b, 0);
             assert!(!s.contains('@'), "unfilled placeholder in {b:?}");
             assert!(s.contains(LOOP_BEGIN) && s.contains(LOOP_END));
         }
-        let cu = kernel_source(Backend::Cuda, &p, 0, &KernelConfig::default());
+        let cu = ks(Backend::Cuda, 0);
         assert!(cu.contains("#define PP_CNT_DAG 64u"));
         assert!(
             cu.contains(ENTRY_SEARCH) && cu.contains(ENTRY_DAG) && cu.contains(ENTRY_HASH_DEBUG)
@@ -260,5 +218,23 @@ mod tests {
         assert_eq!(src.matches("data = c_dag[offset];").count(), 12);
         assert_eq!(prog_seed_of(&p, 3), 0);
         assert_eq!(prog_seed_of(&p, 4), 1);
+    }
+
+    #[test]
+    fn config_is_clamped_and_every_generated_loop_validates() {
+        let kc = KernelConfig {
+            max_results: 0,
+            opencl_group: u32::MAX,
+        };
+        assert_eq!((kc.group(), kc.max_results()), (1024, 1));
+        let p = PROGPOW_BBC_PROPOSED;
+        for seed in [0, 1, 2, 1000, u64::MAX] {
+            for parts in [1, 2, 5, 16] {
+                let k = build_kernel(Backend::OpenCl, &p, seed, &kc, parts).unwrap();
+                assert!(k.text().contains("#define PP_GROUP 1024u"));
+                assert_eq!(k.shape().dag_parts, parts);
+            }
+        }
+        assert!(build_kernel(Backend::Cuda, &p, 0, &kc, 2).is_err());
     }
 }

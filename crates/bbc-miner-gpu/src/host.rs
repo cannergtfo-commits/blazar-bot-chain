@@ -1,41 +1,42 @@
 //! Backend-neutral GPU host interface. The CUDA (`cuda` feature) and OpenCL (`opencl`
-//! feature) implementations live in their own modules; without the features [`open`]
+//! feature) implementations live in their own modules on top of the `bbc-gpu-ffi`
+//! primitives (this crate has no `unsafe`); without the features [`open`]
 //! reports that the backend was not compiled in, so the default build has no GPU code.
 
 use crate::kernel::Backend;
 use bbc_pow::progpow::ProgPowConfig;
+use std::path::PathBuf;
 
-/// GPU failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GpuError {
-    /// This build has no such backend (rebuild with the cargo feature).
-    NotCompiled(&'static str),
-    /// Driver library or device not found.
-    NoDevice(String),
-    /// Kernel compile failure (log attached).
-    Compile(String),
-    /// Driver/runtime error.
-    Driver(String),
-    /// Bad request (sizes, epoch).
-    Invalid(String),
+pub use bbc_gpu_ffi::GpuError;
+pub use bbc_gpu_ffi::dll::harden_dll_search;
+
+/// Device-open options (CLI flags and test knobs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuOptions {
+    /// NVRTC location (absolute file or directory); `None`: `BBC_NVRTC_PATH`, then
+    /// `CUDA_PATH` (see docs/MINING.md "NVRTC").
+    pub nvrtc_path: Option<PathBuf>,
+    /// OpenCL: list every device type, not only GPUs (tests on CPU OpenCL such as PoCL).
+    pub opencl_include_cpu: bool,
+    /// OpenCL: lower the per-buffer allocation cap below the device's
+    /// `CL_DEVICE_MAX_MEM_ALLOC_SIZE` (bytes; can only lower it). Tests the DAG split.
+    pub opencl_max_alloc_cap: Option<u64>,
 }
 
-impl core::fmt::Display for GpuError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            GpuError::NotCompiled(b) => write!(
-                f,
-                "this bbc-miner was built without the {b} backend (cargo build --release --features {b})"
-            ),
-            GpuError::NoDevice(m) => write!(f, "no usable GPU: {m}"),
-            GpuError::Compile(m) => write!(f, "kernel compile failed: {m}"),
-            GpuError::Driver(m) => write!(f, "GPU driver error: {m}"),
-            GpuError::Invalid(m) => write!(f, "invalid GPU request: {m}"),
+impl GpuOptions {
+    /// Options from the environment: `BBC_OPENCL_ALLOW_CPU=1`, `BBC_OPENCL_MAX_ALLOC_MIB`.
+    /// (`BBC_NVRTC_PATH` is read when NVRTC is loaded.)
+    pub fn from_env() -> Self {
+        Self {
+            nvrtc_path: None,
+            opencl_include_cpu: std::env::var("BBC_OPENCL_ALLOW_CPU").is_ok_and(|v| v == "1"),
+            opencl_max_alloc_cap: std::env::var("BBC_OPENCL_MAX_ALLOC_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|m| m.saturating_mul(1 << 20)),
         }
     }
 }
-
-impl std::error::Error for GpuError {}
 
 /// Result of one debug hash: `(mix_hash, final_hash)` as the verifier encodes them.
 pub type DebugHash = ([u8; 32], [u8; 32]);
@@ -48,8 +49,9 @@ pub trait GpuMiner: Send {
     /// epoch changed and compile the period kernel if the period changed. Returns seconds
     /// spent.
     fn prepare(&mut self, cfg: &ProgPowConfig, height: u64) -> Result<f64, GpuError>;
-    /// Hash `count` nonces from `start`; return nonces whose final hash's top 64 bits are
-    /// `<= target_hi64`. Callers must re-verify every candidate on the CPU.
+    /// Hash `count` nonces from `start` in launches sized to ~100 ms each (never one long
+    /// launch: R-T6-L4); return up to 256 nonces in `[start, start + count)` whose final
+    /// hash's top 64 bits are `<= target_hi64`. Callers must re-verify every candidate.
     fn search(
         &mut self,
         header: &[u8; 32],
@@ -62,21 +64,27 @@ pub trait GpuMiner: Send {
     -> Result<Vec<DebugHash>, GpuError>;
 }
 
-/// Open device `index` of `backend`.
+/// Open device `index` of `backend` with [`GpuOptions::from_env`].
 pub fn open(backend: Backend, index: usize) -> Result<Box<dyn GpuMiner>, GpuError> {
+    open_with(backend, index, &GpuOptions::from_env())
+}
+
+/// Open device `index` of `backend`.
+pub fn open_with(
+    backend: Backend,
+    index: usize,
+    opts: &GpuOptions,
+) -> Result<Box<dyn GpuMiner>, GpuError> {
+    let _ = (index, opts);
     match backend {
         #[cfg(feature = "cuda")]
-        Backend::Cuda => {
-            crate::cuda::CudaMiner::open(index).map(|m| Box::new(m) as Box<dyn GpuMiner>)
-        }
+        Backend::Cuda => crate::cuda::CudaMiner::open(index, opts.nvrtc_path.as_deref())
+            .map(|m| Box::new(m) as Box<dyn GpuMiner>),
         #[cfg(not(feature = "cuda"))]
-        Backend::Cuda => {
-            let _ = index;
-            Err(GpuError::NotCompiled("cuda"))
-        }
+        Backend::Cuda => Err(GpuError::NotCompiled("cuda")),
         #[cfg(feature = "opencl")]
         Backend::OpenCl => {
-            crate::opencl::OpenClMiner::open(index).map(|m| Box::new(m) as Box<dyn GpuMiner>)
+            crate::opencl::OpenClMiner::open(index, opts).map(|m| Box::new(m) as Box<dyn GpuMiner>)
         }
         #[cfg(not(feature = "opencl"))]
         Backend::OpenCl => Err(GpuError::NotCompiled("opencl")),
@@ -88,13 +96,19 @@ pub fn open(backend: Backend, index: usize) -> Result<Box<dyn GpuMiner>, GpuErro
 
 /// Device names for `backend` (empty when the backend is compiled but no device exists).
 pub fn devices(backend: Backend) -> Result<Vec<String>, GpuError> {
+    devices_with(backend, &GpuOptions::from_env())
+}
+
+/// Device names for `backend` with explicit options.
+pub fn devices_with(backend: Backend, opts: &GpuOptions) -> Result<Vec<String>, GpuError> {
+    let _ = opts;
     match backend {
         #[cfg(feature = "cuda")]
-        Backend::Cuda => crate::cuda::devices(),
+        Backend::Cuda => bbc_gpu_ffi::cuda::devices(),
         #[cfg(not(feature = "cuda"))]
         Backend::Cuda => Err(GpuError::NotCompiled("cuda")),
         #[cfg(feature = "opencl")]
-        Backend::OpenCl => crate::opencl::devices(),
+        Backend::OpenCl => bbc_gpu_ffi::opencl::devices(opts.opencl_include_cpu),
         #[cfg(not(feature = "opencl"))]
         Backend::OpenCl => Err(GpuError::NotCompiled("opencl")),
         Backend::HostC => Ok(Vec::new()),
@@ -130,9 +144,12 @@ pub fn dag_geometry(cfg: &ProgPowConfig, epoch: u32) -> Result<(u64, u32, u32), 
 /// Split `16 * n` little-endian kernel output words into `(mix, final)` byte pairs.
 pub fn split_debug_words(words: &[u32], n: usize) -> Vec<DebugHash> {
     let (chunks, _) = words.as_chunks::<16>();
-    chunks
-        .iter()
-        .take(n)
+    debug_hashes(chunks.iter().take(n))
+}
+
+/// `(mix, final)` byte pairs from per-nonce `[mix(8) | final(8)]` kernel words.
+pub fn debug_hashes<'a>(rows: impl IntoIterator<Item = &'a [u32; 16]>) -> Vec<DebugHash> {
+    rows.into_iter()
         .map(|c| {
             let mut mix = [0u8; 32];
             let mut fin = [0u8; 32];
@@ -145,6 +162,38 @@ pub fn split_debug_words(words: &[u32], n: usize) -> Vec<DebugHash> {
             (mix, fin)
         })
         .collect()
+}
+
+/// Light-cache words (16 per 64-byte item) for the epoch of `height`.
+pub fn light_cache_words(cfg: &ProgPowConfig, height: u64) -> Result<Vec<u32>, GpuError> {
+    let ctx =
+        bbc_pow::progpow::context_for(cfg, height).map_err(|e| GpuError::Invalid(e.to_string()))?;
+    Ok(ctx
+        .light_cache()
+        .items()
+        .iter()
+        .flatten()
+        .copied()
+        .collect())
+}
+
+/// Run `f` over `nonces` in chunks of at most
+/// [`crate::layout::DEBUG_NONCES_PER_LAUNCH`] (R-T6-L4); empty input returns at once.
+pub fn debug_in_chunks(
+    nonces: &[u64],
+    mut f: impl FnMut(&[u64]) -> Result<Vec<[u32; 16]>, GpuError>,
+) -> Result<Vec<DebugHash>, GpuError> {
+    let mut out = Vec::with_capacity(nonces.len());
+    for c in nonces.chunks(crate::layout::DEBUG_NONCES_PER_LAUNCH) {
+        let rows = f(c)?;
+        if rows.len() != c.len() {
+            return Err(GpuError::Driver(
+                "debug launch returned a short result".into(),
+            ));
+        }
+        out.extend(debug_hashes(rows.iter()));
+    }
+    Ok(out)
 }
 
 /// Little-endian `u32` words of a 32-byte header (the kernels' header layout).

@@ -1,42 +1,59 @@
-//! OpenCL host backend (feature `opencl`) via `opencl3` with the ICD loader opened at
-//! runtime (`dynamic`), so building needs no OpenCL SDK.
+//! OpenCL primitives (feature `opencl`) via `opencl3` with the ICD loader opened at
+//! runtime (`dynamic`; System32 only on Windows after [`crate::dll::harden_dll_search`]).
 //!
-//! The DAG is kept in two buffers because many drivers (AMD and NVIDIA alike) report a
-//! `CL_DEVICE_MAX_MEM_ALLOC_SIZE` of 1/4 of VRAM, below the 3 GiB BBC DAG on 8 GB cards.
-//!
-//! `unsafe` is confined to the `opencl3` calls that cannot be checked (buffer creation,
-//! kernel argument binding, enqueue). Each states its contract. **Untested on hardware so
-//! far**; `tests/kernel_vs_verifier.rs` is the gate.
-#![allow(unsafe_code)]
+//! The DAG lives in up to [`MAX_DAG_PARTS`] buffers of `2^part_shift` entries each (the
+//! last may be shorter), so it fits under any `CL_DEVICE_MAX_MEM_ALLOC_SIZE`; the miner
+//! picks the layout. Each launch wrapper checks ownership and every buffer size against
+//! the accesses of the templated kernel (`kernels/progpow.cl.in`) before the `unsafe`
+//! argument binding and enqueue.
 
-use crate::host::{DebugHash, GpuError, GpuMiner, dag_geometry};
-use crate::kernel::{self, Backend, ENTRY_DAG, ENTRY_HASH_DEBUG, ENTRY_SEARCH, KernelConfig};
-use bbc_pow::progpow::{self, ProgPowConfig};
+use crate::GpuError;
+use crate::error::driver as d;
+use crate::source::{
+    Backend, ENTRY_DAG, ENTRY_HASH_DEBUG, ENTRY_SEARCH, KernelSource, MAX_DAG_PARTS, Shape,
+};
 use opencl3::command_queue::CommandQueue;
 use opencl3::context::Context;
-use opencl3::device::{CL_DEVICE_TYPE_GPU, Device, get_all_devices};
+use opencl3::device::{CL_DEVICE_TYPE_ALL, CL_DEVICE_TYPE_GPU, Device, get_all_devices};
 use opencl3::kernel::{ExecuteKernel, Kernel};
 use opencl3::memory::{Buffer, CL_MEM_READ_ONLY, CL_MEM_READ_WRITE};
 use opencl3::program::Program;
 use opencl3::types::{CL_BLOCKING, cl_uint, cl_ulong};
-use std::ptr;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-const DAG_ITEMS_PER_LAUNCH: u32 = 1 << 18;
+pub use crate::results::{SearchHits, decode_results, results_words};
+
+/// Most hashes one search launch may cover.
+pub const MAX_SEARCH_HASHES: u32 = 1 << 24;
+/// Most DAG items one generation launch may cover.
+pub const MAX_DAG_ITEMS: u32 = 1 << 18;
+/// Most nonces one debug launch may cover.
+pub const MAX_DEBUG_NONCES: usize = 1 << 16;
+/// Entries part 0 must hold (the 16 KiB local-memory prefix).
+pub const MIN_PART0_ENTRIES: u32 = 64;
 const DAG_LOCAL: usize = 128;
 
-fn d(e: impl core::fmt::Display) -> GpuError {
-    GpuError::Driver(e.to_string())
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn invalid(m: &str) -> GpuError {
+    GpuError::Invalid(m.into())
 }
 
-fn gpu_ids() -> Result<Vec<opencl3::types::cl_device_id>, GpuError> {
-    get_all_devices(CL_DEVICE_TYPE_GPU).map_err(|e| GpuError::NoDevice(format!("OpenCL: {e}")))
+fn device_ids(include_cpu: bool) -> Result<Vec<opencl3::types::cl_device_id>, GpuError> {
+    crate::dll::harden_dll_search();
+    let ty = if include_cpu {
+        CL_DEVICE_TYPE_ALL
+    } else {
+        CL_DEVICE_TYPE_GPU
+    };
+    get_all_devices(ty).map_err(|e| GpuError::NoDevice(format!("OpenCL: {e}")))
 }
 
-/// Names of OpenCL GPU devices across all platforms.
-pub fn devices() -> Result<Vec<String>, GpuError> {
+/// Names of OpenCL GPU devices across all platforms (`include_cpu`: every device type,
+/// for testing on CPU implementations such as PoCL).
+pub fn devices(include_cpu: bool) -> Result<Vec<String>, GpuError> {
     let mut out = Vec::new();
-    for id in gpu_ids()? {
+    for id in device_ids(include_cpu)? {
         let dev = Device::new(id);
         let name = dev.name().map_err(d)?;
         let mem = dev.global_mem_size().map_err(d)? >> 20;
@@ -46,93 +63,164 @@ pub fn devices() -> Result<Vec<String>, GpuError> {
     Ok(out)
 }
 
-struct Period {
-    seed: u64,
-    _program: Program,
-    search: Kernel,
-    debug: Kernel,
-    dag_gen: Kernel,
-}
-
-struct Dag {
-    lo: Buffer<cl_uint>,
-    hi: Buffer<cl_uint>,
-    split: u32,
-    entries: u32,
-}
-
-/// One OpenCL GPU.
-pub struct OpenClMiner {
+/// One OpenCL device.
+pub struct ClDevice {
+    id: u64,
     device: Device,
     context: Context,
     queue: CommandQueue,
     name: String,
-    cfg: Option<ProgPowConfig>,
-    epoch: Option<u32>,
-    dag: Option<Dag>,
-    period: Option<Period>,
+}
+
+// SAFETY: OpenCL 1.2+ contexts, queues and memory objects are thread-safe; only
+// `clSetKernelArg` on a shared `cl_kernel` is not, and kernels live in `ClKernels`, whose
+// launches take `&mut ClKernels`.
+unsafe impl Send for ClDevice {}
+
+/// Compiled kernels of one period plus their header/results buffers.
+pub struct ClKernels {
+    dev: u64,
+    shape: Shape,
+    search: Kernel,
+    debug: Kernel,
+    dag_gen: Kernel,
     header: Buffer<cl_uint>,
     results: Buffer<cl_uint>,
-    kcfg: KernelConfig,
+    _program: Program,
 }
 
-// SAFETY: OpenCL 1.2+ objects (context, queue, buffers, programs) are thread-safe except
-// `cl_kernel` argument setting; kernels are only used through `&mut self`, so at most one
-// thread binds arguments at a time.
-unsafe impl Send for OpenClMiner {}
+// SAFETY: see `ClDevice`; argument binding happens only through `&mut ClKernels`.
+unsafe impl Send for ClKernels {}
 
-fn buffer(context: &Context, flags: u64, words: usize) -> Result<Buffer<cl_uint>, GpuError> {
-    // SAFETY: no host pointer is passed (null), so the driver owns the allocation.
-    unsafe { Buffer::<cl_uint>::create(context, flags, words.max(1), ptr::null_mut()) }.map_err(d)
+impl ClKernels {
+    /// The launch shape baked into these kernels.
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
 }
 
-impl OpenClMiner {
-    /// Open GPU `index` (counting GPUs across all platforms).
-    pub fn open(index: usize) -> Result<Self, GpuError> {
-        let id = *gpu_ids()?
+/// Light cache on the device.
+pub struct ClCache {
+    dev: u64,
+    buf: Buffer<cl_uint>,
+    n_items: u32,
+}
+
+// SAFETY: a memory object; thread-safe per the OpenCL 1.2 spec.
+unsafe impl Send for ClCache {}
+
+/// DAG split into parts of `2^part_shift` entries (the last may be shorter).
+pub struct ClDag {
+    dev: u64,
+    parts: Vec<Buffer<cl_uint>>,
+    part_entries: Vec<u32>,
+    part_shift: u32,
+    entries: u32,
+}
+
+// SAFETY: memory objects; thread-safe per the OpenCL 1.2 spec.
+unsafe impl Send for ClDag {}
+
+impl ClDag {
+    /// Entries held.
+    pub fn entries(&self) -> u32 {
+        self.entries
+    }
+    /// Number of buffers.
+    pub fn parts(&self) -> u32 {
+        u32::try_from(self.parts.len()).unwrap_or(u32::MAX)
+    }
+    /// `(first_entry, entries)` of every part.
+    pub fn part_ranges(&self) -> Vec<(u32, u32)> {
+        self.part_entries
+            .iter()
+            .scan(0u32, |base, n| {
+                let b = *base;
+                *base = base.saturating_add(*n);
+                Some((b, *n))
+            })
+            .collect()
+    }
+}
+
+/// Entries per part for `entries` split at `2^part_shift` (validated like the kernel needs:
+/// `part_shift <= 31`, 1..=[`MAX_DAG_PARTS`] parts, part 0 >= [`MIN_PART0_ENTRIES`]).
+pub fn split_parts(entries: u32, part_shift: u32) -> Result<Vec<u32>, GpuError> {
+    if part_shift > 31 {
+        return Err(invalid("part_shift > 31"));
+    }
+    let per = 1u32 << part_shift;
+    let mut out = Vec::new();
+    let mut left = entries;
+    while left > 0 {
+        let n = left.min(per);
+        out.push(n);
+        left = left.saturating_sub(n);
+    }
+    let first = out.first().copied().unwrap_or(0);
+    if out.is_empty() || out.len() > usize::try_from(MAX_DAG_PARTS).unwrap_or(0) {
+        return Err(invalid("DAG needs 1..=16 parts"));
+    }
+    if first < MIN_PART0_ENTRIES {
+        return Err(invalid("DAG part 0 must hold the 64-entry prefix"));
+    }
+    Ok(out)
+}
+
+impl ClDevice {
+    /// Open device `index` (GPUs across all platforms; every device type if
+    /// `include_cpu`).
+    pub fn open(index: usize, include_cpu: bool) -> Result<Self, GpuError> {
+        let id = *device_ids(include_cpu)?
             .get(index)
-            .ok_or_else(|| GpuError::NoDevice(format!("no OpenCL GPU #{index}")))?;
+            .ok_or_else(|| GpuError::NoDevice(format!("no OpenCL device #{index}")))?;
         let device = Device::new(id);
         let context = Context::from_device(&device).map_err(d)?;
         #[allow(deprecated)] // clCreateCommandQueue keeps OpenCL 1.2 drivers working
         let queue = CommandQueue::create_default(&context, 0).map_err(d)?;
-        let kcfg = KernelConfig::default();
-        let rl = usize::try_from(kcfg.max_results.saturating_mul(2).saturating_add(1)).unwrap_or(9);
         Ok(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name: device.name().map_err(d)?,
-            header: buffer(&context, CL_MEM_READ_ONLY, 8)?,
-            results: buffer(&context, CL_MEM_READ_WRITE, rl)?,
             device,
             context,
             queue,
-            cfg: None,
-            epoch: None,
-            dag: None,
-            period: None,
-            kcfg,
         })
     }
 
-    fn group(&self) -> usize {
-        usize::try_from(self.kcfg.opencl_group).unwrap_or(256)
+    /// Device name.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    fn compile(&self, cfg: &ProgPowConfig, seed: u64) -> Result<Period, GpuError> {
-        let src = kernel::kernel_source(Backend::OpenCl, &cfg.params, seed, &self.kcfg);
-        let program = Program::create_and_build_from_source(&self.context, &src, "-cl-std=CL1.2")
-            .map_err(GpuError::Compile)?;
-        Ok(Period {
-            seed,
-            search: Kernel::create(&program, ENTRY_SEARCH).map_err(d)?,
-            debug: Kernel::create(&program, ENTRY_HASH_DEBUG).map_err(d)?,
-            dag_gen: Kernel::create(&program, ENTRY_DAG).map_err(d)?,
-            _program: program,
-        })
+    /// `CL_DEVICE_MAX_MEM_ALLOC_SIZE` in bytes.
+    pub fn max_alloc(&self) -> Result<u64, GpuError> {
+        self.device.max_mem_alloc_size().map_err(d)
     }
 
-    fn write(&self, buf: &mut Buffer<cl_uint>, data: &[cl_uint]) -> Result<(), GpuError> {
-        // SAFETY: blocking write of `data` (fully read before return) into a buffer created
-        // with at least `data.len()` words by this struct.
+    /// `CL_DEVICE_GLOBAL_MEM_SIZE` in bytes.
+    pub fn global_mem(&self) -> Result<u64, GpuError> {
+        self.device.global_mem_size().map_err(d)
+    }
+
+    fn buffer(&self, flags: u64, words: usize) -> Result<Buffer<cl_uint>, GpuError> {
+        // SAFETY: no host pointer is passed (null), so the driver owns the allocation.
+        unsafe {
+            Buffer::<cl_uint>::create(&self.context, flags, words.max(1), core::ptr::null_mut())
+        }
+        .map_err(d)
+    }
+
+    fn write(
+        &self,
+        buf: &mut Buffer<cl_uint>,
+        cap: usize,
+        data: &[cl_uint],
+    ) -> Result<(), GpuError> {
+        if data.len() > cap {
+            return Err(invalid("write larger than buffer"));
+        }
+        // SAFETY: blocking write of `data` (fully read before return) into a buffer this
+        // module created with `cap >= data.len()` words.
         unsafe {
             self.queue
                 .enqueue_write_buffer(buf, CL_BLOCKING, 0, data, &[])
@@ -141,8 +229,11 @@ impl OpenClMiner {
         Ok(())
     }
 
-    fn read(&self, buf: &Buffer<cl_uint>, out: &mut [cl_uint]) -> Result<(), GpuError> {
-        // SAFETY: blocking read into `out`; the buffer holds at least `out.len()` words.
+    fn read(&self, buf: &Buffer<cl_uint>, cap: usize, out: &mut [cl_uint]) -> Result<(), GpuError> {
+        if out.len() > cap {
+            return Err(invalid("read larger than buffer"));
+        }
+        // SAFETY: blocking read into `out`; the buffer holds `cap >= out.len()` words.
         unsafe {
             self.queue
                 .enqueue_read_buffer(buf, CL_BLOCKING, 0, out, &[])
@@ -151,211 +242,248 @@ impl OpenClMiner {
         Ok(())
     }
 
-    fn build_dag(&mut self, cfg: &ProgPowConfig, height: u64, epoch: u32) -> Result<(), GpuError> {
-        let (bytes, entries, _items) = dag_geometry(cfg, epoch)?;
-        self.dag = None;
-        let split = entries.div_ceil(2);
-        let hi_entries = entries.saturating_sub(split).max(1);
-        let part_bytes = u64::from(split).saturating_mul(bbc_pow::progpow::ENTRY_BYTES);
-        let max_alloc = self.device.max_mem_alloc_size().map_err(d)?;
-        let global = self.device.global_mem_size().map_err(d)?;
-        if part_bytes > max_alloc || bytes.saturating_add(256 << 20) > global {
-            return Err(GpuError::NoDevice(format!(
-                "{}: epoch {epoch} DAG needs {} MiB in two {} MiB buffers; device has {} MiB, \
-                 max single allocation {} MiB (AMD: try GPU_MAX_ALLOC_PERCENT=100)",
-                self.name,
-                bytes >> 20,
-                part_bytes >> 20,
-                global >> 20,
-                max_alloc >> 20
-            )));
+    /// Build an OpenCL [`KernelSource`] and allocate its header/results buffers.
+    pub fn compile(&self, src: &KernelSource) -> Result<ClKernels, GpuError> {
+        if src.backend() != Backend::OpenCl {
+            return Err(invalid("not an OpenCL kernel source"));
         }
-        let ctx =
-            progpow::context_for(cfg, height).map_err(|e| GpuError::Invalid(e.to_string()))?;
-        let cache_words: Vec<u32> = ctx
-            .light_cache()
-            .items()
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
-        let n_items = u32::try_from(ctx.light_cache().items().len())
-            .map_err(|_| GpuError::Invalid("cache".into()))?;
-        let mut cache = buffer(&self.context, CL_MEM_READ_ONLY, cache_words.len())?;
-        self.write(&mut cache, &cache_words)?;
-        let words = |e: u32| usize::try_from(u64::from(e).saturating_mul(64)).unwrap_or(usize::MAX);
-        let lo = buffer(&self.context, CL_MEM_READ_WRITE, words(split))?;
-        let hi = buffer(&self.context, CL_MEM_READ_WRITE, words(hi_entries))?;
-        let gen_k = &self
-            .period
-            .as_ref()
-            .ok_or_else(|| GpuError::Invalid("no kernel".into()))?
-            .dag_gen;
-        // Each entry is 4 dataset items.
-        for (part, base_entry, part_entries) in [
-            (&lo, 0u32, split),
-            (&hi, split, entries.saturating_sub(split)),
-        ] {
-            let base_item = base_entry.saturating_mul(4);
-            let end_item = base_item.saturating_add(part_entries.saturating_mul(4));
-            let mut start = base_item;
-            while start < end_item {
-                let count = end_item.saturating_sub(start).min(DAG_ITEMS_PER_LAUNCH);
-                let gsz = usize::try_from(count)
-                    .unwrap_or(0)
-                    .div_ceil(DAG_LOCAL)
-                    .saturating_mul(DAG_LOCAL);
-                // SAFETY: arguments match `bbc_dag_generate(__global const uint*, uint,
-                // __global uint4*, uint, uint, uint)`; work-items with gid >= count return,
-                // and the rest write items [start, start+count) of this part, all inside
-                // `part` (part_entries * 64 words).
-                let ev = unsafe {
-                    ExecuteKernel::new(gen_k)
-                        .set_arg(&cache)
-                        .set_arg(&n_items)
-                        .set_arg(part)
-                        .set_arg(&base_item)
-                        .set_arg(&start)
-                        .set_arg(&count)
-                        .set_global_work_size(gsz)
-                        .set_local_work_size(DAG_LOCAL)
-                        .enqueue_nd_range(&self.queue)
-                }
-                .map_err(d)?;
-                ev.wait().map_err(d)?;
-                start = start.saturating_add(count);
-            }
+        let program =
+            Program::create_and_build_from_source(&self.context, src.text(), "-cl-std=CL1.2")
+                .map_err(GpuError::Compile)?;
+        let shape = src.shape();
+        Ok(ClKernels {
+            dev: self.id,
+            shape,
+            search: Kernel::create(&program, ENTRY_SEARCH).map_err(d)?,
+            debug: Kernel::create(&program, ENTRY_HASH_DEBUG).map_err(d)?,
+            dag_gen: Kernel::create(&program, ENTRY_DAG).map_err(d)?,
+            header: self.buffer(CL_MEM_READ_ONLY, 8)?,
+            results: self.buffer(CL_MEM_READ_WRITE, results_words(shape.max_results))?,
+            _program: program,
+        })
+    }
+
+    /// Upload the light cache (`16 * n_items` words).
+    pub fn upload_cache(&self, words: &[u32]) -> Result<ClCache, GpuError> {
+        let n_items = u32::try_from(words.len() / 16).map_err(|_| invalid("cache size"))?;
+        if n_items == 0 || !words.len().is_multiple_of(16) || n_items.checked_mul(16).is_none() {
+            return Err(invalid(
+                "cache must be a non-empty whole number of 64-byte items",
+            ));
         }
-        self.dag = Some(Dag {
-            lo,
-            hi,
-            split,
+        let mut buf = self.buffer(CL_MEM_READ_ONLY, words.len())?;
+        self.write(&mut buf, words.len(), words)?;
+        Ok(ClCache {
+            dev: self.id,
+            buf,
+            n_items,
+        })
+    }
+
+    /// Allocate a DAG of `entries` split at `2^part_shift` entries per buffer.
+    pub fn alloc_dag(&self, entries: u32, part_shift: u32) -> Result<ClDag, GpuError> {
+        let part_entries = split_parts(entries, part_shift)?;
+        let mut parts = Vec::with_capacity(part_entries.len());
+        for n in &part_entries {
+            let words = usize::try_from(*n)
+                .ok()
+                .and_then(|n| n.checked_mul(64))
+                .ok_or_else(|| invalid("DAG size"))?;
+            parts.push(self.buffer(CL_MEM_READ_WRITE, words)?);
+        }
+        Ok(ClDag {
+            dev: self.id,
+            parts,
+            part_entries,
+            part_shift,
             entries,
-        });
-        self.epoch = Some(epoch);
+        })
+    }
+
+    /// Generate DAG items `[start_item, start_item + count)` (DAG-global item numbers, all
+    /// inside one part) and wait for completion.
+    pub fn dag_generate(
+        &self,
+        k: &mut ClKernels,
+        cache: &ClCache,
+        dag: &mut ClDag,
+        start_item: u32,
+        count: u32,
+    ) -> Result<(), GpuError> {
+        if k.dev != self.id || cache.dev != self.id || dag.dev != self.id {
+            return Err(invalid("objects from another device"));
+        }
+        let end = start_item
+            .checked_add(count)
+            .ok_or_else(|| invalid("range"))?;
+        if count == 0 || count > MAX_DAG_ITEMS {
+            return Err(invalid("DAG item count"));
+        }
+        let ranges = dag.part_ranges();
+        let (pi, base_item) = ranges
+            .iter()
+            .enumerate()
+            .find_map(|(i, (b, n))| {
+                let lo = b.checked_mul(4)?;
+                let hi = b.checked_add(*n)?.checked_mul(4)?;
+                (start_item >= lo && end <= hi).then_some((i, lo))
+            })
+            .ok_or_else(|| invalid("DAG item range must lie inside one part"))?;
+        let part = dag.parts.get(pi).ok_or_else(|| invalid("part"))?;
+        let gsz = usize::try_from(count)
+            .map_err(|_| invalid("count"))?
+            .div_ceil(DAG_LOCAL)
+            .checked_mul(DAG_LOCAL)
+            .ok_or_else(|| invalid("count"))?;
+        // SAFETY: `bbc_dag_generate(__global const uint* cache, uint n_items, __global
+        // uint4* dag_part, uint part_base_item, uint start_item, uint count)`. Work-items
+        // with gid >= count return; the rest read cache items < n_items (16 * n_items
+        // words) and write uint4s [(start - base) * 4, (end - base) * 4) of this part,
+        // where [start, end) lies inside the part's items (it holds 64 words per entry =
+        // 16 words per item).
+        let ev = unsafe {
+            ExecuteKernel::new(&k.dag_gen)
+                .set_arg(&cache.buf)
+                .set_arg(&cache.n_items)
+                .set_arg(part)
+                .set_arg(&base_item)
+                .set_arg(&start_item)
+                .set_arg(&count)
+                .set_global_work_size(gsz)
+                .set_local_work_size(DAG_LOCAL)
+                .enqueue_nd_range(&self.queue)
+        }
+        .map_err(d)?;
+        ev.wait().map_err(d)
+    }
+
+    fn check_launch(&self, k: &ClKernels, dag: &ClDag) -> Result<(), GpuError> {
+        if k.dev != self.id || dag.dev != self.id {
+            return Err(invalid("objects from another device"));
+        }
+        if k.shape.dag_parts != dag.parts() {
+            return Err(invalid("kernel compiled for a different DAG part count"));
+        }
+        if dag.entries == 0
+            || dag
+                .part_entries
+                .first()
+                .is_none_or(|n| *n < MIN_PART0_ENTRIES)
+        {
+            return Err(invalid("DAG layout"));
+        }
         Ok(())
     }
-}
 
-impl GpuMiner for OpenClMiner {
-    fn name(&self) -> String {
-        self.name.clone()
-    }
-
-    fn prepare(&mut self, cfg: &ProgPowConfig, height: u64) -> Result<f64, GpuError> {
-        let t = Instant::now();
-        let epoch = progpow::epoch_of(cfg, height).map_err(|e| GpuError::Invalid(e.to_string()))?;
-        let seed = kernel::prog_seed_of(&cfg.params, height);
-        let same_cfg = self.cfg.as_ref() == Some(cfg);
-        if !same_cfg || self.period.as_ref().map(|p| p.seed) != Some(seed) {
-            self.period = Some(self.compile(cfg, seed)?);
-        }
-        if !same_cfg || self.epoch != Some(epoch) {
-            self.build_dag(cfg, height, epoch)?;
-        }
-        self.cfg = Some(*cfg);
-        Ok(t.elapsed().as_secs_f64())
-    }
-
-    fn search(
-        &mut self,
-        header: &[u8; 32],
+    /// Hash `hashes` nonces from `start` (a multiple of `group / 16`, at most
+    /// [`MAX_SEARCH_HASHES`]); return those whose final hash's top 64 bits are
+    /// `<= target_hi64`.
+    pub fn search(
+        &self,
+        k: &mut ClKernels,
+        dag: &ClDag,
+        header: &[u32; 8],
         start: u64,
-        count: u64,
+        hashes: u32,
         target_hi64: u64,
-    ) -> Result<Vec<u64>, GpuError> {
-        let mut hb = buffer(&self.context, CL_MEM_READ_ONLY, 8)?;
-        self.write(&mut hb, &crate::host::header_words(header))?;
-        self.header = hb;
-        let mut rb = buffer(&self.context, CL_MEM_READ_WRITE, self.kcfg_results_len())?;
-        self.write(&mut rb, &vec![0u32; self.kcfg_results_len()])?;
-        self.results = rb;
-        let (Some(p), Some(dag)) = (self.period.as_ref(), self.dag.as_ref()) else {
-            return Err(GpuError::Invalid("prepare() first".into()));
-        };
-        let group = self.group();
-        let threads = usize::try_from(count.saturating_mul(16))
-            .map_err(|_| GpuError::Invalid("count".into()))?;
-        let gsz = threads.div_ceil(group).max(1).saturating_mul(group);
+    ) -> Result<SearchHits, GpuError> {
+        self.check_launch(k, dag)?;
+        let per_group = k.shape.group / 16;
+        if hashes == 0
+            || hashes > MAX_SEARCH_HASHES
+            || per_group == 0
+            || !hashes.is_multiple_of(per_group)
+            || start.checked_add(u64::from(hashes)).is_none()
+        {
+            return Err(invalid("search size"));
+        }
+        let rw = results_words(k.shape.max_results);
+        self.write(&mut k.header, 8, header)?;
+        self.write(&mut k.results, rw, &vec![0u32; rw])?;
+        let gsz = usize::try_from(hashes)
+            .ok()
+            .and_then(|h| h.checked_mul(16))
+            .ok_or_else(|| invalid("search size"))?;
+        let group = usize::try_from(k.shape.group).map_err(|_| invalid("group"))?;
         let start_nonce: cl_ulong = start;
         let tgt: cl_ulong = target_hi64;
-        // SAFETY: arguments match `bbc_progpow_search(__global const uint4*, __global const
-        // uint4*, uint, uint, __global const uint*, ulong, ulong, __global volatile uint*)`;
-        // the DAG parts hold split / (entries - split) entries; `results` has
-        // 1 + 2 * max_results words and the kernel bounds writes by PP_MAX_RESULTS.
+        // SAFETY: `bbc_progpow_search(dag0..dag{P-1}, uint part_shift, uint num_entries,
+        // __global const uint* header, ulong start, ulong target_hi64, __global volatile
+        // uint* results)` with P == k.shape.dag_parts == dag.parts() buffers, bound in
+        // order. For base < num_entries == dag.entries the kernel reads part
+        // base >> part_shift < P at index base - (part << part_shift) < that part's
+        // entries (split_parts); part 0 holds >= 64 entries for the local prefix. It reads
+        // 8 header words and writes results[0] plus 2 words per slot < max_results (the
+        // buffer has 1 + 2 * max_results). gsz is a multiple of the required group size.
         let ev = unsafe {
-            ExecuteKernel::new(&p.search)
-                .set_arg(&dag.lo)
-                .set_arg(&dag.hi)
-                .set_arg(&dag.split)
+            let mut ek = ExecuteKernel::new(&k.search);
+            for p in &dag.parts {
+                ek.set_arg(p);
+            }
+            ek.set_arg(&dag.part_shift)
                 .set_arg(&dag.entries)
-                .set_arg(&self.header)
+                .set_arg(&k.header)
                 .set_arg(&start_nonce)
                 .set_arg(&tgt)
-                .set_arg(&self.results)
+                .set_arg(&k.results)
                 .set_global_work_size(gsz)
                 .set_local_work_size(group)
                 .enqueue_nd_range(&self.queue)
         }
         .map_err(d)?;
         ev.wait().map_err(d)?;
-        let mut r = vec![0u32; self.kcfg_results_len()];
-        self.read(&self.results, &mut r)?;
-        let n = usize::try_from(r.first().copied().unwrap_or(0))
-            .unwrap_or(0)
-            .min(usize::try_from(self.kcfg.max_results).unwrap_or(0));
-        Ok((0..n)
-            .filter_map(|i| {
-                let lo = *r.get(i.checked_mul(2)?.checked_add(1)?)?;
-                let hi = *r.get(i.checked_mul(2)?.checked_add(2)?)?;
-                Some(u64::from(lo) | (u64::from(hi) << 32))
-            })
-            .collect())
+        let mut r = vec![0u32; rw];
+        self.read(&k.results, rw, &mut r)?;
+        Ok(decode_results(&r, k.shape.max_results))
     }
 
-    fn hash_debug(
-        &mut self,
-        header: &[u8; 32],
+    /// `[mix(8) | final(8)]` words for each nonce (1..=[`MAX_DEBUG_NONCES`] nonces).
+    pub fn hash_debug(
+        &self,
+        k: &mut ClKernels,
+        dag: &ClDag,
+        header: &[u32; 8],
         nonces: &[u64],
-    ) -> Result<Vec<DebugHash>, GpuError> {
-        let n =
-            u32::try_from(nonces.len()).map_err(|_| GpuError::Invalid("too many nonces".into()))?;
-        let mut hb = buffer(&self.context, CL_MEM_READ_ONLY, 8)?;
-        self.write(&mut hb, &crate::host::header_words(header))?;
+    ) -> Result<Vec<[u32; 16]>, GpuError> {
+        self.check_launch(k, dag)?;
+        if nonces.is_empty() || nonces.len() > MAX_DEBUG_NONCES {
+            return Err(invalid("debug nonce count"));
+        }
+        let n = u32::try_from(nonces.len()).map_err(|_| invalid("nonces"))?;
+        self.write(&mut k.header, 8, header)?;
         let nonce_words: Vec<u32> = nonces
             .iter()
             .flat_map(|x| {
-                [
-                    u32::try_from(x & 0xffff_ffff).unwrap_or(0),
-                    u32::try_from(x >> 32).unwrap_or(0),
-                ]
+                let b = x.to_le_bytes();
+                let (lo, hi) = b.split_at(4);
+                [lo, hi].map(|h| u32::from_le_bytes(h.try_into().unwrap_or([0; 4])))
             })
             .collect();
-        let mut nb = buffer(&self.context, CL_MEM_READ_ONLY, nonce_words.len())?;
-        self.write(&mut nb, &nonce_words)?;
-        let out_words = nonces.len().saturating_mul(16).max(16);
-        let ob = buffer(&self.context, CL_MEM_READ_WRITE, out_words)?;
-        let (Some(p), Some(dag)) = (self.period.as_ref(), self.dag.as_ref()) else {
-            return Err(GpuError::Invalid("prepare() first".into()));
-        };
-        let group = self.group();
-        let gsz = nonces
+        let mut nb = self.buffer(CL_MEM_READ_ONLY, nonce_words.len())?;
+        self.write(&mut nb, nonce_words.len(), &nonce_words)?;
+        let out_words = nonces
             .len()
-            .saturating_mul(16)
+            .checked_mul(16)
+            .ok_or_else(|| invalid("nonces"))?;
+        let ob = self.buffer(CL_MEM_READ_WRITE, out_words)?;
+        let group = usize::try_from(k.shape.group).map_err(|_| invalid("group"))?;
+        let gsz = out_words
             .div_ceil(group)
-            .max(1)
-            .saturating_mul(group);
-        // SAFETY: arguments match `bbc_progpow_hash_debug(__global const uint4*, __global
-        // const uint4*, uint, uint, __global const uint*, __global const ulong*, uint,
-        // __global uint*)`; `nb` holds n ulongs (as 2n little-endian uints), `ob` 16n
-        // words, and the kernel ignores hash slots >= n.
+            .checked_mul(group)
+            .ok_or_else(|| invalid("nonces"))?;
+        // SAFETY: `bbc_progpow_hash_debug(dag0..dag{P-1}, uint part_shift, uint
+        // num_entries, __global const uint* header, __global const ulong* nonces, uint n,
+        // __global uint* out)`; DAG and header as in `search`. n >= 1 so the clamped hid 0
+        // is valid; it reads nonces[hid < n] (nb holds n ulongs as 2n little-endian words)
+        // and writes 16 words per hid < n into `ob` (16 n words).
         let ev = unsafe {
-            ExecuteKernel::new(&p.debug)
-                .set_arg(&dag.lo)
-                .set_arg(&dag.hi)
-                .set_arg(&dag.split)
+            let mut ek = ExecuteKernel::new(&k.debug);
+            for p in &dag.parts {
+                ek.set_arg(p);
+            }
+            ek.set_arg(&dag.part_shift)
                 .set_arg(&dag.entries)
-                .set_arg(&hb)
+                .set_arg(&k.header)
                 .set_arg(&nb)
                 .set_arg(&n)
                 .set_arg(&ob)
@@ -366,13 +494,34 @@ impl GpuMiner for OpenClMiner {
         .map_err(d)?;
         ev.wait().map_err(d)?;
         let mut w = vec![0u32; out_words];
-        self.read(&ob, &mut w)?;
-        Ok(crate::host::split_debug_words(&w, nonces.len()))
+        self.read(&ob, out_words, &mut w)?;
+        Ok(w.as_chunks::<16>().0.to_vec())
     }
 }
 
-impl OpenClMiner {
-    fn kcfg_results_len(&self) -> usize {
-        usize::try_from(self.kcfg.max_results.saturating_mul(2).saturating_add(1)).unwrap_or(9)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_parts_matches_kernel_contract() {
+        assert_eq!(split_parts(100, 31), Ok(vec![100]));
+        assert_eq!(split_parts(1000, 8), Ok(vec![256, 256, 256, 232]));
+        assert_eq!(split_parts(1024, 8), Ok(vec![256; 4]));
+        assert!(split_parts(0, 8).is_err());
+        assert!(split_parts(63, 31).is_err()); // prefix does not fit
+        assert!(split_parts(1000, 5).is_err()); // part 0 = 32 entries
+        assert!(split_parts(1000, 32).is_err());
+        assert!(split_parts(17 * 64, 6).is_err()); // 17 parts
+        assert_eq!(split_parts(16 * 64, 6).map(|v| v.len()), Ok(16));
+        // Every entry maps into a part, at an index below that part's size.
+        for (entries, shift) in [(1000u32, 8u32), (12_582_912, 22), (5000, 9)] {
+            let parts = split_parts(entries, shift).unwrap_or_default();
+            for base in [0, 1, entries / 2, entries - 1] {
+                let p = base >> shift;
+                let idx = base - (p << shift);
+                assert!(idx < parts[usize::try_from(p).unwrap()]);
+            }
+        }
     }
 }

@@ -32,7 +32,8 @@ fn loop_for(height: u64, backend: Backend) -> LoopProgram {
         &BBC.params,
         prog_seed_of(&BBC.params, height),
         &KernelConfig::default(),
-    );
+    )
+    .unwrap();
     parse_loop(&src).unwrap()
 }
 
@@ -115,7 +116,7 @@ fn random_triples_across_period_and_epoch_boundaries() {
 fn emulation_has_teeth() {
     // Changing one generated statement must change the hash: the comparison is not vacuous.
     let header = h32(HEADER);
-    let src = kernel_source(Backend::Cuda, &BBC.params, 0, &KernelConfig::default());
+    let src = kernel_source(Backend::Cuda, &BBC.params, 0, &KernelConfig::default()).unwrap();
     let line = src
         .lines()
         .find(|l| l.trim_start().starts_with("mix[") && l.contains("* 33u"))
