@@ -111,7 +111,9 @@ its PR.
   `include!`, rustflags / `--cap-lints`). Supply-chain item SC-7 (code that may use
   `unsafe`) should name `bbc-gpu-ffi`.
 * **DLL planting (Windows).** Runtime DLLs load from System32 only; NVRTC only by absolute
-  path after an Authenticode / pinned-hash check (SECURITY.md, docs/MINING.md).
+  path after a pinned SHA3-256 check (or the user's explicit hash opt-in); no signature
+  path (SECURITY.md, docs/MINING.md). A refused `SetDefaultDllDirectories` disables the GPU
+  backends.
 * **Lying node.** getwork v2 binds network, chain id, genesis and algorithm, and the miner
   rebuilds the header and coinbase commitment itself, so a node (or anyone on the path)
   cannot make it mine for another chain or payout. Plain-HTTP getwork is loopback-only.

@@ -44,8 +44,10 @@ GPU runtime requirements:
 On Windows a DLL found by name can be *planted* (the current directory, a writable `PATH`
 entry). The miner therefore never loads NVRTC by bare name and restricts every other
 runtime DLL load (driver `nvcuda.dll`, `OpenCL.dll`) to `System32`
-(`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` at start-up). NVRTC is found in
-this order; the first existing file wins:
+(`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` at start-up). If Windows
+refuses that call (only possible on Windows 7 without KB2533623), the miner prints a
+warning at start-up and every GPU backend refuses to open a device (CPU mining still
+works). NVRTC is found in this order; the first existing file wins:
 
 1. `--nvrtc <PATH>` (on `mine`, `bench`, `devices`): absolute path to the DLL / `.so`, or
    to the directory containing it.
@@ -55,11 +57,14 @@ this order; the first existing file wins:
    loader's `libnvrtc.so.12`.
 
 Relative paths are refused. Before loading, on Windows, the file is opened (no
-write/delete sharing, so it cannot be swapped) and must be **one of**: Authenticode-signed
-by "NVIDIA Corporation" (WinVerifyTrust), or a byte-exact match of a pinned NVIDIA
-release, or a SHA3-256 listed in `BBC_NVRTC_TRUST_SHA3` (comma-separated hex; your own
-explicit decision). NVIDIA currently ships `nvrtc64_120_0.dll` **unsigned** (toolkit and
-pip wheel alike), so the pins are what make the normal case work: SHA3-256 of
+write/delete sharing, so it cannot be swapped) and must be **one of**: a byte-exact match
+of a pinned NVIDIA release, or a SHA3-256 listed in `BBC_NVRTC_TRUST_SHA3`
+(comma-separated hex; your own explicit decision). There is **no signature-based path**:
+NVIDIA ships `nvrtc64_120_0.dll` **unsigned** (toolkit and pip wheel alike), so an
+Authenticode check never matched a real NVRTC, while "any valid signer named NVIDIA
+Corporation" would have admitted any NVIDIA-signed DLL exporting the NVRTC symbols (an
+older build, or one signed with NVIDIA's leaked and revoked 2022 certificates). The SHA3
+pins are the only built-in trust anchor (T6 re-check R2-L3): SHA3-256 of
 `nvrtc64_120_0.dll` and its `nvrtc-builtins64_12x.dll` from CUDA **12.0.140, 12.4.127,
 12.6.85, 12.8.93 and 12.9.86** (redistributable archives; the pip wheel of 12.9.86 is
 byte-identical). NVRTC and its builtins DLL are then loaded from that directory only
@@ -88,9 +93,34 @@ Putting the NVRTC folder on `PATH` is no longer needed and no longer used.
 OpenCL devices cap a single buffer at `CL_DEVICE_MAX_MEM_ALLOC_SIZE` (NVIDIA: 1/4 of VRAM,
 e.g. 2047 MiB on an 8 GB card, below the 3 GiB DAG). The miner splits the DAG into the
 fewest power-of-two-sized buffers (up to 16) that fit that cap and compiles the kernel for
-that layout, so the DAG can grow past the per-buffer cap without failing. Kernel launches
-are sized adaptively to ~100 ms each (well under the ~2 s Windows TDR watchdog), on both
-backends.
+that layout, so the DAG can grow past the per-buffer cap without failing. Because each
+buffer holds a power-of-two number of DAG entries, the usable size of one buffer is the
+largest power of two that fits the cap (for example a 48 MiB cap uses 32 MiB buffers), and
+the error message says so if the DAG cannot fit.
+
+### Kernel launch length (and desktop stutter)
+
+The GPU hashes in short kernel launches, sized adaptively from measured launch times so
+that no single launch comes near the ~2 s Windows TDR watchdog (which resets the display
+driver):
+
+| backend | target per launch | why |
+|---|---|---|
+| CUDA | **250 ms** | fewer launches recover part of the per-launch overhead (measured on an RTX 2070 Super; not yet re-tested with this exact sizer) |
+| OpenCL | **100 ms** | longer launches gained nothing; integrated GPUs drive the display |
+
+* The first launch is tiny (1024 hashes); each launch grows at most 2x and shrinks at once
+  if one ran long. The launch size is also capped at 2^22 hashes (~0.23 s at 18 MH/s).
+* **Safety:** if any launch takes longer than **1 s** (thermal throttling, a game or
+  another program competing for the GPU), the next launch drops to the minimum and the
+  target is **halved for the rest of the session** (repeatedly, down to 10 ms), so a
+  throttled card cannot creep back towards the watchdog.
+* **Desktop stutter:** while a launch runs, the GPU cannot redraw the screen on that card.
+  At 250 ms on the GPU that drives your monitor you may see the desktop, video or mouse
+  stutter while mining. Lower the target with **`BBC_LAUNCH_MS=<ms>`** (clamped to
+  **50..=250**; OpenCL can only be lowered below its 100 ms default). For example
+  `set BBC_LAUNCH_MS=100` (Windows) or `BBC_LAUNCH_MS=100 bbc-miner mine ...` (Linux).
+  Smaller values cost a little hashrate.
 
 Test/diagnostic knobs (not needed for mining): `BBC_OPENCL_MAX_ALLOC_MIB=<n>` (only
 *lowers* the cap, to force a split), `BBC_OPENCL_ALLOW_CPU=1` (list CPU OpenCL devices

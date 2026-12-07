@@ -43,7 +43,12 @@ arguments match the kernel signature. Policy:
   attribute can lower. `scripts/check-unsafe.sh` closes the remaining escape hatches and
   fails CI on: any crate not inheriting the workspace lints (other than the FFI crate's
   pinned tables); any mention of `unsafe_code` in another crate's sources; build scripts
-  (`build.rs` / `build =`); `#[path = …]` (also via `cfg_attr`) and `include!`;
+  (`build.rs` / `build =`); `#[path = …]` (also via `cfg_attr`), `include!` and any
+  other use of the `include` token in code (aliases such as `use core::include as inc`);
+  manifest `path`s that leave the checked tree (dependency paths must be workspace members
+  under `crates/`, target paths must stay in their crate, no `[patch]`/`[replace]`; parsed
+  with a real TOML parser); symlinks among crate sources; module directories named
+  `target` are scanned like any other (only build output is skipped);
   `.cargo/config(.toml)` rustflags or rustc wrappers, `rustflags` in a manifest, and
   lint-lowering flags (`--cap-lints`, `-A`, `-W`) or extra `RUSTFLAGS` in CI scripts and
   workflows; and any attribute in the FFI crate that lowers the unsafe-documentation lints.
@@ -51,9 +56,12 @@ arguments match the kernel signature. Policy:
 * **DLL planting (Windows):** the miner calls `SetDefaultDllDirectories(System32)` first
   thing, so the driver (`nvcuda.dll`) and `OpenCL.dll` load only from `System32`. NVRTC
   (not a system DLL) is loaded only by absolute path (`--nvrtc`, `BBC_NVRTC_PATH`,
-  `CUDA_PATH`), after checking the open, share-locked file is Authenticode-signed by NVIDIA
-  or matches a pinned SHA3-256 of an NVIDIA CUDA 12 release (NVIDIA ships NVRTC unsigned)
-  or a user-supplied hash, and must report version 12.x. Details: docs/MINING.md.
+  `CUDA_PATH`), after checking the open, share-locked file matches a pinned SHA3-256 of an
+  NVIDIA CUDA 12 release or a user-supplied hash (`BBC_NVRTC_TRUST_SHA3`), and must report
+  version 12.x. There is no Authenticode path (T6 re-check R2-L3): NVIDIA ships NVRTC unsigned, and a
+  "signer named NVIDIA Corporation" rule would admit any NVIDIA-signed DLL (downgrades,
+  revoked leaked certificates). If `SetDefaultDllDirectories` fails, the miner warns at
+  start-up and every GPU device-open path fails closed. Details: docs/MINING.md.
   Static imports of a release `.exe` must additionally be linked with
   `/DEPENDENTLOADFLAG:0x800` (release pipeline item; not yet built).
 * The miner is **not consensus code** and holds **no keys**. Every GPU result is

@@ -2,7 +2,7 @@
 
 use crate::host::{DebugHash, GpuError, GpuMiner, dag_geometry, debug_in_chunks, header_words};
 use crate::kernel::{self, Backend, KernelConfig};
-use crate::layout::{DAG_ITEMS_PER_LAUNCH, LaunchSizer, chunked_search};
+use crate::layout::{DAG_ITEMS_PER_LAUNCH, LaunchBackend, LaunchSizer, chunked_search};
 use bbc_gpu_ffi::cuda::{CudaDag, CudaDevice, CudaKernels};
 use bbc_pow::progpow::{self, ProgPowConfig};
 use std::path::Path;
@@ -33,7 +33,7 @@ impl CudaMiner {
             epoch: None,
             dag: None,
             period: None,
-            sizer: LaunchSizer::default(),
+            sizer: LaunchSizer::for_backend(LaunchBackend::Cuda),
         })
     }
 

@@ -1,6 +1,6 @@
 //! `chunked_search` / `LaunchSizer` (T6 re-check): arbitrary ranges, sizer feedback and
-//! hit patterns. Properties: no panic (counts are capped below the known u64::MAX
-//! overflow, R3-L1), contiguous quantum-multiple launches, never wraps the nonce space,
+//! hit patterns. Properties: no panic (counts are capped at 2^36 only to bound the run
+//! time; R3-L1, the u64::MAX overflow, is fixed), contiguous quantum-multiple launches, never wraps the nonce space,
 //! overshoot below one quantum, hits inside the range and at most MAX_HITS.
 #![no_main]
 use arbitrary::Arbitrary;

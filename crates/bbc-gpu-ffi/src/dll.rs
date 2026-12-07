@@ -44,6 +44,22 @@ pub fn harden_dll_search() -> bool {
     }
 }
 
+/// [`harden_dll_search`] or an error: every GPU device-open path calls this, so a GPU
+/// backend fails closed (instead of loading driver DLLs with the default, planting-prone
+/// search order) if Windows refused to restrict the search path.
+pub fn require_hardened_dll_search() -> Result<(), GpuError> {
+    if harden_dll_search() {
+        Ok(())
+    } else {
+        Err(GpuError::NoDevice(DLL_HARDEN_FAILED.into()))
+    }
+}
+
+/// Message for a refused `SetDefaultDllDirectories` (start-up warning and device error).
+pub const DLL_HARDEN_FAILED: &str = "Windows refused SetDefaultDllDirectories (System32-only DLL \
+     search; needs Windows 8+ or KB2533623): GPU backends are disabled because driver DLLs could \
+     be loaded from the current directory or PATH";
+
 /// Where to look for NVRTC, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NvrtcCandidate {
@@ -136,5 +152,6 @@ mod tests {
             ))
         );
         assert!(harden_dll_search());
+        assert_eq!(require_hardened_dll_search(), Ok(()));
     }
 }

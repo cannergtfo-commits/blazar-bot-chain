@@ -23,12 +23,14 @@ cudarc = { version = "=0.19.10", optional = true, default-features = false, feat
 opencl3 = { version = "=0.12.4", optional = true, default-features = false, features = ["dynamic"] }
 # Loads NVRTC by absolute path (already in the tree via cudarc).
 libloading = { version = "=0.9.1", optional = true }
-# Hash pins for NVRTC DLLs that NVIDIA ships without an Authenticode signature.
+# SHA3-256 pins for NVRTC DLLs (the only trust anchor on Windows; NVIDIA ships NVRTC
+# unsigned, so there is no Authenticode path: R2-L3).
 sha3 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-# SetDefaultDllDirectories, LoadLibraryExW flags, WinVerifyTrust (already in the tree via tokio).
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Storage_FileSystem"] }
+# SetDefaultDllDirectories, LoadLibraryExW flags, share-locked file open (already in the
+# tree via tokio).
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
 
 # Own lint table. scripts/check-unsafe.sh requires it to equal [workspace.lints] except:
 # unsafe_code = "allow" (this crate is the audited FFI boundary), unsafe_op_in_unsafe_fn =
