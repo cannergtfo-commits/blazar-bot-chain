@@ -31,6 +31,8 @@ use tracing::{debug, info, warn};
 pub const IDLE: Duration = Duration::from_secs(60);
 /// Handshake deadline.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum interval between our `GetHeaders` to one peer outside IBD.
+pub const GETHEADERS_MIN: Duration = Duration::from_secs(1);
 /// Protocol tick (sync, stall detection, dialing).
 pub const TICK: Duration = Duration::from_millis(500);
 /// A requested block not delivered in this time is re-requested elsewhere.
@@ -166,7 +168,9 @@ impl NetState {
     /// Cool-down key: an IPv4 address as is; an IPv6 address by its /64 (a host can take
     /// any address inside its /64, so the exact address is no key at all) (R2).
     fn cool_key(ip: IpAddr) -> IpAddr {
-        match ip {
+        // An IPv4-mapped IPv6 address (what a dual-stack socket reports for an IPv4 peer)
+        // is the IPv4 host: key it exactly, never by a /64 (R2-a).
+        match ip.to_canonical() {
             IpAddr::V6(v) => {
                 let mut o = v.octets();
                 for b in o.iter_mut().skip(8) {
@@ -192,7 +196,7 @@ impl NetState {
         if self.cooldown_ids.len() < MAX_COOLDOWNS {
             self.cooldown_ids.insert(id, until);
         }
-        if !ip.is_loopback() && self.cooldown_ips.len() < MAX_COOLDOWNS {
+        if !ip.to_canonical().is_loopback() && self.cooldown_ips.len() < MAX_COOLDOWNS {
             self.cooldown_ips.insert(Self::cool_key(ip), until);
         }
     }
@@ -317,7 +321,7 @@ pub fn misbehave(node: &Node, key: u64, v: Violation) {
     let (addr, score, ip, id, close) = (p.addr, p.score, p.addr.ip(), p.node_id, p.close.clone());
     let now = Instant::now();
     let dur = Duration::from_secs(node.cfg.limits.ban_secs);
-    let by = if ip.is_loopback() {
+    let by = if ip.to_canonical().is_loopback() {
         n.bans.ban_id(id, now, dur);
         "node_id"
     } else {
@@ -336,6 +340,18 @@ pub fn misbehave(node: &Node, key: u64, v: Violation) {
     );
     n.bans_issued = n.bans_issued.saturating_add(1);
     close.notify_one();
+}
+
+/// Does a received message cost no bytes? Only replies we asked for, and then only a block
+/// (the window is ours and the body must match its header) or, during IBD, headers. Tx
+/// replies are always charged (R1-b), as are headers outside IBD (R1-a).
+pub fn bytes_are_free(m: &Message, solicited: bool, in_ibd: bool) -> bool {
+    solicited
+        && match m {
+            Message::Block(_) => true,
+            Message::Headers(_) => in_ibd,
+            _ => false,
+        }
 }
 
 /// Byte-bucket burst: at least a full window of in-flight blocks (and one max message),
@@ -418,7 +434,7 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
             _ = stop.wait_for(|v| *v) => return,
         };
         let remote = inc.remote_address();
-        let ip = remote.ip();
+        let ip = remote.ip().to_canonical();
         let now = Instant::now();
         let guard = {
             let mut n = lock(&node.net);
@@ -802,6 +818,8 @@ struct PeerLoop {
     outbound: bool,
     got_addr: bool,
     last_getheaders: Instant,
+    /// A `get_headers` call was too early (outside IBD); the next tick sends it.
+    headers_deferred: bool,
     /// Outstanding `GetHeaders` (send times): a `Headers` reply consumes one and is not
     /// charged to the message bucket.
     headers_asked: VecDeque<Instant>,
@@ -837,7 +855,8 @@ impl PeerLoop {
             node_id,
             outbound,
             got_addr: false,
-            last_getheaders: now,
+            last_getheaders: now.checked_sub(GETHEADERS_MIN).unwrap_or(now),
+            headers_deferred: false,
             headers_asked: VecDeque::new(),
             overrun_since: None,
             overrun: false,
@@ -947,6 +966,14 @@ impl PeerLoop {
 
     fn get_headers(&mut self) {
         let now = Instant::now();
+        // Outside IBD a peer cannot make us ask for headers faster than once per
+        // GETHEADERS_MIN (R1-a: one cheap `Inv` must not buy one `Headers` frame); a call
+        // that is too early is deferred to the next tick.
+        if !self.node.in_ibd() && now.duration_since(self.last_getheaders) < GETHEADERS_MIN {
+            self.headers_deferred = true;
+            return;
+        }
+        self.headers_deferred = false;
         self.last_getheaders = now;
         let locator = if self.node.in_ibd() {
             match self.node.sync_peer() {
@@ -1040,7 +1067,9 @@ impl PeerLoop {
             // IBD is over: free the slot (claim clears it when not in IBD).
             self.node.claim_sync_peer(self.key, &self.node_id);
         }
-        if now.duration_since(self.last_getheaders) > Duration::from_secs(10) {
+        if self.headers_deferred
+            || now.duration_since(self.last_getheaders) > Duration::from_secs(10)
+        {
             self.get_headers();
         }
     }
@@ -1174,15 +1203,18 @@ impl PeerLoop {
                     match r {
                         Ok((m, n)) => {
                             let now = Instant::now();
-                            // Replies we asked for are bounded by our own request window
-                            // (blocks, txs and `GetHeaders` in flight, each credit usable
-                            // once): they cost no message token and no bytes, so an honest
-                            // peer serving a long sync is never throttled or timed out
-                            // (R1). Everything else is charged in full.
-                            let free = self.solicited(&m, now);
-                            let msg = if free { 0.0 } else { 1.0 };
+                            // Replies we asked for cost no message token: they are bounded
+                            // by our own request window (each credit is single-use). Bytes:
+                            // a requested block is free (the window is ours and the body
+                            // must match its header); headers are free only in IBD (a
+                            // peer can inflate the outside-IBD window with cheap `Inv`s,
+                            // R1-a), and tx replies are always charged (R1-b), so honest
+                            // sync is never timed out but relay traffic stays metered.
+                            let solicited = self.solicited(&m, now);
+                            let msg = if solicited { 0.0 } else { 1.0 };
+                            let free_bytes = bytes_are_free(&m, solicited, self.node.in_ibd());
                             #[allow(clippy::cast_precision_loss)]
-                            let bytes = if free { 0.0 } else { n as f64 };
+                            let bytes = if free_bytes { 0.0 } else { n as f64 };
                             if self.charge(msg, bytes, now) {
                                 self.overrun_since = None;
                             } else {

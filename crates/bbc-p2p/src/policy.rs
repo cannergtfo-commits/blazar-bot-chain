@@ -112,10 +112,11 @@ impl BanList {
         }
     }
 
-    /// Ban `ip` (and `id` if known) until `now + dur`.
+    /// Ban `ip` (and `id` if known) until `now + dur`. An IPv4-mapped IPv6 address is
+    /// the same host as its IPv4 address (a dual-stack socket reports IPv4 peers mapped).
     pub fn ban(&mut self, ip: IpAddr, id: Option<NodeId>, now: Instant, dur: Duration) {
         let until = now.checked_add(dur).unwrap_or(now);
-        self.ips.insert(ip, until);
+        self.ips.insert(ip.to_canonical(), until);
         if let Some(id) = id {
             self.ids.insert(id, until);
         }
@@ -150,7 +151,7 @@ impl BanList {
 
     /// Is `ip` banned at `now`?
     pub fn ip_banned(&self, ip: &IpAddr, now: Instant) -> bool {
-        self.ips.get(ip).is_some_and(|t| *t > now)
+        self.ips.get(&ip.to_canonical()).is_some_and(|t| *t > now)
     }
 
     /// Is `id` banned at `now`?
@@ -334,5 +335,17 @@ mod tests {
         assert_eq!(select_inbound_eviction(&peers, 2), Some(4));
         // Only protected peers left: nothing to evict.
         assert_eq!(select_inbound_eviction(&peers[5..], 0), None);
+    }
+
+    #[test]
+    fn mapped_and_native_ipv4_are_one_ban_key() {
+        let mut b = BanList::new(8);
+        let t0 = Instant::now();
+        let mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+        let native: IpAddr = "198.51.100.7".parse().unwrap();
+        b.ban(mapped, None, t0, Duration::from_secs(10));
+        assert!(b.ip_banned(&native, t0) && b.ip_banned(&mapped, t0));
+        assert!(!b.ip_banned(&"::ffff:198.51.100.8".parse().unwrap(), t0));
+        assert_eq!(b.banned_ips(t0), vec![native]);
     }
 }

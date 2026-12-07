@@ -136,9 +136,8 @@ fn peer_score(a: &Node) -> u32 {
 /// the byte budget is at its minimum (10 kB/s) and the peer pushes > 10x the burst with
 /// no throttle, overrun disconnect or score. Cost to us per reply: decode + one id hash
 /// per header (all Known here); an attacker with real forks adds PoW checks.
-/// Expected fix: only free the first reply per ask up to a size/count bound, charge
-/// bytes beyond `max_headers x header_size`, and rate-limit `get_headers()` per peer
-/// (1/s outside IBD).
+/// FIXED (node-ops-r4, R1-a): `get_headers()` is limited to 1/s per peer outside IBD
+/// (deferred to the next tick) and headers replies outside IBD are charged bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn finding_inv_spam_buys_unmetered_headers_bytes() {
     let g = unix_now() - SPACING * 400;
@@ -155,9 +154,9 @@ async fn finding_inv_spam_buys_unmetered_headers_bytes() {
     let b = Node::new(base_cfg(112, g)).unwrap();
     let (addr, _ep) = net::start(a.clone()).unwrap();
     let (mut est, _keep) = raw_peer(&a, &b, addr, 0x71, "127.0.0.1:0").await;
-    let burst = 4 * 1024 * 1024usize;
-    let rounds = (3 * burst / frame) + 2;
-    let (mut asks, mut sent) = (0usize, 0usize);
+    let _ = frame;
+    // 40 one-id Invs in ~1 s: before R1-a each bought a GetHeaders (and a free frame).
+    let rounds = 40usize;
     let t0 = Instant::now();
     for i in 0..rounds {
         let mut id = [0xEE; 32];
@@ -168,42 +167,21 @@ async fn finding_inv_spam_buys_unmetered_headers_bytes() {
                 ids: vec![Hash32(id)],
             })
             .await;
-        // the node answers every Inv with a GetHeaders
-        let mut got = false;
-        for _ in 0..50 {
-            match recv(&mut est, 100).await {
-                Some(Message::GetHeaders { .. }) => {
-                    got = true;
-                    break;
-                }
-                Some(_) => {}
-                None => break,
-            }
-        }
-        assert!(got, "round {i}: no GetHeaders for an Inv of an unknown id");
-        asks += 1;
-        est.send.send(&Message::Headers(headers.clone())).await;
-        sent += frame;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let dt = t0.elapsed().as_secs_f64();
-    eprintln!(
-        "R1-a: {asks} GetHeaders for {rounds} one-id Invs; {} KiB of headers pushed in {dt:.1} s \
-         ({:.0} kB/s) against peer_bytes_per_sec = 10 kB/s, burst {} KiB",
-        sent / 1024,
-        sent as f64 / dt / 1e3,
-        burst / 1024
-    );
-    assert_eq!(
-        asks, rounds,
-        "one GetHeaders per Inv (no per-peer interval)"
-    );
-    assert!(sent > 3 * burst);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut asks = 0usize;
+    while t0.elapsed() < Duration::from_millis(3_200) {
+        if let Some(Message::GetHeaders { .. }) = recv(&mut est, 100).await {
+            asks += 1;
+            est.send.send(&Message::Headers(headers.clone())).await;
+        }
+    }
+    eprintln!("R1-a: {asks} GetHeaders for {rounds} one-id Invs in {:.1} s", t0.elapsed().as_secs_f64());
+    assert!(asks >= 1, "the first Inv is answered");
+    assert!(asks <= 5, "GetHeaders is rate-limited per peer: {asks} for {rounds} Invs");
     let s = a.net.lock().unwrap();
     assert_eq!((s.bans_issued, s.overrun_disconnects), (0, 0));
-    assert_eq!(s.peers.len(), 1, "never throttled or dropped");
     drop(s);
-    assert_eq!(peer_score(&a), 0);
     a.shutdown();
 }
 
@@ -418,7 +396,7 @@ fn id(n: u8) -> bbc_p2p::handshake::NodeId {
     NodeIdentity::from_seed(&[n; 32]).id()
 }
 
-/// Finding R2-a (MEDIUM on a dual-stack public node, none on an IPv4-only bind):
+/// FIXED (node-ops-r4). Finding R2-a (MEDIUM on a dual-stack public node, none on an IPv4-only bind):
 /// `cool_key` zeroes the last 8 bytes of ANY IPv6 address. For an IPv4-mapped address
 /// (`::ffff:a.b.c.d`, which is what a `[::]` dual-stack socket reports for every IPv4
 /// peer; `remote_address()` is not canonicalized) that wipes the `ffff` marker and the
@@ -436,10 +414,11 @@ fn finding_ipv4_mapped_addresses_share_one_cooldown_key() {
     n.cool_down(a, id(1), now);
     assert!(n.ip_cooling(&a, now));
     assert!(
-        n.ip_cooling(&honest, now),
-        "an unrelated IPv4-mapped peer is cooling (R2-a; fixed if false)"
+        !n.ip_cooling(&honest, now),
+        "an unrelated IPv4-mapped peer must not cool (R2-a)"
     );
-    // native IPv4 peers are keyed exactly and unaffected
+    // mapped and native forms of the same host share one key; others are unaffected
+    assert!(n.ip_cooling(&"198.51.100.7".parse().unwrap(), now));
     assert!(!n.ip_cooling(&"203.0.113.99".parse().unwrap(), now));
 }
 
@@ -506,7 +485,7 @@ async fn finding_dual_stack_overrun_locks_out_other_ipv4_peers() {
         eprintln!("kernel reports native IPv4: not affected on this host");
         return;
     }
-    assert!(!ok, "R2-a fixed? an unrelated IPv4 peer was admitted");
+    assert!(ok, "R2-a fixed: an unrelated IPv4 peer is admitted during the cool-down");
     a.shutdown();
 }
 

@@ -425,3 +425,46 @@ fn manual_addresses_never_use_the_addrman_dial_path() {
         "cooling IP is skipped"
     );
 }
+
+/// R1-a / R1-b: which replies are byte-free.
+#[test]
+fn only_requested_blocks_and_ibd_headers_are_byte_free() {
+    use bbc_node::net::bytes_are_free;
+    let blk = {
+        let n = node(73);
+        let (_, t) = n.work(payout(1)).unwrap();
+        Message::Block(Box::new(t.block))
+    };
+    let hdrs = Message::Headers(Vec::new());
+    assert!(bytes_are_free(&blk, true, false) && bytes_are_free(&blk, true, true));
+    assert!(!bytes_are_free(&blk, false, true), "unsolicited is charged");
+    assert!(bytes_are_free(&hdrs, true, true));
+    assert!(
+        !bytes_are_free(&hdrs, true, false),
+        "headers outside IBD are charged"
+    );
+    assert!(!bytes_are_free(&hdrs, false, true));
+    assert!(!bytes_are_free(&Message::Ping(1), true, true));
+}
+
+/// R2-a / R5-a: an IPv4-mapped IPv6 address is the IPv4 host: one cool-down key, never
+/// the /64 bucket, and mapped loopback is loopback.
+#[test]
+fn ipv4_mapped_addresses_key_as_ipv4() {
+    use bbc_node::net::NetState;
+    let mut n = NetState::new(&cfg(74), 3);
+    let now = std::time::Instant::now();
+    let id = NodeIdentity::from_seed(&[5; 32]).id();
+    let mapped: std::net::IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+    n.cool_down(mapped, id, now);
+    assert!(n.ip_cooling(&mapped, now));
+    assert!(
+        n.ip_cooling(&"198.51.100.7".parse().unwrap(), now),
+        "same host as native"
+    );
+    assert!(!n.ip_cooling(&"::ffff:203.0.113.99".parse().unwrap(), now));
+    assert!(!n.ip_cooling(&"::1".parse().unwrap(), now));
+    let lo: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    n.cool_down(lo, NodeIdentity::from_seed(&[6; 32]).id(), now);
+    assert!(!n.ip_cooling(&lo, now) && !n.ip_cooling(&"127.0.0.1".parse().unwrap(), now));
+}

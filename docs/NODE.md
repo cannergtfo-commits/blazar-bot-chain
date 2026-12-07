@@ -95,8 +95,12 @@ to a default.
   `blocks_in_flight` (or one we asked for that moved elsewhere), a tx in `txs_in_flight`,
   and one `Headers` reply per `GetHeaders` we sent (at most 8 outstanding, 60 s TTL).
   Each credit is single-use (a second copy of a requested block is `Unrequested`, R3).
-  Such replies cost **no message tokens and no bytes** (R1): they are bounded by our own
-  request window, so an honest peer serving a long sync faster than
+  Such replies cost **no message tokens**; a requested *block* and, during IBD, a
+  *headers* reply also cost no bytes (R1). Tx replies and headers outside IBD are charged
+  their bytes (R1-a, R1-b), and outside IBD we send a peer a `GetHeaders` at most once per
+  second (`GETHEADERS_MIN`; an early call is deferred to the next tick), so a cheap `Inv`
+  cannot buy an unmetered `Headers` frame. Blocks are bounded by our own request window,
+  so an honest peer serving a long sync faster than
   `peer_bytes_per_sec` is neither throttled nor timed out (test `tests/net.rs`
   `bandwidth_bound_sync_is_never_throttled`: 12,000 blocks with the byte budget at its
   minimum). Everything else (announcements, pings, requests from the peer) is charged to
@@ -430,7 +434,11 @@ side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
   node-ops-r2: N1 (RateLimited bans; soak run2), N2, N3 (documented), N4, N7, N8
   (docs/DEPENDENCIES.md corrected), N9 (manual-peer re-dial without backoff). Fixed in
   node-ops-r3 (HoS review of 8c1ab00): R1 (bandwidth-bound honest sync), R2, R3, R4, R5,
-  R6 (docs; the receipt itself is still not cross-checked, N6).
+  R6 (docs; the receipt itself is still not cross-checked, N6). Fixed in node-ops-r4
+  (HoS review of 5ea783a): R2-a / R5-a (an IPv4-mapped IPv6 address is canonicalized to
+  IPv4 before keying cool-downs and bans and in the loopback checks), R1-a, R1-b. Open
+  (INFO): R4-a (the log escape also escapes valid marks, punctuation and emoji; safe,
+  only unreadable).
 * ASN-based netgroups, anchors and feeler connections; compact blocks.
 * Per-identity (rather than per-connection) build budgets; the global budget bounds
   reconnect churn.
