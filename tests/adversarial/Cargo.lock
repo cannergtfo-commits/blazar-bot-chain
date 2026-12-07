@@ -262,6 +262,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "wat",
 ]
 
 [[package]]
