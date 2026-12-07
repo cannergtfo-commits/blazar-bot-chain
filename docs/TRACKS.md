@@ -107,9 +107,20 @@ received within one block interval, decide with T3 relay data).
 **Status (branch `wave2-t3-node`):** implemented; acceptance tests: `bbc-p2p`
 `mitm_relay_of_identity_proof_is_rejected`, `non_hybrid_groups_rejected`,
 `eclipse_simulation_keeps_an_honest_outbound_peer`; adversarial `million_tx_flood_stays_bounded`;
-codec fuzz targets `p2p_decode` and `p2p_handshake` (smoke-run in CI-adjacent
-`scripts/fuzz-smoke.sh`; the ≥ 1 h run per codec is still to be done and logged before the
-HoS gate: `cargo fuzz run p2p_decode -- -max_total_time=3600`, same for `p2p_handshake`).
+codec fuzz targets `p2p_decode` and `p2p_handshake`. 1 h acceptance runs (2026-12-06,
+18:25:54–19:25:55 America/Los_Angeles, in parallel, one process each, address sanitizer,
+binaries from HEAD 5c6527c, corpus and artifacts under `/var/tmp/bbc-t3-1hfuzz`; seeded
+from the 45 s smoke corpora). Both clean: no crashes, no timeouts (`slowest_unit_time_sec`
+0), no artifacts.
+
+| Target | Runs | Time | cov | ft | corp | exec/s | peak RSS | new units |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| `p2p_decode` | 231,321,880 | 3601 s | 1267 | 3810 | 530 / 107 KiB | 64,238 | 556 MiB | 368 |
+| `p2p_handshake` | 216,696 | 3601 s | 1325 | 2936 | 300 / 30 KiB | 60 | 397 MiB | 241 |
+
+`p2p_handshake` is slower because 1 in 8 inputs signs an ML-DSA-65 proof. A leftover
+`crash-bcdeee15…` artifact from 16:59 PT on an older binary (15 bytes) does not reproduce
+on 5c6527c.
 Node wiring, limits and deferrals: [NODE.md](NODE.md).
 
 **Merging with `wave2-t6-miner` (getwork v2 / coinbase).** This branch adopted T6's
