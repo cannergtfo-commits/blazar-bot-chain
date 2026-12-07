@@ -262,8 +262,18 @@ overturn any of these before launch.
 * Exemptions so a node can always leave a wrong or low-work chain (otherwise the guard
   would make a fresh or eclipsed node permanently stuck): the guard is off while
   recovering at startup, in IBD, while the active tip's work is below `min_chain_work`,
-  and while the configured (or release) `checkpoint` is not on the active chain. On
-  restart the header recovery skips a stored header that contradicts the checkpoint.
+  while the configured (or release) `checkpoint` is not on the active chain, and when
+  **neither** `min_chain_work` nor a checkpoint is set (`reason = unanchored`). This last
+  case is the shipped testnet default (RG-1): a fresh node that first activates a cheap
+  chain longer than N must still be able to switch to a later, heavier honest chain.
+  Once either anchor is set, the guard is enforced after the chain reaches it. On
+  restart the header recovery skips a stored header that contradicts the checkpoint or
+  a persisted operator invalidation.
+* Operator invalidations and a pending reconsider override are persisted in
+  `data_dir/reorg-operator` (RG-2) and re-applied before start-up recovery, so a restart
+  does not silently re-adopt an invalidated branch. A reconsider override also exempts
+  that root and its descendants from the pre-PoW `TooDeep` header bound (RG-3) and
+  expires after 8 hours if it never becomes active.
 * DoS: refusal happens only after PoW verification **and** after the branch out-works
   the active chain (so alerts are credible); a parked branch is removed from the index
   (bounded state: ≤ 64 parked branches, ≤ 200,000 refused ids, ≤ 64 alerts, oldest

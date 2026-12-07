@@ -303,6 +303,8 @@ pub struct ChainManager {
     readmit: VecDeque<SignedTx>,
     /// Reorg guard bookkeeping (parked branches, operator records, alerts).
     guard: ReorgGuard,
+    /// `data_dir/reorg-operator` when the node has a persistent store.
+    persist_path: Option<std::path::PathBuf>,
 }
 
 /// Tx errors that prove the relaying peer sent garbage whatever the state or timing
@@ -404,6 +406,7 @@ impl ChainManager {
             rejects,
             readmit: VecDeque::new(),
             guard: ReorgGuard::default(),
+            persist_path: None,
         })
     }
 
@@ -501,6 +504,59 @@ impl ChainManager {
     /// or below a verified persistent snapshot (see [`Self::recover`]).
     pub fn set_recovery_full_pow(&mut self, on: bool) {
         self.recovery_full_pow = on;
+    }
+
+    /// Load persisted operator records (and the reconsider override) from `path` and
+    /// write later changes there. Must be called before [`Self::recover`]. A present but
+    /// unreadable file is an error so a restart cannot silently drop an invalidation.
+    pub fn set_guard_file(&mut self, path: std::path::PathBuf) -> Result<(), String> {
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        if path.exists() {
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("reorg-operator: read: {}", e.kind()))?;
+            self.guard.load_persist(&bytes).map_err(|e| {
+                format!(
+                    "reorg-operator: {e} (delete the file to start without persisted invalidations)"
+                )
+            })?;
+            tracing::info!(
+                target: "bbc_node::chain",
+                path = %path.display(),
+                operator_records = self.guard.count(RecordKind::Operator),
+                allow = self.guard.allow.is_some(),
+                "loaded persisted operator reorg records"
+            );
+        }
+        self.persist_path = Some(path);
+        Ok(())
+    }
+
+    fn persist_operator(&self) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        if !self.guard.has_persistable() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        match self.guard.persist_bytes() {
+            Ok(bytes) => {
+                if let Err(e) = crate::reorg_guard::write_atomic(path, &bytes) {
+                    tracing::error!(
+                        target: "bbc_node::chain",
+                        path = %path.display(),
+                        error = %e,
+                        "failed to persist operator reorg records"
+                    );
+                }
+            }
+            Err(e) => tracing::error!(
+                target: "bbc_node::chain",
+                error = e,
+                "failed to encode operator reorg records"
+            ),
+        }
     }
 
     /// The configured minimum chain work.
@@ -610,9 +666,12 @@ impl ChainManager {
         // Fork depth and checkpoint floor, before any PoW work. During IBD the depth rule
         // is off: headers are only stored after presync proved `min_chain_work`, and a
         // long low-work chain must never make the honest chain look "too deep".
+        // A live reconsider override also skips TooDeep so the operator can re-download
+        // a parked branch after the active tip has grown past `header_depth` (RG-3).
         let tip_h = self.header_tip_height();
         let depth = self.limits.header_depth();
-        let fp_h = if self.in_ibd() {
+        let allow_deep = self.header_under_allow(h, now);
+        let fp_h = if self.in_ibd() || allow_deep {
             let fp = self
                 .index
                 .fork_point(&h.prev_id, u64::MAX)
@@ -965,7 +1024,7 @@ impl ChainManager {
             // Backstop for the guard in `insert_verified` (the active tip may have moved
             // since): never disconnect more than `max_reorg_depth` blocks.
             self.settle_guard(now);
-            if self.guard_blocks_switch() {
+            if self.guard_blocks_switch(now) {
                 break;
             }
             let fork = self.fork_with_best();
@@ -1035,10 +1094,18 @@ impl ChainManager {
             self.log_activation(&act, old_tip, old_height);
         }
         // A reconsidered branch is active again: back to the normal policy.
-        if let Some((h, id)) = self.guard.allow
-            && self.active_at(h) == Some(id)
+        if self.guard.expire_allow(now) {
+            tracing::warn!(
+                target: "bbc_node::chain",
+                "reconsider override expired unused; back to the normal reorg policy"
+            );
+            self.persist_operator();
+        }
+        if let Some(a) = self.guard.allow
+            && self.active_at(a.height) == Some(a.id)
         {
-            self.guard.allow = None;
+            self.guard.clear_allow();
+            self.persist_operator();
         }
         // Re-admit transactions of disconnected blocks (best effort, bounded by the pool),
         // lowest nonce first per sender so chains spanning several disconnected blocks
@@ -1280,20 +1347,76 @@ impl ChainManager {
     /// Whether the reorg guard is enforced now: not during start-up recovery or IBD, and
     /// only once the active chain has `min_chain_work` and contains the configured
     /// checkpoint (a node still syncing toward a known-good chain must be able to leave
-    /// a low-work or wrong-side chain however deep the switch).
+    /// a low-work or wrong-side chain however deep the switch). Off when neither
+    /// `min_chain_work` nor a checkpoint is set (RG-1: a fresh node must still follow
+    /// the most-work chain it later sees).
     pub fn guard_enforced(&self) -> bool {
-        if self.recovering || self.in_ibd() {
-            return false;
+        self.guard_reason().enforced()
+    }
+
+    /// Why the guard is on or off.
+    pub fn guard_reason(&self) -> crate::reorg_guard::GuardReason {
+        use crate::reorg_guard::GuardReason;
+        if self.recovering {
+            return GuardReason::Recovering;
+        }
+        if self.in_ibd() {
+            return GuardReason::Ibd;
+        }
+        let anchored = self.min_chain_work != bbc_types::U256::ZERO || self.checkpoint.is_some();
+        if !anchored {
+            return GuardReason::Unanchored;
         }
         let active_work = self
             .index
             .work_of(&self.tip_id())
             .unwrap_or(bbc_types::U256::ZERO);
         if active_work < self.min_chain_work {
-            return false;
+            return GuardReason::BelowMinWork;
         }
-        self.checkpoint
-            .is_none_or(|(ch, cid)| self.active_at(ch) == Some(cid))
+        if let Some((ch, cid)) = self.checkpoint
+            && self.active_at(ch) != Some(cid)
+        {
+            return GuardReason::CheckpointPending;
+        }
+        GuardReason::Enforced
+    }
+
+    /// `h` is the live reconsider root, or a descendant of it already linking through
+    /// headers in the index.
+    fn header_under_allow(&self, h: &bbc_types::BlockHeader, now: u64) -> bool {
+        let Some(a) = self.guard.live_allow(now) else {
+            return false;
+        };
+        let id = h.id();
+        if id == a.id || h.prev_id == a.id {
+            return true;
+        }
+        self.is_descendant_of(&h.prev_id, &a.id, a.height)
+    }
+
+    fn is_descendant_of(&self, id: &Hash32, ancestor: &Hash32, ancestor_height: u64) -> bool {
+        if id == ancestor {
+            return true;
+        }
+        let mut cur = *id;
+        // Bounded: cannot walk past the ancestor's height.
+        for _ in 0..1_000_000u32 {
+            let Some(h) = self.index.header(&cur) else {
+                return false;
+            };
+            if h.height < ancestor_height {
+                return false;
+            }
+            if cur == *ancestor {
+                return true;
+            }
+            if h.height == ancestor_height {
+                return false;
+            }
+            cur = h.prev_id;
+        }
+        false
     }
 
     /// Active blocks a switch to the best header chain would disconnect.
@@ -1304,19 +1427,19 @@ impl ChainManager {
 
     /// The best header chain is still too deep to adopt (guard enforced, no override):
     /// only possible if [`Self::settle_guard`] hit its round limit.
-    fn guard_blocks_switch(&self) -> bool {
+    fn guard_blocks_switch(&self, now: u64) -> bool {
         if !self.guard_enforced() {
             return false;
         }
         let (fork, depth) = self.switch_depth();
-        depth > self.limits.max_reorg_depth && !self.allowed(fork)
+        depth > self.limits.max_reorg_depth && !self.allowed(fork, now)
     }
 
     /// Operator override (reconsider): the best chain contains the reconsidered block.
-    fn allowed(&self, fork: u64) -> bool {
+    fn allowed(&self, fork: u64, now: u64) -> bool {
         self.guard
-            .allow
-            .is_some_and(|(h, id)| h > fork && self.index.best_at(h) == Some(id))
+            .live_allow(now)
+            .is_some_and(|a| a.height > fork && self.index.best_at(a.height) == Some(a.id))
     }
 
     /// Park branches until adopting the best header chain disconnects at most
@@ -1342,7 +1465,14 @@ impl ChainManager {
         }
         let (fork, depth) = self.switch_depth();
         let max = self.limits.max_reorg_depth;
-        if depth <= max || self.allowed(fork) {
+        if self.guard.expire_allow(now) {
+            tracing::warn!(
+                target: "bbc_node::chain",
+                "reconsider override expired unused; back to the normal reorg policy"
+            );
+            self.persist_operator();
+        }
+        if depth <= max || self.allowed(fork, now) {
             return None;
         }
         let root_height = fork.saturating_add(1);
@@ -1406,6 +1536,7 @@ impl ChainManager {
             max_reorg_depth: self.limits.max_reorg_depth,
             recommended_confirmations: self.limits.recommended_confirmations(),
             enforced: self.guard_enforced(),
+            reason: self.guard_reason().as_str(),
             refused_total: self.guard.refused_total,
             deep_headers_refused: self.guard.deep_headers(),
             last_refused_unix: self.guard.last_refused_unix,
@@ -1418,8 +1549,8 @@ impl ChainManager {
     /// Operator: treat block `id` and its descendants as invalid (split recovery). If it
     /// is active, the chain is disconnected to its parent first; the node then follows
     /// the best remaining branch (still under the guard). Bodies are kept on disk so
-    /// [`Self::reconsider_block`] can restore them. Not persisted across restarts (use a
-    /// checkpoint for that, docs/RUNBOOK-51.md).
+    /// [`Self::reconsider_block`] can restore them. Persisted under `data_dir/reorg-operator`
+    /// when the node has a store (RG-2); a checkpoint still pins the choice for new nodes.
     pub fn invalidate_block(
         &mut self,
         id: &Hash32,
@@ -1454,10 +1585,10 @@ impl ChainManager {
         }
         let removed = self.index.remove_subtree(id);
         let headers = u64::try_from(removed.len()).unwrap_or(u64::MAX);
-        if let Some((_, a)) = self.guard.allow
-            && removed.contains(&a)
+        if let Some(a) = self.guard.allow
+            && removed.contains(&a.id)
         {
-            self.guard.allow = None;
+            self.guard.clear_allow();
         }
         self.guard.add(Record {
             root: *id,
@@ -1465,6 +1596,7 @@ impl ChainManager {
             ids: removed,
             kind: RecordKind::Operator,
         });
+        self.persist_operator();
         let more = self.activate();
         if !back.is_empty() {
             self.queue_readmit(back);
@@ -1513,7 +1645,9 @@ impl ChainManager {
         now: u64,
     ) -> Result<OperatorOutcome, OperatorError> {
         let rec = self.guard.take(id).ok_or(OperatorError::NotFound)?;
-        self.guard.allow = Some((rec.root_height, rec.root));
+        self.guard
+            .set_allow(rec.root_height, rec.root, now, self.tip_height());
+        self.persist_operator();
         let mut hs: Vec<BlockHeader> = rec
             .ids
             .iter()
@@ -1832,6 +1966,11 @@ impl ChainManager {
             return true;
         }
         if self.invalid.contains(&id) || !self.index.contains(&h.prev_id) {
+            return false;
+        }
+        // Persisted operator invalidations (RG-2): do not rebuild the branch, or start-up
+        // `activate()` would re-adopt it when the switch is within N.
+        if self.guard.is_refused(&id) || self.guard.is_refused(&h.prev_id) {
             return false;
         }
         // A checkpoint added to the config (split recovery, docs/RUNBOOK-51.md) also

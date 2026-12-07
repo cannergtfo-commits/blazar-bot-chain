@@ -145,6 +145,12 @@ included on BBC and have it survive reorgs. Recommendations (testnet defaults):
   still covers twice it, and the typical 48 h / 24 h split leaves ≥ 20 h either way.
   Do not shorten `Δ` below `2 × recommended_confirmations × 60 s` (blocks at half speed)
   plus your inclusion budget; re-check it whenever `recommended_confirmations` changes.
+* Swap bots must read `bbc_chainInfo.finality.reorg_guard_enforced` (or
+  `bbc_getReorgAlerts.enforced`) on **their own** node and must not treat depth as
+  final while it is false (initial sync, below `min_chain_work`, checkpoint not yet
+  active, or `reason = unanchored` when neither is configured). The guard is local
+  policy: a counterparty's node may use a different `max_reorg_depth`, or have the
+  guard off. On `deep_reorg_refused`, stop quoting until operators resolve it.
 * The HTLC contract only requires `timeout > now` (and at most 172,800 blocks away); it
   does **not** enforce these minimums. Responders refuse to quote or lock when
   `T_A − h < recommended_confirmations` (lock) `+ (T_B − now)` (in blocks at 15 s) `+ Δ`

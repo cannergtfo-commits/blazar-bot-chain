@@ -83,6 +83,7 @@ async fn guard_survives_a_snapshot_restart() {
     let mk = |d: Option<&Path>, seed: u8| {
         let mut c = conf(d, seed);
         c.limits.max_fork_header_depth = 1_000;
+        c.min_chain_work = Some("1".into());
         c
     };
     let x = Node::new(mk(Some(&dir), 72)).unwrap();

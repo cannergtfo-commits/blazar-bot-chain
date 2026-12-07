@@ -246,6 +246,7 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     let mut n = Network::new(&c.net.bin, &root, unix_now() - 60);
     let opts = NodeOpts {
         max_reorg_depth: 16,
+        min_chain_work: Some("1".into()),
         ..Default::default()
     };
     let x = n.add("X", opts.clone());

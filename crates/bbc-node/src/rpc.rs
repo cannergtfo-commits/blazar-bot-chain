@@ -123,6 +123,7 @@ impl StateBackend for NodeBackend {
                     max_reorg_depth: st.max_reorg_depth,
                     recommended_confirmations: st.recommended_confirmations,
                     reorg_guard_enforced: st.enforced,
+                    reorg_guard_reason: st.reason.to_string(),
                     reorgs_refused: st.refused_total,
                 }
             }),
@@ -582,6 +583,7 @@ impl StateBackend for NodeBackend {
             max_reorg_depth: st.max_reorg_depth,
             recommended_confirmations: st.recommended_confirmations,
             enforced: st.enforced,
+            reason: st.reason.to_string(),
             refused_total: st.refused_total,
             deep_headers_refused: st.deep_headers_refused,
             last_refused_unix: st.last_refused_unix,

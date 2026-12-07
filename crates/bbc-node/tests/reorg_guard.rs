@@ -30,6 +30,8 @@ const N: u64 = 5;
 fn guarded(seed: u8, f: impl FnOnce(&mut NodeConfig)) -> Arc<Node> {
     let mut c = cfg(seed);
     c.limits.max_reorg_depth = N;
+    // Anchor the guard (RG-1): without min_chain_work or a checkpoint it stays off.
+    c.min_chain_work = Some("1".into());
     f(&mut c);
     Node::new(c).unwrap()
 }
@@ -413,13 +415,25 @@ async fn operator_methods_need_opt_in_and_a_local_caller() {
     let local = Caller {
         admin: false,
         loopback: true,
+        forwarded: false,
     };
     let admin = Caller {
         admin: true,
         loopback: true,
+        forwarded: false,
     };
     let remote = Caller::default();
-    for (api, caller) in [(&off, local), (&off, admin), (&on, remote)] {
+    let forwarded = Caller {
+        admin: true,
+        loopback: true,
+        forwarded: true,
+    };
+    for (api, caller) in [
+        (&off, local),
+        (&off, admin),
+        (&on, remote),
+        (&on, forwarded),
+    ] {
         for m in ["admin_invalidateBlock", "admin_reconsiderBlock"] {
             let r = rpc(api, m, json!({ "id": b3 }), caller);
             assert_eq!(r["error"]["code"], -32601, "{m}: {r}");

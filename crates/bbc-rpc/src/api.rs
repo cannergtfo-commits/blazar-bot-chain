@@ -135,6 +135,10 @@ pub struct Caller {
     /// Mining methods (`bbc_getWork`, `bbc_submitWork`) require it: plain-HTTP work could
     /// be rewritten on the path (docs/MINING-RPC.md).
     pub loopback: bool,
+    /// The request carried a forwarding header (`X-Forwarded-For`, …). Operator methods
+    /// are refused when this is set, even with an admin token (the operator listener
+    /// must not be proxied).
+    pub forwarded: bool,
 }
 
 /// Methods only served to [`Caller::loopback`] callers.
@@ -407,7 +411,8 @@ impl Api {
                     && !(m.name == "admin_peers" && self.cfg.peer_list && caller.loopback)
                     && !(OPERATOR_METHODS.contains(&m.name)
                         && self.cfg.operator_methods
-                        && caller.loopback) =>
+                        && caller.loopback
+                        && !caller.forwarded) =>
             {
                 // Indistinguishable from an unknown method to non-admin callers.
                 return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
@@ -419,6 +424,10 @@ impl Api {
                 ));
             }
             _ => {}
+        }
+        if OPERATOR_METHODS.contains(&m.name) && caller.forwarded {
+            // Even an admin token on a proxied operator port is refused (RG-4).
+            return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
         }
         if LOOPBACK_ONLY.contains(&m.name) && !caller.loopback {
             // Same answer as an unknown method: remote callers learn nothing.

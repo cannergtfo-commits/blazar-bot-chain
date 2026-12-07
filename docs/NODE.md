@@ -207,19 +207,23 @@ an alert is recorded. `activate()` re-checks before every switch (backstop). A r
 exactly N blocks is accepted. Bounds: 64 parked branches, 200,000 refused ids, 64 alerts
 (oldest evicted).
 
-* **Off** (`reorg_guard_enforced = false`) while recovering at start-up, in IBD, while the
-  active tip's work is below `min_chain_work`, and while the configured or release
-  `checkpoint` is not on the active chain: a fresh or wrong-side node can always move to
-  the honest chain. Recovery skips a stored header that contradicts the checkpoint.
+* **Off** (`reorg_guard_enforced = false`, `reason` tells you why) while recovering at
+  start-up, in IBD, while the active tip's work is below `min_chain_work`, while the
+  configured or release `checkpoint` is not on the active chain, and when **neither**
+  `min_chain_work` nor a checkpoint is set (`reason = unanchored`; the shipped testnet
+  default). In those cases a fresh or wrong-side node can always move to the honest
+  (most-work) chain. Once either anchor is set, the guard is on after the chain reaches
+  it. Recovery skips a stored header that contradicts the checkpoint or a persisted
+  operator invalidation.
 * **Reporting:** ERROR `REORG REFUSED …` (3, then at most 1 per minute), and
   `bbc_getReorgAlerts` (REST `GET /v1/reorg-alerts`, MCP `bbc_get_reorg_alerts`):
-  `{max_reorg_depth, recommended_confirmations, enforced, refused_total,
+  `{max_reorg_depth, recommended_confirmations, enforced, reason, refused_total,
   deep_headers_refused, last_refused_unix, parked_branches, operator_invalidated,
   alerts: [{seq, unix_time, kind, fork_height, depth, active_height, active_tip,
   branch_root, branch_tip, branch_height, headers}]}` (newest first; kinds
   `deep_reorg_refused`, `operator_invalidate`, `operator_reconsider`). `bbc_chainInfo`
   carries `finality {max_reorg_depth, recommended_confirmations, reorg_guard_enforced,
-  reorgs_refused}`; `recommended_confirmations = max_reorg_depth + 20`.
+  reorg_guard_reason, reorgs_refused}`; `recommended_confirmations = max_reorg_depth + 20`.
 * **Operator control** (`rpc_operator_methods = true`, operator listener only, loopback
   caller only; method-not-found everywhere else, admin token or not; not on MCP):
   * `admin_invalidateBlock {id}`: marks the block and its descendants invalid on this
@@ -232,7 +236,11 @@ exactly N blocks is accepted. Bounds: 64 parked branches, 200,000 refused ids, 6
     branch once even if it is deeper than N.
   * Both return `{block, height, disconnected, connected, headers, tip_height, tip}`;
     refusals are `-32011` with `data.reason` (`not found`, `genesis`, `checkpoint`,
-    `too many`, …). A restart forgets invalidations: persist a choice with `checkpoint`.
+    `too many`, …). Invalidations and an unused reconsider override are persisted in
+    `data_dir/reorg-operator` (checksummed; a corrupt file refuses start-up). A
+    reconsidered parked branch is exempt from the pre-PoW `TooDeep` bound until the
+    override expires (8 hours) or the branch becomes active. Still ship a `checkpoint`
+    so other nodes follow the same choice.
 
 Tests: `bbc-node/tests/reorg_guard.rs`, `reorg_depth_restart.rs`
 `guard_survives_a_snapshot_restart`, config tests, e2e `reorg_cap`.

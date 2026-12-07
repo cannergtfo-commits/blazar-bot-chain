@@ -45,8 +45,11 @@ pub struct FinalityInfo {
     /// Confirmations to wait before treating a payment as final on this node
     /// (`max_reorg_depth + 20`; always more than `max_reorg_depth`).
     pub recommended_confirmations: u64,
-    /// Whether the guard is enforced now (off during initial sync).
+    /// Whether the guard is enforced now (off during initial sync, when unanchored, …).
     pub reorg_guard_enforced: bool,
+    /// Why it is on or off: `enforced`, `recovering`, `ibd`, `below_min_chain_work`,
+    /// `checkpoint_pending`, or `unanchored` (neither `min_chain_work` nor a checkpoint).
+    pub reorg_guard_reason: String,
     /// Deep reorgs refused since the node started (non-zero: see `bbc_getReorgAlerts`).
     pub reorgs_refused: u64,
 }
@@ -87,8 +90,10 @@ pub struct ReorgStatusInfo {
     pub max_reorg_depth: u64,
     /// `max_reorg_depth + 20`.
     pub recommended_confirmations: u64,
-    /// Enforced now (off in IBD, below `min_chain_work` or the checkpoint).
+    /// Enforced now.
     pub enforced: bool,
+    /// Why it is on or off (same strings as `FinalityInfo::reorg_guard_reason`).
+    pub reason: String,
     /// Deep reorgs refused since start.
     pub refused_total: u64,
     /// Unverified deep-fork headers refused before PoW since start (no alert).

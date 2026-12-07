@@ -12,9 +12,13 @@ For node operators, pool operators, exchanges and market makers. Background: SPE
   refuses its headers. This is node policy, not consensus: such a branch is still valid,
   and a node with a different N (or one that was offline) may follow it. A refusal
   therefore means **the network may be split**. It is always an incident.
-* The guard is off during initial sync, while the chain is below `min_chain_work`, and
-  until the configured/release checkpoint is on the active chain, so a new node follows
-  the most-work chain it can find (pin `min_chain_work` and a checkpoint in releases).
+* The guard is off during initial sync, while the chain is below `min_chain_work`, until
+  the configured/release checkpoint is on the active chain, and whenever **neither**
+  `min_chain_work` nor a checkpoint is set (`reason = unanchored`, the shipped testnet
+  default). In those cases a node still follows the most-work chain it sees, so a fresh
+  node that was first shown a cheap chain can move to the honest one. Pin
+  `min_chain_work` and a checkpoint in releases: once either is set, the guard is on
+  and a cheap first chain would stick.
 
 ## 1. Detection
 
@@ -98,8 +102,9 @@ curl -s 127.0.0.1:8646 -d '{"jsonrpc":"2.0","id":1,"method":"admin_invalidateBlo
   N. For a refused (parked) branch the bodies were dropped, so the node re-downloads it
   from peers that have it: make sure it is connected to at least one (`connect = [...]`).
   Check `bbc_chainInfo` until `tip` equals the agreed tip.
-* `admin_invalidateBlock` is in memory only (max 256 at a time) and is lost on restart.
-  The block at or below the checkpoint and genesis cannot be invalidated.
+* `admin_invalidateBlock` is kept across restarts in `data_dir/reorg-operator` (max 256
+  at a time). The block at or below the checkpoint and genesis cannot be invalidated.
+  A checkpoint is still required so *other* nodes and new nodes follow the same choice.
 * Each call adds an `operator_invalidate` / `operator_reconsider` alert (audit trail) and
   a WARN log line.
 
@@ -150,6 +155,16 @@ After the decision, pin it so restarts and new nodes follow it:
 
 * A reorg of **≤ N** blocks is accepted by design; only confirmations protect against it.
 * A partition that mines more than N blocks needs manual action on the losing side.
-* New nodes rely on the release `min_chain_work` and checkpoint; testnet has no release
-  checkpoint yet, so a fresh testnet node takes the most-work chain it sees (the node logs
-  a WARN at start-up when neither is set).
+* New nodes rely on the release `min_chain_work` and checkpoint. Testnet ships neither
+  yet, so a fresh testnet node is *unanchored*: the guard is off and it follows the
+  most-work chain it is shown (a WARN is logged at start-up). Set one of them before
+  you treat `recommended_confirmations` as a hard floor.
+* Operator invalidations and an unused reconsider override are written to
+  `data_dir/reorg-operator` and survive a restart. A present but unreadable file
+  refuses start-up (delete it only if you intend to drop those invalidations).
+  A restart without that file (or an in-memory node) still forgets them; a checkpoint
+  is what new nodes and other operators follow.
+* Reconsidering a parked branch after the active tip has grown past `header_depth`
+  still works: the override exempts that root and its descendants from the pre-PoW
+  `TooDeep` bound. The override expires after 8 hours if the branch never becomes
+  active; call `admin_reconsiderBlock` again if you still want it.

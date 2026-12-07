@@ -33,6 +33,8 @@ pub const IDLE: Duration = Duration::from_secs(60);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Minimum interval between our `GetHeaders` to one peer outside IBD.
 pub const GETHEADERS_MIN: Duration = Duration::from_secs(1);
+/// After a peer serves a parked branch, do not keep asking it for headers (RG-5).
+pub const PARKED_MEMO: Duration = Duration::from_secs(10 * 60);
 /// Protocol tick (sync, stall detection, dialing).
 pub const TICK: Duration = Duration::from_millis(500);
 /// A requested block not delivered in this time is re-requested elsewhere.
@@ -814,6 +816,9 @@ struct PeerLoop {
     overrun_since: Option<Instant>,
     /// Disconnected for a sustained overrun (cool-down, no ban).
     overrun: bool,
+    /// This peer recently served a parked (refused) branch: skip further GetHeaders
+    /// until this instant (cleared if it later gives us a useful header).
+    parked_until: Option<Instant>,
 }
 
 impl PeerLoop {
@@ -847,6 +852,7 @@ impl PeerLoop {
             headers_asked: VecDeque::new(),
             overrun_since: None,
             overrun: false,
+            parked_until: None,
         }
     }
 
@@ -953,6 +959,10 @@ impl PeerLoop {
 
     fn get_headers(&mut self) {
         let now = Instant::now();
+        if self.parked_until.is_some_and(|t| now < t) {
+            return;
+        }
+        self.parked_until = None;
         // Outside IBD a peer cannot make us ask for headers faster than once per
         // GETHEADERS_MIN (R1-a: one cheap `Inv` must not buy one `Headers` frame); a call
         // that is too early is deferred to the next tick.
@@ -1153,7 +1163,10 @@ impl PeerLoop {
             prev = Some(h.id());
             match node.process_header(self.key, h).await {
                 HeaderOutcome::Known => {}
-                HeaderOutcome::Added(_) => new = true,
+                HeaderOutcome::Added(_) => {
+                    self.parked_until = None;
+                    new = true;
+                }
                 HeaderOutcome::PowInvalid => {
                     self.bad(Violation::InvalidPow);
                     return false;
@@ -1168,6 +1181,10 @@ impl PeerLoop {
                 HeaderOutcome::Rejected(r) if r.provable() => {
                     self.bad(Violation::InvalidBlock);
                     return false;
+                }
+                HeaderOutcome::Rejected(HeaderReject::Parked) => {
+                    self.parked_until = Instant::now().checked_add(PARKED_MEMO);
+                    break;
                 }
                 HeaderOutcome::Rejected(_) | HeaderOutcome::Busy => break,
             }

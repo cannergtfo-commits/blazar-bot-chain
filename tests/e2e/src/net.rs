@@ -21,6 +21,8 @@ pub struct NodeOpts {
     /// Proxied-listener mode: `rpc_trust_loopback = false` on `rpc_bind` plus an operator
     /// listener (`rpc_operator_bind`, see [`NodeProc::operator_addr`]).
     pub proxied: bool,
+    /// Release-pinned minimum chain work (hex). Set in `reorg_cap` so the guard is on.
+    pub min_chain_work: Option<String>,
 }
 
 impl Default for NodeOpts {
@@ -32,6 +34,7 @@ impl Default for NodeOpts {
             rpc_ip: "127.0.0.1".into(),
             recovery_full_pow: false,
             proxied: false,
+            min_chain_work: None,
         }
     }
 }
@@ -183,6 +186,13 @@ impl Network {
             n.mcp_addr,
             n.opts.max_reorg_depth,
         );
+        if let Some(w) = &n.opts.min_chain_work {
+            let insert = format!("min_chain_work = \"{w}\"\n");
+            let Some(i) = s.find("[limits]") else {
+                panic!("config template lost [limits]");
+            };
+            s.insert_str(i, &insert);
+        }
         if let Some(op) = n.operator_addr {
             let insert = format!("rpc_trust_loopback = false\nrpc_operator_bind = \"{op}\"\n");
             let Some(i) = s.find("[limits]") else {

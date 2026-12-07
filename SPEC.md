@@ -400,7 +400,8 @@ miner-influenced, so contracts must not use them for randomness or tight deadlin
   that would disconnect more than `max_reorg_depth` blocks (default 100 on testnet and
   mainnet, 1,000 on regtest), logs an ERROR, counts it and reports it through
   `bbc_getReorgAlerts` (RPC, REST, MCP). Block validity is unchanged. The policy is off
-  in IBD, below `min_chain_work` and before the checkpoint is reached. Operators resolve a
+  in IBD, below `min_chain_work`, before the checkpoint is reached, and when neither
+  `min_chain_work` nor a checkpoint is configured. Operators resolve a
   split with loopback-only `admin_invalidateBlock` / `admin_reconsiderBlock` and a
   checkpoint (docs/RUNBOOK-51.md). Release binaries may embed **hard-coded checkpoints**
   (as Bitcoin once did) with no online signing key. See decision D3.

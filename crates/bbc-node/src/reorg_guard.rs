@@ -15,8 +15,11 @@
 //! * the ERROR line is rate limited ([`ALERT_LOG`]).
 
 use crate::logging::Budget;
+use bbc_crypto::tagged_hash;
 use bbc_types::Hash32;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Parked (policy-refused) branch records kept; the oldest is forgotten first.
@@ -29,6 +32,71 @@ pub const MAX_REFUSED_IDS: usize = 200_000;
 pub const MAX_ALERTS: usize = 64;
 /// The refused-reorg ERROR line: 3 at once, then one a minute (with a suppressed count).
 pub static ALERT_LOG: Budget = Budget::new(1.0 / 60.0, 3.0);
+/// A reconsider override expires after this many seconds if it never becomes active (RG-6).
+pub const ALLOW_TTL_SECS: u64 = 8 * 60 * 60;
+/// File name under `data_dir` for persisted operator records and the allow override.
+pub const OPERATOR_FILE: &str = "reorg-operator";
+/// Domain tag of the persist-file checksum.
+const PERSIST_TAG: &str = "BBC/node/reorg-operator/v1";
+
+/// Why the reorg guard is on or off (RPC `reason` / `reorg_guard_reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardReason {
+    /// Policy is active.
+    Enforced,
+    /// Start-up recovery (headers are being rebuilt).
+    Recovering,
+    /// Best header work is still below `min_chain_work`.
+    Ibd,
+    /// The active tip's work is below `min_chain_work`.
+    BelowMinWork,
+    /// A checkpoint is configured but is not yet on the active chain.
+    CheckpointPending,
+    /// Neither `min_chain_work` nor a checkpoint is set: a fresh node must still be
+    /// able to leave a cheap chain (RG-1).
+    Unanchored,
+}
+
+impl GuardReason {
+    /// Whether the policy is applied.
+    pub fn enforced(self) -> bool {
+        matches!(self, GuardReason::Enforced)
+    }
+
+    /// Stable string for RPC / logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuardReason::Enforced => "enforced",
+            GuardReason::Recovering => "recovering",
+            GuardReason::Ibd => "ibd",
+            GuardReason::BelowMinWork => "below_min_chain_work",
+            GuardReason::CheckpointPending => "checkpoint_pending",
+            GuardReason::Unanchored => "unanchored",
+        }
+    }
+}
+
+/// Operator override from a reconsider: a branch containing `(height, id)` may be
+/// adopted however deep the switch. Cleared once it is active, replaced, expired, or
+/// covered by a later invalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allow {
+    /// Height of the reconsidered root.
+    pub height: u64,
+    /// Reconsidered root.
+    pub id: Hash32,
+    /// Unix time the override was set.
+    pub set_unix: u64,
+    /// Active tip height when it was set (informational).
+    pub set_tip: u64,
+}
+
+impl Allow {
+    /// Still in force at `now`.
+    pub fn live(self, now: u64) -> bool {
+        now.saturating_sub(self.set_unix) <= ALLOW_TTL_SECS
+    }
+}
 
 /// What an alert reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,9 +178,8 @@ pub struct Record {
 pub struct ReorgGuard {
     records: VecDeque<Record>,
     refused: HashMap<Hash32, Hash32>,
-    /// Operator override from a reconsider: a branch containing `(height, id)` may be
-    /// adopted however deep the switch (cleared once it is active or replaced).
-    pub allow: Option<(u64, Hash32)>,
+    /// Operator override from a reconsider (see [`Allow`]).
+    pub allow: Option<Allow>,
     alerts: VecDeque<ReorgAlert>,
     seq: u64,
     /// Deep reorgs refused (parked branches) since start.
@@ -214,6 +281,205 @@ impl ReorgGuard {
     pub fn alerts(&self) -> Vec<ReorgAlert> {
         self.alerts.iter().rev().cloned().collect()
     }
+
+    /// Set the one-shot reconsider override.
+    pub fn set_allow(&mut self, height: u64, id: Hash32, now: u64, tip: u64) {
+        self.allow = Some(Allow {
+            height,
+            id,
+            set_unix: now,
+            set_tip: tip,
+        });
+    }
+
+    /// Drop the override.
+    pub fn clear_allow(&mut self) {
+        self.allow = None;
+    }
+
+    /// Drop the override if its TTL has passed. Returns true if it was dropped.
+    pub fn expire_allow(&mut self, now: u64) -> bool {
+        if self.allow.is_some_and(|a| !a.live(now)) {
+            self.allow = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The live override at `now`, if any.
+    pub fn live_allow(&self, now: u64) -> Option<Allow> {
+        self.allow.filter(|a| a.live(now))
+    }
+
+    /// Encode operator records and the allow override for the persist file.
+    pub fn persist_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        let records: Vec<PersistRecord> = self
+            .records
+            .iter()
+            .filter(|r| r.kind == RecordKind::Operator)
+            .map(|r| PersistRecord {
+                root: r.root.to_hex(),
+                root_height: r.root_height,
+                ids: r.ids.iter().map(Hash32::to_hex).collect(),
+                kind: "operator".into(),
+            })
+            .collect();
+        let allow = self.allow.map(|a| PersistAllow {
+            height: a.height,
+            id: a.id.to_hex(),
+            set_unix: a.set_unix,
+            set_tip: a.set_tip,
+        });
+        let body = PersistBody {
+            v: 1,
+            records,
+            allow,
+        };
+        let json = serde_json::to_vec(&body).map_err(|_| "encode")?;
+        let mac = tagged_hash(PERSIST_TAG, &[&json]);
+        let mut out = mac.to_hex().into_bytes();
+        out.push(b'\n');
+        out.extend_from_slice(&json);
+        Ok(out)
+    }
+
+    /// Whether there is anything to keep across a restart.
+    pub fn has_persistable(&self) -> bool {
+        self.allow.is_some() || self.records.iter().any(|r| r.kind == RecordKind::Operator)
+    }
+
+    /// Load operator records and the allow override from a persist file (replaces any
+    /// existing operator records).
+    pub fn load_persist(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let nl = bytes.iter().position(|b| *b == b'\n').ok_or("truncated")?;
+        let (mac_line, json) = bytes.split_at(nl);
+        let json = json.get(1..).ok_or("truncated")?;
+        let mac_hex = std::str::from_utf8(mac_line).map_err(|_| "checksum")?;
+        let mac_bytes = hex::decode(mac_hex).map_err(|_| "checksum")?;
+        if mac_bytes.len() != 32 {
+            return Err("checksum");
+        }
+        let mut mac = [0u8; 32];
+        mac.copy_from_slice(&mac_bytes);
+        let expect = tagged_hash(PERSIST_TAG, &[json]);
+        if mac != expect.0 {
+            return Err("checksum");
+        }
+        let body: PersistBody = serde_json::from_slice(json).map_err(|_| "json")?;
+        if body.v != 1 {
+            return Err("version");
+        }
+        if body.records.len() > MAX_OPERATOR {
+            return Err("too many records");
+        }
+        let mut recs = Vec::new();
+        let mut ids = 0usize;
+        for r in body.records {
+            if r.kind != "operator" {
+                return Err("kind");
+            }
+            let root = parse_hex32(&r.root).ok_or("hash")?;
+            let mut rec_ids = Vec::with_capacity(r.ids.len());
+            for h in r.ids {
+                rec_ids.push(parse_hex32(&h).ok_or("hash")?);
+            }
+            if !rec_ids.contains(&root) {
+                rec_ids.insert(0, root);
+            }
+            ids = ids.saturating_add(rec_ids.len());
+            if ids > MAX_REFUSED_IDS {
+                return Err("too many ids");
+            }
+            recs.push(Record {
+                root,
+                root_height: r.root_height,
+                ids: rec_ids,
+                kind: RecordKind::Operator,
+            });
+        }
+        let allow = match body.allow {
+            None => None,
+            Some(a) => Some(Allow {
+                height: a.height,
+                id: parse_hex32(&a.id).ok_or("hash")?,
+                set_unix: a.set_unix,
+                set_tip: a.set_tip,
+            }),
+        };
+        // Install only after the whole file validated.
+        let parked: Vec<Record> = self
+            .records
+            .iter()
+            .filter(|r| r.kind == RecordKind::Parked)
+            .cloned()
+            .collect();
+        self.records.clear();
+        self.refused.clear();
+        self.allow = allow;
+        for r in recs {
+            let _ = self.add(r);
+        }
+        for r in parked {
+            let _ = self.add(r);
+        }
+        Ok(())
+    }
+}
+
+fn parse_hex32(s: &str) -> Option<Hash32> {
+    let t = s.strip_prefix("0x").unwrap_or(s);
+    let b = hex::decode(t).ok()?;
+    let a: [u8; 32] = b.try_into().ok()?;
+    Some(Hash32(a))
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistBody {
+    v: u32,
+    records: Vec<PersistRecord>,
+    allow: Option<PersistAllow>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistRecord {
+    root: String,
+    root_height: u64,
+    ids: Vec<String>,
+    kind: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistAllow {
+    height: u64,
+    id: String,
+    set_unix: u64,
+    set_tip: u64,
+}
+
+/// Atomically write `bytes` to `path` (same pattern as the block store).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    match std::fs::write(&tmp, bytes) {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.kind().to_string());
+        }
+    }
+    if let Ok(f) = std::fs::File::open(&tmp) {
+        let _ = f.sync_all();
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.kind().to_string()
+    })?;
+    if let Some(parent) = path.parent()
+        && let Ok(d) = std::fs::File::open(parent)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Snapshot of the guard for RPC / MCP.
@@ -223,9 +489,10 @@ pub struct ReorgStatus {
     pub max_reorg_depth: u64,
     /// `max_reorg_depth + CONFIRMATION_MARGIN`.
     pub recommended_confirmations: u64,
-    /// Whether the guard is enforced right now (off in IBD, below `min_chain_work` or the
-    /// configured checkpoint).
+    /// Whether the guard is enforced right now.
     pub enforced: bool,
+    /// Why it is on or off ([`GuardReason::as_str`]).
+    pub reason: &'static str,
     /// Deep reorgs refused since start.
     pub refused_total: u64,
     /// Unverified deep-fork headers refused before PoW since start.
@@ -307,5 +574,29 @@ mod tests {
         assert_eq!(g.alerts()[0].seq, (MAX_ALERTS + 11) as u64);
         assert_eq!(g.refused_total, (MAX_ALERTS + 10) as u64);
         assert_eq!(g.last_refused_unix, Some(7));
+    }
+
+    #[test]
+    fn persist_roundtrip_keeps_operator_records_and_allow() {
+        let mut g = ReorgGuard::default();
+        g.add(rec(1, 3, RecordKind::Operator));
+        g.add(rec(2, 2, RecordKind::Parked));
+        g.set_allow(9, Hash32([9; 32]), 100, 8);
+        let bytes = g.persist_bytes().unwrap();
+        let mut h = ReorgGuard::default();
+        h.load_persist(&bytes).unwrap();
+        assert!(h.is_refused(&Hash32([1; 32])));
+        assert!(
+            !h.is_refused(&Hash32([2; 32])),
+            "parked records are not persisted"
+        );
+        let a = h.live_allow(100).unwrap();
+        assert_eq!(a.height, 9);
+        assert_eq!(a.id, Hash32([9; 32]));
+        assert!(h.expire_allow(100 + ALLOW_TTL_SECS + 1));
+        assert!(h.live_allow(100 + ALLOW_TTL_SECS + 1).is_none());
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(ReorgGuard::default().load_persist(&bad).is_err());
     }
 }

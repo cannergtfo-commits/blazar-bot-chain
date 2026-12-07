@@ -28,6 +28,7 @@ fn call(a: &Api, m: &str, params: Value) -> Value {
     let c = Caller {
         admin: false,
         loopback: true,
+        forwarded: false,
     };
     jsonrpc::handle(a, body.to_string().as_bytes(), c).unwrap()
 }

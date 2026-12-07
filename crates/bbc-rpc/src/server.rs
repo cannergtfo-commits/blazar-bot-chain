@@ -501,6 +501,7 @@ impl AppState {
         Caller {
             admin,
             loopback: self.is_local(peer, headers),
+            forwarded: forwarded(headers),
         }
     }
 }

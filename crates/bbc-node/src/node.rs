@@ -227,6 +227,10 @@ impl Node {
             let mut c = lock(&node.chain);
             c.set_min_chain_work(min_work);
             c.set_recovery_full_pow(node.cfg.recovery_full_pow);
+            if let Some(dir) = &node.cfg.data_dir {
+                c.set_guard_file(dir.join(crate::reorg_guard::OPERATOR_FILE))
+                    .map_err(NodeError::Config)?;
+            }
             let t = std::time::Instant::now();
             let rep = c.recover(&node.gate, unix_now());
             let took = t.elapsed();

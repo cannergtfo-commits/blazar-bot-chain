@@ -82,7 +82,7 @@ fn main() {
                 tracing::warn!(
                     target: "bbc_node",
                     network = %cfg.network,
-                    "no min_chain_work and no checkpoint: initial sync trusts the most-work chain it is shown (docs/RUNBOOK-51.md)"
+                    "no min_chain_work and no checkpoint: the reorg guard is off (unanchored) until one is set, and initial sync follows the most-work chain it is shown (docs/RUNBOOK-51.md)"
                 );
             }
             if cfg.limits.max_reorg_depth < 60 {
