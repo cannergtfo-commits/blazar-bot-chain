@@ -631,6 +631,28 @@ async fn finding_missing_configured_header_collapses_all_clients_silently() {
     // The 10 s window is the same limiter as E3-a (proven there). Other tests in this
     // file also send header-less requests on a proxied listener, so a global count
     // can go up by more than one when tests run in parallel.
+
+    // Present-but-empty and unparsable values also share the peer bucket and WARN (E4-f).
+    let mid = missing.load(Ordering::SeqCst);
+    let p2 = listener(proxied_cfg("x-forwarded-for")).await;
+    status(p2, b"X-Forwarded-For: \r\n").await;
+    status(p2, b"X-Forwarded-For: unknown\r\n").await;
+    status(p2, b"X-Forwarded-For: 198.51.100.9,\r\n").await;
+    assert!(
+        missing.load(Ordering::SeqCst) > mid,
+        "empty or unparsable configured header must WARN"
+    );
+    for _ in 0..8 {
+        let st = status(p2, b"X-Forwarded-For: unknown\r\n").await;
+        if limited(&st) {
+            let st = status(p2, b"").await;
+            assert!(
+                limited(&st),
+                "unparsable XFF must share the peer bucket: {st}"
+            );
+            break;
+        }
+    }
 }
 
 /// HoS E4-c: /48 coarsening was dropped. Honest users who share a /48 keep their own
@@ -706,8 +728,20 @@ fn finding_nginx_example_is_correct_but_limits_ipv6_per_address() {
         "example must not rely on X-Real-IP"
     );
     assert!(sec.contains("limit_req_status 429"));
-    assert!(sec.contains("map $remote_addr") && sec.contains("/64 aggregation"));
+    assert!(sec.contains("/64 aggregation"));
+    assert!(
+        sec.contains("js_set $bbc_client") && sec.contains("bbc-proxy-client-key"),
+        "example must use njs / the reference script, not a compressed-IPv6-blind map"
+    );
+    assert!(
+        !sec.contains("~*^((?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}):"),
+        "the broken four-group regex must not stay as the live map (E5-a)"
+    );
     assert!(sec.contains("rate=200r/s"));
     assert!(sec.contains("real_ip_header") && sec.contains("set_real_ip_from"));
     assert!(sec.contains("Do not lower") || sec.contains("do not lower"));
+    assert!(
+        sec.contains("voids the global-cap guarantee"),
+        "lowering max_clients must be documented as voiding the 200 r/s guarantee (E5-b)"
+    );
 }
