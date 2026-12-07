@@ -88,10 +88,19 @@ fn atomic_swaps_ht_c_uses_recommended_confirmations() {
     );
     assert!(doc.contains("recommended_confirmations"));
     let dec = read("docs/DECISIONS.md");
-    // Pin the leftover decision note so a later cleanup is deliberate.
+    // RG4-a: the decision note is closed now that the reorg-guard merge landed.
     assert!(
-        dec.contains("Deferred to the reorg-guard merge"),
-        "expected the stale deferred note (RG4-a) to still be present"
+        !dec.contains("Deferred to the reorg-guard merge"),
+        "stale deferred W3R4-c note is still in DECISIONS"
+    );
+    assert!(
+        dec.contains("Done (fixed in the reorg-guard merge)"),
+        "DECISIONS should mark W3R4-c done"
+    );
+    assert_eq!(
+        dec.matches("### W3-15").count(),
+        1,
+        "duplicate ### W3-15 heading"
     );
 }
 
