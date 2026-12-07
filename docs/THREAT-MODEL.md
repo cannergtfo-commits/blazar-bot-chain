@@ -108,7 +108,11 @@ its PR.
 * **Unsafe surface.** GPU driver FFI is confined to `crates/bbc-gpu-ffi`; every other
   crate (including `bbc-miner-gpu` and `bbc-miner`) is `forbid(unsafe_code)`, and
   `scripts/check-unsafe.sh` rejects the out-of-band bypasses (build scripts, `#[path]`,
-  `include!`, rustflags / `--cap-lints`). Supply-chain item SC-7 (code that may use
+  `include!`, rustflags / `--cap-lints`, non-allowlisted `.cargo/config`, members outside
+  `crates/`) as a text pass, and `scripts/check-build-inputs.py` backs it with the
+  compiler's view (`cargo metadata` members/sources, rustc dep-info: every file a target
+  read is inside its crate). Limits: Windows-only code and doctests are text-scanned only
+  on the Linux CI runner; Cargo config outside the checkout is out of scope. Supply-chain item SC-7 (code that may use
   `unsafe`) should name `bbc-gpu-ffi`.
 * **DLL planting (Windows).** Runtime DLLs load from System32 only; NVRTC only by absolute
   path after a pinned SHA3-256 check (or the user's explicit hash opt-in); no signature

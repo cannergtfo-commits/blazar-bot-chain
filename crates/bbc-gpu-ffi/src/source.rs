@@ -346,7 +346,8 @@ fn statement_ok(line: &str) -> bool {
 /// `data = c_dag[offset];`, `data = <math of mix[A], mix[B]>;`, a merge
 /// `mix[R] = (mix[R] * 33u) + S;` / `(mix[R] ^ S) * 33u;` / `pp_rotl|pp_rotr(mix[R], Ku) ^ S;`
 /// with `S` in `data, d0..d3` and `K` in `1..=31`, or `(void)data;` / `(void)offset;`.
-/// Every register index is a literal below 32.
+/// Every register index is a literal below 32, and each `data = c_dag[offset];` must follow
+/// its own `offset = mix[R] % 4096u;` (R4-L2).
 pub fn check_loop_shapes(src: &str) -> Result<(), String> {
     let mut lines = src.lines();
     let first = lines.next().unwrap_or("");
@@ -370,6 +371,7 @@ pub fn check_loop_shapes(src: &str) -> Result<(), String> {
         return Err("unexpected function header".into());
     }
     let mut closed = false;
+    let mut offset_ready = false;
     for l in lines {
         let t = l.trim();
         if closed {
@@ -387,6 +389,19 @@ pub fn check_loop_shapes(src: &str) -> Result<(), String> {
         }
         if !statement_ok(t) {
             return Err(format!("statement shape not allowed: {t:?}"));
+        }
+        // R4-L2: a cache read must consume an `offset` assigned (and reduced % 4096u) by
+        // the statement shape above since the last read; never an uninitialised or reused
+        // offset. A (re)declaration resets it.
+        if t == "data = c_dag[offset];" {
+            if !offset_ready {
+                return Err("cache read of an unassigned offset".into());
+            }
+            offset_ready = false;
+        } else if t.starts_with("offset = ") {
+            offset_ready = true;
+        } else if t == "unsigned int offset;" {
+            offset_ready = false;
         }
     }
     if closed {
@@ -644,6 +659,28 @@ mod tests {
         ] {
             assert!(validate_loop(&body(bad)).is_err(), "accepted: {bad}");
         }
+        // R4-L2: the cache read needs a fresh, reduced offset each time.
+        let unassigned = format!(
+            "{LOOP_BEGIN}: prog_seed=1 cnt_cache=1 cnt_math=1 */\n\
+             PP_FN void bbc_progpow_loop(unsigned int *mix, PP_CDAG const unsigned int *c_dag,\n\
+             unsigned int d0, unsigned int d1, unsigned int d2, unsigned int d3) {{\n\
+             unsigned int data;\n    unsigned int offset;\n    data = c_dag[offset];\n\
+             (void)data;\n    (void)offset;\n}}\n{LOOP_END}\n"
+        );
+        assert!(validate_loop(&unassigned).is_err());
+        assert!(validate_loop(&body("    data = c_dag[offset];")).is_err()); // reused offset
+        assert!(
+            validate_loop(&body(
+                "    offset = mix[2] % 4096u;\n    data = c_dag[offset];"
+            ))
+            .is_ok()
+        );
+        assert!(
+            validate_loop(&body(
+                "    offset = mix[2] % 4096u;\n    unsigned int offset;\n    data = c_dag[offset];"
+            ))
+            .is_err()
+        );
         // Header and trailer are fixed.
         assert!(validate_loop(&l.replace("unsigned int *mix", "unsigned int *mix2")).is_err());
         assert!(validate_loop(&l.replace("}\n/* END", "}\n(void)data;\n/* END")).is_err());

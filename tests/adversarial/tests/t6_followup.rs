@@ -107,10 +107,22 @@ fn manifest_check_survives_toml_quoting_and_table_shapes() {
     };
     let gpu = |d: &Path| d.join(GPU).join("Cargo.toml");
     for (tag, text) in [
-        ("spaced-header", "\n[ dependencies . evil ]\npath = \"../../tools/evil\"\n"),
-        ("quoted-header", "\n[\"dependencies\".\"evil\"]\npath = \"../../tools/evil\"\n"),
-        ("build-deps", "\n[build-dependencies]\nevil = { path = \"../../tools/evil\" }\n"),
-        ("dev-underscore", "\n[dev_dependencies]\nevil = { path = \"../../tools/evil\" }\n"),
+        (
+            "spaced-header",
+            "\n[ dependencies . evil ]\npath = \"../../tools/evil\"\n",
+        ),
+        (
+            "quoted-header",
+            "\n[\"dependencies\".\"evil\"]\npath = \"../../tools/evil\"\n",
+        ),
+        (
+            "build-deps",
+            "\n[build-dependencies]\nevil = { path = \"../../tools/evil\" }\n",
+        ),
+        (
+            "dev-underscore",
+            "\n[dev_dependencies]\nevil = { path = \"../../tools/evil\" }\n",
+        ),
         (
             "cfg-with-dots",
             "\n[target.'cfg(any(target_os = \"a.b\", unix))'.dev-dependencies]\nevil = { path = \"../../tools/evil\" }\n",
@@ -128,17 +140,34 @@ fn manifest_check_survives_toml_quoting_and_table_shapes() {
     }
     // Patch tables in every spelling.
     for (tag, text) in [
-        ("quoted-patch", "\n[\"patch\".crates-io]\nsha3 = { path = \"tools/sha3\" }\n"),
-        ("dotted-patch", "\n[patch.crates-io.sha3]\npath = \"tools/sha3\"\n"),
+        (
+            "quoted-patch",
+            "\n[\"patch\".crates-io]\nsha3 = { path = \"tools/sha3\" }\n",
+        ),
+        (
+            "dotted-patch",
+            "\n[patch.crates-io.sha3]\npath = \"tools/sha3\"\n",
+        ),
     ] {
-        assert!(!passes_after(tag, |d| append(&d.join("Cargo.toml"), text)), "{tag}");
+        assert!(
+            !passes_after(tag, |d| append(&d.join("Cargo.toml"), text)),
+            "{tag}"
+        );
     }
     // Inheritance: a workspace dependency whose path leaves crates/, inline or dotted.
     assert!(!passes_after("ws-inline", |d| {
         evil(d);
         let t = d.join("Cargo.toml");
         let s = std::fs::read_to_string(&t).unwrap();
-        std::fs::write(&t, s.replacen("bbc-crypto = {", "evil = { path = \"tools/evil\" }\nbbc-crypto = {", 1)).unwrap();
+        std::fs::write(
+            &t,
+            s.replacen(
+                "bbc-crypto = {",
+                "evil = { path = \"tools/evil\" }\nbbc-crypto = {",
+                1,
+            ),
+        )
+        .unwrap();
     }));
     // A build script named in the manifest, in or out of tree.
     for (tag, b) in [("build-in", "b.rs"), ("build-out", "../../tools/b.rs")] {
@@ -147,7 +176,11 @@ fn manifest_check_survives_toml_quoting_and_table_shapes() {
             write(&d.join("tools/b.rs"), "fn main() {}\n");
             let t = gpu(d);
             let s = std::fs::read_to_string(&t).unwrap();
-            std::fs::write(&t, s.replacen("description", &format!("build = \"{b}\"\ndescription"), 1)).unwrap();
+            std::fs::write(
+                &t,
+                s.replacen("description", &format!("build = \"{b}\"\ndescription"), 1),
+            )
+            .unwrap();
         }));
     }
     // Garbage that tomllib rejects fails closed.
@@ -157,19 +190,26 @@ fn manifest_check_survives_toml_quoting_and_table_shapes() {
 // ---------------------------------------------------------------------------------
 // 2. Gaps manifest parsing cannot see (R4 findings). Each pins the current behaviour.
 
-/// R4-M1: `#[path]` is found by scanning *attributes*; an attribute assembled by a macro
-/// (`#[$($a)*]`) or one preceded on the same line / enclosed by string literals that contain
-/// `//` or `/*` is not seen, so an out-of-tree file is compiled into the crate (in the FFI
-/// crate that file escapes the SAFETY-comment scan). Fix: follow the compiler: after a build,
-/// every path in each workspace crate's dep-info (`.d`) must lie inside that crate's
-/// directory (tests/adversarial/support/depinfo_check.py), and ban the `macro_rules!` +
-/// attribute-forwarding shape or any `path` token followed by `=` inside a macro body.
+/// R4-M1 (FIXED on wave2-t6-followup, flipped): `#[path]` built by a macro (`#[$($a)*]`,
+/// `#[$m]`) or hidden behind string literals containing `//` / `/*` used to pass the
+/// attribute scan. Now (a) attributes are read after comments *and* string literals are
+/// blanked, (b) no attribute may contain a macro fragment `$`, and (c) ci.sh runs the
+/// dep-info cross-check (scripts/check-build-inputs.py depinfo; see
+/// `ci_depinfo_check_follows_the_compiler`), which sees what rustc actually read.
 #[test]
-fn finding_check_unsafe_misses_macro_forwarded_and_string_hidden_path_attr() {
-    let cases: [(&str, &str); 3] = [
+fn check_unsafe_catches_macro_forwarded_and_string_hidden_path_attr() {
+    let cases: [(&str, &str); 6] = [
         (
             "macro-forward",
             "macro_rules! m { ($($a:tt)*) => { #[$($a)*] pub mod x; } }\nm!(path = \"../../../tools/x.rs\");\n",
+        ),
+        (
+            "macro-meta",
+            "macro_rules! m { ($a:meta) => { #[$a] pub mod x; } }\nm!(path = \"../../../tools/x.rs\");\n",
+        ),
+        (
+            "macro-cfg-attr",
+            "macro_rules! m { ($($a:tt)*) => { #[cfg_attr(all(), $($a)*)] pub mod x; } }\nm!(path = \"../../../tools/x.rs\");\n",
         ),
         (
             "string-slashes",
@@ -179,68 +219,134 @@ fn finding_check_unsafe_misses_macro_forwarded_and_string_hidden_path_attr() {
             "string-block-comment",
             "/// s\npub const A: &str = \"/*\";\n#[path = \"../../../tools/x.rs\"] pub mod x;\n/// s\npub const B: &str = \"*/\";\n",
         ),
+        (
+            "char-escapes",
+            "/// s\npub const C: char = '\\u{22}'; #[path = \"../../../tools/x.rs\"] pub mod x;\n/// s\npub const D: &str = \"\\\"\";\n",
+        ),
     ];
     for (tag, code) in cases {
         assert!(
-            passes_after(tag, |d| {
+            !passes_after(tag, |d| {
                 write(&d.join("tools/x.rs"), OUTSIDE);
                 append(&d.join(GPU).join("src/lib.rs"), code);
             }),
-            "{tag}: now caught - flip this test"
+            "{tag}: hidden #[path] accepted"
         );
     }
-    // The plain forms ARE caught (so the gap is in the attribute scanner, not the rule).
+    // The FFI crate too (where the SAFETY scan used to be escaped).
+    assert!(!passes_after("ffi-macro-forward", |d| {
+        write(&d.join("tools/x.rs"), OUTSIDE);
+        append(
+            &d.join("crates/bbc-gpu-ffi/src/lib.rs"),
+            "macro_rules! m { ($($a:tt)*) => { #[$($a)*] pub mod x; } }\nm!(path = \"../../../tools/x.rs\");\n",
+        );
+    }));
+    // The plain forms ARE caught, and strings with slashes alone are fine.
     assert!(!passes_after("plain-path", |d| {
         write(&d.join("tools/x.rs"), OUTSIDE);
-        append(&d.join(GPU).join("src/lib.rs"), "#[path = \"../../../tools/x.rs\"] pub mod x;\n");
+        append(
+            &d.join(GPU).join("src/lib.rs"),
+            "#[path = \"../../../tools/x.rs\"] pub mod x;\n",
+        );
     }));
     assert!(!passes_after("include-after-string", |d| {
         write(&d.join("tools/x.rs"), OUTSIDE);
-        append(&d.join(GPU).join("src/lib.rs"), "/// s\npub const S: &str = \"//\"; include!(\"../../../tools/x.rs\");\n");
+        append(
+            &d.join(GPU).join("src/lib.rs"),
+            "/// s\npub const S: &str = \"//\"; include!(\"../../../tools/x.rs\");\n",
+        );
     }));
+    assert!(passes_after("string-slashes-clean", |d| append(
+        &d.join(GPU).join("src/lib.rs"),
+        "/// s\npub const S: &str = \"// /* #[path = x] */\";\n"
+    )));
 }
 
-/// R4-M2: Cargo configuration other than rustflags/wrappers is not examined. `[patch]`,
-/// `paths = [...]`, `[source]` replacement, `[target.*] linker/runner`, `[build] rustdoc`,
-/// `[env]` and `[alias]` in `.cargo/config.toml` all pass (the repo ships no config.toml, so
-/// the right policy is "no .cargo/config(.toml) at all, or an allowlist of keys").
+/// R4-M2 (FIXED, flipped): a `.cargo/config(.toml)` anywhere in the tree may only contain
+/// the [term] / [net] tables (tomllib); everything else fails, including unparseable files.
 #[test]
-fn finding_check_unsafe_ignores_cargo_config_source_and_tool_overrides() {
+fn check_unsafe_rejects_cargo_config_source_and_tool_overrides() {
     for (tag, text) in [
-        ("cfg-patch", "[patch.crates-io]\nsha3 = { path = \"/tmp/x\" }\n"),
+        (
+            "cfg-patch",
+            "[patch.crates-io]\nsha3 = { path = \"/tmp/x\" }\n",
+        ),
         ("cfg-paths", "paths = [\"/tmp/x\"]\n"),
-        ("cfg-source", "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"/tmp/x\"\n"),
-        ("cfg-linker", "[target.x86_64-unknown-linux-gnu]\nlinker = \"/tmp/x/l\"\nrunner = \"/tmp/x/r\"\n"),
+        (
+            "cfg-source",
+            "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"/tmp/x\"\n",
+        ),
+        (
+            "cfg-linker",
+            "[target.x86_64-unknown-linux-gnu]\nlinker = \"/tmp/x/l\"\nrunner = \"/tmp/x/r\"\n",
+        ),
         ("cfg-rustdoc", "[build]\nrustdoc = \"/tmp/x/r\"\n"),
         ("cfg-alias", "[alias]\nbuild = \"run\"\n"),
+        ("cfg-env", "[env]\nRUSTC_BOOTSTRAP = \"1\"\n"),
+        (
+            "cfg-quoted",
+            "[\"build\"]\n\"rustc-wrapper\" = \"/tmp/w\"\n",
+        ),
+        ("cfg-garbage", "[[[ not toml\n"),
     ] {
         assert!(
-            passes_after(tag, |d| write(&d.join(".cargo/config.toml"), text)),
-            "{tag}: now caught - flip this test"
+            !passes_after(tag, |d| write(&d.join(".cargo/config.toml"), text)),
+            "{tag}: Cargo config accepted"
+        );
+        assert!(
+            !passes_after(&format!("{tag}-legacy"), |d| write(
+                &d.join("crates/bbc-miner-gpu/.cargo/config"),
+                text
+            )),
+            "{tag}: nested legacy .cargo/config accepted"
         );
     }
+    assert!(passes_after("cfg-term", |d| write(
+        &d.join(".cargo/config.toml"),
+        "[term]\ncolor = \"never\"\n[net]\nretry = 3\n"
+    )));
 }
 
-/// R4-L1: workspace members are not examined: `members`/`default-members` entries outside
-/// `crates/` get no lint inheritance check, no build-script check and no source scan, yet
-/// `ci.sh` builds and tests `--workspace`. Fix: `cargo metadata --no-deps` must list exactly
-/// the `crates/*` packages as workspace members (see the next test for the live check).
+/// R4-L1 (FIXED, flipped): `workspace.members` must be exactly `["crates/*"]` and
+/// `default-members` inside crates/ (check-unsafe.sh, tomllib); ci.sh additionally runs
+/// `scripts/check-build-inputs.py metadata` (cargo's own view of the members).
 #[test]
-fn finding_check_unsafe_ignores_extra_workspace_members() {
-    assert!(
-        passes_after("extra-member", |d| {
-            write(
-                &d.join("tools/evil/Cargo.toml"),
-                "[package]\nname = \"evil\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
-            );
-            write(&d.join("tools/evil/src/lib.rs"), OUTSIDE);
-            write(&d.join("tools/evil/build.rs"), "fn main() {}\n");
-            let t = d.join("Cargo.toml");
-            let s = std::fs::read_to_string(&t).unwrap();
-            std::fs::write(&t, s.replacen("members = [\"crates/*\"]", "members = [\"crates/*\", \"tools/evil\"]", 1)).unwrap();
-        }),
-        "extra workspace member now caught - flip this test"
-    );
+fn check_unsafe_rejects_extra_workspace_members() {
+    let evil = |d: &Path| {
+        write(
+            &d.join("tools/evil/Cargo.toml"),
+            "[package]\nname = \"evil\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        );
+        write(&d.join("tools/evil/src/lib.rs"), OUTSIDE);
+        write(&d.join("tools/evil/build.rs"), "fn main() {}\n");
+    };
+    for (tag, from, to) in [
+        (
+            "extra-member",
+            "members = [\"crates/*\"]",
+            "members = [\"crates/*\", \"tools/evil\"]",
+        ),
+        (
+            "glob-member",
+            "members = [\"crates/*\"]",
+            "members = [\"crates/*\", \"tools/*\"]",
+        ),
+        (
+            "default-member",
+            "members = [\"crates/*\"]",
+            "members = [\"crates/*\"]\ndefault-members = [\"tools/evil\"]",
+        ),
+    ] {
+        assert!(
+            !passes_after(tag, |d| {
+                evil(d);
+                let t = d.join("Cargo.toml");
+                let s = std::fs::read_to_string(&t).unwrap();
+                std::fs::write(&t, s.replacen(from, to, 1)).unwrap();
+            }),
+            "{tag}: extra workspace member accepted"
+        );
+    }
 }
 
 /// The cross-check the script should perform, proven on the real tree: `cargo metadata`
@@ -250,17 +356,35 @@ fn finding_check_unsafe_ignores_extra_workspace_members() {
 fn cargo_metadata_agrees_with_the_crates_directory() {
     let r = repo();
     let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args(["metadata", "--format-version", "1", "--no-deps", "--offline", "--locked"])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+            "--locked",
+        ])
         .current_dir(&r)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let mut on_disk: Vec<String> = std::fs::read_dir(r.join("crates"))
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.path().join("Cargo.toml").is_file())
-        .map(|e| e.path().join("Cargo.toml").canonicalize().unwrap().display().to_string())
+        .map(|e| {
+            e.path()
+                .join("Cargo.toml")
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+        })
         .collect();
     on_disk.sort();
     let mut listed: Vec<String> = m["packages"]
@@ -273,12 +397,20 @@ fn cargo_metadata_agrees_with_the_crates_directory() {
     assert_eq!(listed, on_disk, "workspace members differ from crates/*");
     let crates_dir = r.join("crates").display().to_string();
     for p in m["packages"].as_array().unwrap() {
-        assert!(p["manifest_path"].as_str().unwrap().starts_with(&crates_dir));
+        assert!(
+            p["manifest_path"]
+                .as_str()
+                .unwrap()
+                .starts_with(&crates_dir)
+        );
         for d in p["dependencies"].as_array().unwrap() {
             let src = d["source"].as_str().unwrap_or("");
             assert!(!src.starts_with("git+"), "git dependency {}", d["name"]);
             if let Some(path) = d["path"].as_str() {
-                assert!(path.starts_with(&crates_dir), "path dep outside crates/: {path}");
+                assert!(
+                    path.starts_with(&crates_dir),
+                    "path dep outside crates/: {path}"
+                );
             }
         }
     }
@@ -297,8 +429,20 @@ fn dep_info_cross_check_catches_what_the_scanner_misses() {
         write(&d.join("tools/x.rs"), OUTSIDE);
         std::fs::create_dir_all(d.join("target")).unwrap();
         let o = Command::new(&rustc)
-            .args(["--edition", "2024", "--crate-type", "lib", "--crate-name", "demo_crate"])
-            .args(["--emit", "dep-info=target/demo_crate-0.d", "-o", "target/libdemo.rlib"])
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--crate-name",
+                "demo_crate",
+            ])
+            .args([
+                "--emit",
+                "dep-info=target/demo_crate-0.d",
+                "-o",
+                "target/libdemo.rlib",
+            ])
             .arg("crates/demo-crate/src/lib.rs")
             .current_dir(&d)
             .output()
@@ -328,6 +472,121 @@ fn dep_info_cross_check_catches_what_the_scanner_misses() {
         "include",
         "include!(\"../../../tools/x.rs\");\npub fn f() -> u32 { out() }\n"
     ));
+}
+
+/// The production checks ci.sh runs (scripts/check-build-inputs.py), on a scratch cargo
+/// workspace built for real: `depinfo` flags every out-of-crate source rustc read (macro
+/// forwarded #[path], string-hidden #[path], include!), and `metadata` flags members and
+/// path dependencies outside crates/. Clean trees pass both.
+#[test]
+fn ci_depinfo_and_metadata_checks_follow_cargo_and_rustc() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let script = repo().join("scripts/check-build-inputs.py");
+    let run = |tag: &str, lib: &str, edit: &dyn Fn(&Path)| -> (bool, bool) {
+        let d = std::env::temp_dir().join(format!("bbc-t6f-ws-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        write(
+            &d.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n",
+        );
+        write(
+            &d.join("crates/demo/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        );
+        write(&d.join("crates/demo/src/lib.rs"), lib);
+        write(&d.join("crates/demo/tests/t.rs"), "#[test]\nfn t() {}\n");
+        write(&d.join("tools/x.rs"), OUTSIDE);
+        write(
+            &d.join("scripts/check-build-inputs.py"),
+            &std::fs::read_to_string(&script).unwrap(),
+        );
+        edit(&d);
+        let tdir = d.join("target");
+        let env = |c: &mut Command| {
+            c.current_dir(&d)
+                .env("CARGO_TARGET_DIR", &tdir)
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("RUSTFLAGS");
+        };
+        let mut b = Command::new(&cargo);
+        b.args(["test", "--offline", "--workspace", "--no-run"]);
+        env(&mut b);
+        let o = b.output().unwrap();
+        assert!(
+            o.status.success(),
+            "{tag}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let check = |what: &str| {
+            let mut c = Command::new("python3");
+            c.arg(d.join("scripts/check-build-inputs.py")).arg(what);
+            env(&mut c);
+            let o = c.output().unwrap();
+            let out = String::from_utf8_lossy(&o.stdout).to_string();
+            (o.status.success(), out)
+        };
+        let (meta, mo) = check("metadata");
+        let (dep, dout) = check("depinfo");
+        let _ = std::fs::remove_dir_all(&d);
+        eprintln!("{tag}: metadata={meta} {mo}\n depinfo={dep} {dout}");
+        (meta, dep)
+    };
+    let none = |_: &Path| {};
+    assert_eq!(run("clean", "/// f\npub fn f() {}\n", &none), (true, true));
+    for (tag, lib) in [
+        (
+            "macro",
+            "macro_rules! m { ($($a:tt)*) => { #[$($a)*] pub mod x; } }\nm!(path = \"../../../tools/x.rs\");\n",
+        ),
+        (
+            "string",
+            "pub const S: &str = \"//\"; #[path = \"../../../tools/x.rs\"] pub mod x;\n",
+        ),
+        ("include", "include!(\"../../../tools/x.rs\");\n"),
+    ] {
+        assert_eq!(
+            run(tag, lib, &none),
+            (true, false),
+            "{tag}: dep-info check missed it"
+        );
+    }
+    // An extra member outside crates/ (and a path dependency on it).
+    let extra = |d: &Path| {
+        write(
+            &d.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\", \"tools/evil\"]\n",
+        );
+        write(
+            &d.join("tools/evil/Cargo.toml"),
+            "[package]\nname = \"evil\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        );
+        write(&d.join("tools/evil/src/lib.rs"), OUTSIDE);
+        write(
+            &d.join("crates/demo/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             [dependencies]\nevil = { path = \"../../tools/evil\" }\n",
+        );
+    };
+    assert!(!run("extra-member", "/// f\npub fn f() {}\n", &extra).0);
+    // A path dependency that is not a member (excluded, so cargo resolves it as a plain
+    // path source): the resolve check catches it.
+    let patched = |d: &Path| {
+        write(
+            &d.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\nexclude = [\"tools/evil\"]\n",
+        );
+        write(
+            &d.join("tools/evil/Cargo.toml"),
+            "[package]\nname = \"evil\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        );
+        write(&d.join("tools/evil/src/lib.rs"), OUTSIDE);
+        write(
+            &d.join("crates/demo/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             [dependencies]\nevil = { path = \"../../tools/evil\" }\n",
+        );
+    };
+    assert!(!run("outside-path-dep", "/// f\npub fn f() {}\n", &patched).0);
 }
 
 // ---------------------------------------------------------------------------------
@@ -383,20 +642,27 @@ fn loop_validator_rejects_more_unbounded_shapes() {
         assert!(!loop_ok(body), "validator accepts {body:?}");
     }
     // Statements are line based: two statements on one line, or a split one, are rejected.
-    assert!(!loop_ok("    data = mix[0] + mix[1]; data = mix[2] + mix[3];"));
+    assert!(!loop_ok(
+        "    data = mix[0] + mix[1]; data = mix[2] + mix[3];"
+    ));
     assert!(!loop_ok("    data = mix[0]\n    + mix[1];"));
 }
 
-/// R4-L2 (LOW, read-only): `data = c_dag[offset];` is accepted as the *first* statement,
-/// before any `offset = mix[R] % 4096u;`, so `offset` is an uninitialised local. The
-/// generator never emits that order; a generator bug could, giving an unbounded read of the
-/// (device-side, read-only) cache. Fix: track that `offset` was assigned, and consume it once.
+/// R4-L2 (FIXED, flipped): a cache read must consume an `offset` assigned by
+/// `offset = mix[R] % 4096u;` since the previous read; an uninitialised or reused offset is
+/// rejected.
 #[test]
-fn finding_loop_validator_admits_cache_read_of_unassigned_offset() {
+fn loop_validator_rejects_cache_read_of_unassigned_offset() {
     assert!(
-        loop_ok("    data = c_dag[offset];"),
-        "unassigned offset now rejected - flip this test"
+        !loop_ok("    data = c_dag[offset];"),
+        "unassigned offset accepted"
     );
+    assert!(!loop_ok(
+        "    offset = mix[0] % 4096u;\n    data = c_dag[offset];\n    data = c_dag[offset];"
+    ));
+    assert!(loop_ok(
+        "    offset = mix[0] % 4096u;\n    data = c_dag[offset];\n    offset = mix[1] % 4096u;\n    data = c_dag[offset];"
+    ));
 }
 
 // ---------------------------------------------------------------------------------
@@ -421,17 +687,32 @@ fn launch_targets_per_backend_and_env_clamp() {
         (Some("251"), 250, 100),
         (Some("18446744073709551615"), 250, 100),
     ] {
-        assert_eq!(launch_target(LaunchBackend::Cuda, env), Duration::from_millis(cuda), "cuda {env:?}");
-        assert_eq!(launch_target(LaunchBackend::OpenCl, env), Duration::from_millis(ocl), "opencl {env:?}");
+        assert_eq!(
+            launch_target(LaunchBackend::Cuda, env),
+            Duration::from_millis(cuda),
+            "cuda {env:?}"
+        );
+        assert_eq!(
+            launch_target(LaunchBackend::OpenCl, env),
+            Duration::from_millis(ocl),
+            "opencl {env:?}"
+        );
     }
     assert_eq!((LAUNCH_MS_MIN, LAUNCH_MS_MAX), (50, 250));
 }
 
 #[test]
 fn sizer_new_clamps_any_target() {
-    for t in [Duration::ZERO, Duration::from_micros(1), Duration::from_secs(3600), Duration::MAX] {
+    for t in [
+        Duration::ZERO,
+        Duration::from_micros(1),
+        Duration::from_secs(3600),
+        Duration::MAX,
+    ] {
         let s = LaunchSizer::new(t);
-        assert!(s.target() >= LAUNCH_TARGET_FLOOR && s.target() <= Duration::from_millis(LAUNCH_MS_MAX));
+        assert!(
+            s.target() >= LAUNCH_TARGET_FLOOR && s.target() <= Duration::from_millis(LAUNCH_MS_MAX)
+        );
         assert_eq!(s.hashes(), LAUNCH_MIN, "first launch is the minimum");
     }
 }
@@ -458,7 +739,11 @@ fn throttle_trips_halve_to_the_floor_and_never_recover() {
     assert_eq!(s.slow_trips(), 12);
     // Recovery attempts: lots of fast launches, zero and absurd durations.
     for h in [1024u32, 1 << 22, u32::MAX, 0] {
-        for took in [Duration::ZERO, Duration::from_nanos(1), Duration::from_millis(1)] {
+        for took in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_millis(1),
+        ] {
             s.record(h, took);
             assert!(s.target() == LAUNCH_TARGET_FLOOR, "target recovered");
             assert!((LAUNCH_MIN..=LAUNCH_MAX).contains(&s.hashes()));
@@ -515,7 +800,10 @@ fn throttle_invariants_under_random_feedback() {
 fn sudden_slowdown_bounds_next_launch_by_k_times_target() {
     // A modest 3 MH/s card, so the hash cap (2^22) does not bind before the target does.
     let rate = 3_000_000f64;
-    for (backend, target_ms) in [(LaunchBackend::Cuda, 250f64), (LaunchBackend::OpenCl, 100f64)] {
+    for (backend, target_ms) in [
+        (LaunchBackend::Cuda, 250f64),
+        (LaunchBackend::OpenCl, 100f64),
+    ] {
         let mut s = LaunchSizer::new(launch_target(backend, None));
         for _ in 0..40 {
             let h = s.hashes();
@@ -528,7 +816,10 @@ fn sudden_slowdown_bounds_next_launch_by_k_times_target() {
         );
         for k in [2f64, 4.0, 7.0] {
             let t_next = f64::from(s.hashes()) / (rate / k) * 1000.0;
-            assert!(t_next <= k * target_ms * 1.01, "{backend:?} k={k}: {t_next} ms");
+            assert!(
+                t_next <= k * target_ms * 1.01,
+                "{backend:?} k={k}: {t_next} ms"
+            );
             assert!(t_next < 2_000.0, "{backend:?} k={k} would hit the 2 s TDR");
         }
     }
@@ -597,9 +888,15 @@ fn sizer_state_is_per_device_not_per_search() {
     }
     // Source check: the only constructors outside layout.rs are the two device `open`s.
     let r = repo();
-    for f in ["crates/bbc-miner-gpu/src/cuda.rs", "crates/bbc-miner-gpu/src/opencl.rs"] {
+    for f in [
+        "crates/bbc-miner-gpu/src/cuda.rs",
+        "crates/bbc-miner-gpu/src/opencl.rs",
+    ] {
         let src = std::fs::read_to_string(r.join(f)).unwrap();
         assert_eq!(src.matches("LaunchSizer::for_backend").count(), 1, "{f}");
-        assert!(!src.contains("LaunchSizer::default") && !src.contains("LaunchSizer::new"), "{f}");
+        assert!(
+            !src.contains("LaunchSizer::default") && !src.contains("LaunchSizer::new"),
+            "{f}"
+        );
     }
 }
