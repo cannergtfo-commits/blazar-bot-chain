@@ -359,3 +359,69 @@ async fn manual_peer_redial_backs_off() {
     assert!(m.failures >= 1 && m.failures <= 6, "{m:?}");
     assert!(m.delay >= Duration::from_secs(1), "{m:?}");
 }
+
+/// R1 regression: an honest peer serving a long sync is never throttled, timed out or
+/// cooled down because of bytes, even when `peer_bytes_per_sec` is at its minimum
+/// (10 kB/s) and the chain is far above the byte burst (12,000 blocks, > 4 MiB). Solicited
+/// replies are free: they are bounded by our own request window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bandwidth_bound_sync_is_never_throttled() {
+    use bbc_node::node::unix_now;
+    const SPACING: u64 = 30;
+    let n: u64 = 12_000;
+    let g = unix_now() - SPACING * (n + 50);
+    let mk = |seed: u8| {
+        let mut c = cfg(seed);
+        c.genesis_timestamp = g;
+        c
+    };
+    let a = Node::new(mk(70)).unwrap();
+    {
+        let pow = a.verifier.pow().clone();
+        for h in 1..=n {
+            let ts = g + SPACING * h;
+            let mut c = a.chain.lock().unwrap();
+            let mut b = c.template(payout(3), ts).unwrap().block;
+            let (nonce, o) = bbc_pow::search(pow.as_ref(), &b.header, 0, 1 << 24)
+                .unwrap()
+                .unwrap();
+            b.header.nonce = nonce;
+            b.header.mix_hash = o.mix_hash;
+            c.insert_verified(b.header.clone(), ts, &a.gate).unwrap();
+            c.accept_block(b).unwrap();
+        }
+    }
+    let mut cb = mk(71);
+    cb.limits.peer_bytes_per_sec = 1e4;
+    cb.limits.blocks_in_flight_per_peer = 1;
+    let b = Node::new(cb).unwrap();
+    let (a_addr, _ea) = net::start(a.clone()).unwrap();
+    let (_b_addr, eb) = net::start(b.clone()).unwrap();
+    assert!(net::dial(b.clone(), &eb, a_addr).await);
+    let y = b.clone();
+    wait_for("sync of 12k blocks", 180, || y.tip().0 >= n).await;
+    let s = b.net.lock().unwrap();
+    assert_eq!((s.bans_issued, s.overrun_disconnects), (0, 0));
+    assert_eq!(s.peers.len(), 1);
+}
+
+/// R5: an address from `connect` is never picked from addrman as an ordinary outbound
+/// target (that path skips the manual backoff); bans and cool-downs still apply to others.
+#[test]
+fn manual_addresses_never_use_the_addrman_dial_path() {
+    use bbc_node::net::NetState;
+    let c = cfg(72);
+    let mut n = NetState::new(&c, 5);
+    let now = std::time::Instant::now();
+    let manual: SocketAddr = "198.51.100.7:8333".parse().unwrap();
+    let other: SocketAddr = "198.51.100.8:8333".parse().unwrap();
+    let connect = [manual];
+    assert!(!n.auto_dial_ok(&manual, &connect, now));
+    assert!(n.auto_dial_ok(&other, &connect, now));
+    let id = NodeIdentity::from_seed(&[9; 32]).id();
+    n.cool_down(other.ip(), id, now);
+    assert!(
+        !n.auto_dial_ok(&other, &connect, now),
+        "cooling IP is skipped"
+    );
+}

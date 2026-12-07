@@ -97,13 +97,19 @@ to a default.
   an outstanding-request ledger and costs no message tokens: a block in this peer's
   `blocks_in_flight` (or one we asked for that moved elsewhere), a tx in `txs_in_flight`,
   and one `Headers` reply per `GetHeaders` we sent (at most 8 outstanding, 60 s TTL).
-  Everything else (announcements, pings, requests from the peer) is charged to
-  `peer_msgs_per_sec`; bytes are always charged, and the byte bucket's burst is at least
+  Each credit is single-use (a second copy of a requested block is `Unrequested`, R3).
+  Such replies cost **no message tokens and no bytes** (R1): they are bounded by our own
+  request window, so an honest peer serving a long sync faster than
+  `peer_bytes_per_sec` is neither throttled nor timed out (test `tests/net.rs`
+  `bandwidth_bound_sync_is_never_throttled`: 12,000 blocks with the byte budget at its
+  minimum). Everything else (announcements, pings, requests from the peer) is charged to
+  `peer_msgs_per_sec` and `peer_bytes_per_sec`; the byte bucket's burst is at least
   `blocks_in_flight_per_peer × MAX_BLOCK_BYTES`. A peer over budget is throttled: the
   node stops reading its stream (QUIC flow control pushes back on the sender) until
   tokens refill. If it stays over budget for more than `OVERRUN_LIMIT` (10 s) it is
   disconnected **without a ban** (`sustained rate overrun (no ban; cool-down)`) and its
-  node id (and non-loopback IP) is refused for `OVERRUN_COOLDOWN` (60 s).
+  node id (and non-loopback IP: IPv4 exact, IPv6 by /64, R2) is refused for
+  `OVERRUN_COOLDOWN` (60 s).
   `penalty(RateLimited) = 0`; an Addr flood is dropped, not scored. Regression tests
   (`tests/net.rs`): a 500-block burst at ~1000 blocks/s (which got the miner banned by
   both peers before this fix) and 40 blocks/s for 10 s, both with default limits,
@@ -113,7 +119,8 @@ to a default.
   at least 30 s resets the backoff; a handshake failure, a refusal after the handshake
   (e.g. that peer banned us, or is cooling down) and a short-lived connection all count
   as failures. A manual peer whose last node id we banned or are cooling down is not
-  dialed until that expires.
+  dialed until that expires. An address listed in `connect` is never picked from addrman
+  as an ordinary outbound target, so it always goes through this backoff (R5).
 * **Peer policy.** Token buckets per peer for messages, bytes and txs (throttling, above);
   scoring per `Violation` with ban at 100. Provable misbehaviour only: invalid PoW, an invalid block
   body, a consensus-invalid or checkpoint-violating header, malformed or oversize
@@ -308,9 +315,13 @@ the binary or the config, so local disk is in the same trust domain as the node;
 checks above defend against corruption and accidents, not against a local root user.
 `recovery_full_pow = true` removes even that assumption (every header's PoW is
 re-verified; restart is then O(chain) PoW again). The tx index inside the snapshot is
-covered only by the integrity trailer (it is not part of the state root); it serves
-`bbc_getTransaction` / receipts, which re-read the transaction from its block file by
-index and check its txid.
+covered only by the integrity trailer (it is not part of the state root). It serves
+`bbc_getTransaction` and receipts. `getTransaction` re-reads the transaction from its
+block file by index and checks its txid; **the receipt (status, gas, fees) is served
+from the index as stored and is not cross-checked against the block** (N6, open: it
+would cost a block-file read under the chain lock per call, see N11). A tampered
+snapshot file that still passes its integrity trailer can therefore report a wrong
+receipt, which is the same local-disk trust as the PoW skip above.
 
 **JMT.** The snapshot is a flat, ordered dump of the state that the T4 JMT store can
 import or replace: the chain manager only uses "state at block X" + "install snapshot",
@@ -393,7 +404,9 @@ text or JSON lines on stderr (stdout keeps the one JSON status line). `[log] fil
 Remote-triggerable lines (handshake failures, refused connections, evictions) go through
 a token bucket and report how many were suppressed. Values are length-capped and
 control characters, bidi controls / isolates, zero-width and invisible format
-characters and U+2028 / U+2029 are escaped as `\u{..}` (N7); peer-supplied text is never
+characters and U+2028 / U+2029 are escaped as `\u{..}` (N7). Beyond ASCII only
+alphanumeric characters pass (the std Unicode tables), minus the Hangul and Khmer filler
+letters; symbols, marks, format characters and everything else are escaped (R4); peer-supplied text is never
 logged. A TOML parse error reports only line, column and the parser's message (no source
 snippet); a `node_key_seed` line is reported as "value redacted" (N4). The node key seed and
 admin token are never logged (`NodeConfig`'s `Debug` redacts the seed; tests
@@ -427,7 +440,7 @@ transport). Read tools mirror the RPC read methods. The only write tool relays a
 already-signed transaction, and it is offered only when both `mcp_allow_writes` and
 `rpc_allow_writes` are set. There are no signing, key, wallet or admin tools.
 
-**Never put a reverse proxy in front of `/mcp`** (review W3-H, same reason as N3 below):
+**Never put a reverse proxy in front of `/mcp`** (review W3-H, same reason as N3 under "RPC rate limits"):
 MCP trusts that its callers are local. A same-host proxy that rewrites `Host` to
 `localhost` would expose every MCP tool to the proxy's clients.
 
@@ -446,8 +459,9 @@ and receipts (review W3-A).
   against the block), N10 (logger writes stderr synchronously), N11
   (`bbc_getTransaction` reads the block file under the chain lock). Fixed in
   node-ops-r2: N1 (RateLimited bans; soak run2), N2, N3 (documented), N4, N7, N8
-  (docs/DEPENDENCIES.md corrected), N9
-  (manual-peer re-dial without backoff).
+  (docs/DEPENDENCIES.md corrected), N9 (manual-peer re-dial without backoff). Fixed in
+  node-ops-r3 (HoS review of 8c1ab00): R1 (bandwidth-bound honest sync), R2, R3, R4, R5,
+  R6 (docs; the receipt itself is still not cross-checked, N6).
 * ASN-based netgroups, anchors and feeler connections; compact blocks.
 * Per-identity (rather than per-connection) build budgets; the global budget bounds
   reconnect churn.

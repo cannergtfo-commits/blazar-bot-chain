@@ -3,12 +3,12 @@
 //!
 //! Hardening:
 //! * binds `127.0.0.1:8645` by default and refuses a non-loopback address unless
-//!   `allow_public_bind` is set. **Never put a same-host reverse proxy in front of the
-//!   loopback listener** (N3): loopback privileges (admin, peer list, mining budget,
+//!   `allow_public_bind` is set; `bbc-node` does not set it (public RPC is not supported
+//!   yet, docs/NODE.md "Public RPC"). **Never put a same-host reverse proxy in front of
+//!   the loopback listener** (N3): loopback privileges (admin, peer list, mining budget,
 //!   rate-limit key) are keyed on the TCP peer address, and a local proxy makes every
 //!   remote client loopback. `Forwarded` / `X-Forwarded-For` are ignored on purpose
-//!   (spoofable). Expose RPC with a public bind (writes and peer list off) or a proxy on
-//!   another host; see docs/NODE.md;
+//!   (spoofable);
 //! * body limit (413), JSON content type required on POST (forces a CORS preflight, which
 //!   fails because no CORS headers are sent: blocks browser CSRF against localhost);
 //! * global concurrency limit, per-request timeout, backend work on the blocking pool;

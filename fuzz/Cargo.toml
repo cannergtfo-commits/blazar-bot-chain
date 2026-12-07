@@ -215,6 +215,11 @@ doc = false
 [[bin]]
 name = "maturity_ledger"
 path = "fuzz_targets/maturity_ledger.rs"
+
+# Security review of node-ops-r3 (5ea783a, security/node-ops-r3): R4 escape-by-category.
+[[bin]]
+name = "log_category"
+path = "fuzz_targets/log_category.rs"
 test = false
 doc = false
 bench = false

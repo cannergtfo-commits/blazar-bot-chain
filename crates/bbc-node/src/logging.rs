@@ -189,25 +189,23 @@ enum Val {
     F(f64),
 }
 
-/// Characters that can reorder or hide text, or render as a line break, in a terminal or
-/// log viewer without being Unicode `Cc` (N7): bidi controls and isolates, zero-width and
-/// invisible format characters, U+2028/U+2029 (raw in JSON), soft hyphen, BOM,
-/// interlinear annotation and tag characters.
+/// Characters that can reorder or hide text, or render as a line break, without being
+/// Unicode `Cc` (N7, R4). By category rather than a hand list: outside ASCII only
+/// alphanumeric characters pass (std's Unicode tables); symbols, combining marks, format
+/// and separator characters (bidi controls, zero-width, U+2028/9, variation selectors,
+/// tag characters, BOM, ...) are escaped. The letters that render blank (Hangul and
+/// Khmer fillers) are also escaped.
 fn is_deceptive(ch: char) -> bool {
-    matches!(
+    if ch.is_ascii() {
+        return false;
+    }
+    if matches!(
         u32::from(ch),
-        0x00AD
-            | 0x061C
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
+        0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x3164 | 0xFFA0
+    ) {
+        return true;
+    }
+    !ch.is_alphanumeric()
 }
 
 /// Cap and de-fang a string (control, bidi, invisible and line-separator characters
@@ -624,6 +622,10 @@ mod tests {
             c,
             "a\\u{202e}b\\u{2028}c\\u{2029}d\\u{200b}e\\u{feff}f\\u{2066}g\\u{e0041}h\\u{1}i"
         );
-        assert_eq!(clean("héllo 世界 ✓"), "héllo 世界 ✓");
+        assert_eq!(clean("héllo 世界"), "héllo 世界");
+        assert_eq!(
+            clean("a\u{34f}\u{fe0f}\u{3164}\u{0600}\u{180b}b"),
+            "a\\u{34f}\\u{fe0f}\\u{3164}\\u{600}\\u{180b}b"
+        );
     }
 }
