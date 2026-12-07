@@ -19,7 +19,6 @@ pub fn server_config(cfg: &crate::NodeConfig) -> bbc_rpc::server::ServerConfig {
         rate: cfg.rpc_limits.general(),
         mining_rate: cfg.rpc_allow_writes.then(|| cfg.rpc_limits.mining()),
         max_concurrency: cfg.rpc_limits.max_concurrency,
-        allowed_hosts: cfg.rpc_allowed_hosts.clone(),
         ..bbc_rpc::server::ServerConfig::default()
     };
     sc.api.allow_writes = cfg.rpc_allow_writes;

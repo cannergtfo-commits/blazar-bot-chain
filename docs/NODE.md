@@ -17,14 +17,17 @@ Mainnet is refused (there is none). Example `node.toml` (every key optional):
 network = "regtest"          # regtest | testnet
 data_dir = "/var/lib/bbc"    # omit = in-memory store
 p2p_bind = "0.0.0.0:18645"
-rpc_bind = "127.0.0.1:8645"  # mining methods answer only on a loopback listener
+rpc_bind = "127.0.0.1:8645"  # loopback only: a non-loopback address is a config error
+                             # (publish RPC through a reverse proxy; see "Public RPC" below)
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds
 checkpoint = [1000, "<block id hex>"]
 min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)
 genesis_timestamp = 1767225600
-genesis_alloc = [["bbcr1...", "1000000000000000000000"]]
+genesis_alloc = [["rbbc1...", "1000000000000000000000"]]   # regtest only (rbbc1 = regtest HRP)
+recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
+rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)
 
 [limits]
 max_outbound = 10
@@ -41,9 +44,6 @@ state_snapshot_interval = 500        # persistent state snapshot every N blocks 
 state_snapshots_kept = 2             # newest snapshots on the active chain kept (1..=16)
 # ... see crates/bbc-node/src/config.rs; NodeConfig::validate range-checks every value
 # (NaN and out-of-range values are refused, so no limit can be disabled from the file)
-
-recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
-rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)
 
 [rpc_limits]                # per client IP token buckets (bounds in config.rs)
 burst = 100                 # 1..=10000
@@ -185,7 +185,12 @@ full scans: L4), atomic eviction across all indexes (M3) with a 10 % bump, RBF b
 (sender, nonce), expiry by `valid_until`, per-sender cap, a bounded reject cache for
 permanently invalid wtxids (never filled on witness failures). Admission dry-runs the tx in a sandbox on
 top of the sender's lower-nonce pending txs. `bbc-adversarial` `million_tx_flood` keeps
-memory bounded under 10^6 txs.
+memory bounded under 10^6 txs. A tx whose `gas_limit` exceeds the block gas limit is
+refused at admission (`TX_REJECTED`, reason `GasLimitAboveBlockLimit`): it could never be
+mined and would block the sender's later nonces until `valid_until`.
+`bbc_sendRawTransaction` answers the txid (signature-independent; what
+`bbc_getTransaction` / `bbc_getReceipt` take) and is idempotent: resubmitting a pending or
+included tx answers the same txid and never includes it twice.
 
 ## Mining (getwork v2)
 
@@ -289,6 +294,24 @@ callers. Everything else, including any remote caller or a mixed batch, uses the
 general budget. Refusals are logged at most once per 10 s with counts (`bbc_rpc` target).
 Tests: `bbc-rpc/tests/api.rs` `loopback_mining_budget_is_separate_and_remote_stays_strict`,
 `read_only_peer_list_flag`; `bbc-node/tests/rpc.rs` `server_config_maps_rpc_limits_and_flags`.
+
+## Public RPC
+
+`rpc_bind` must be loopback (a non-loopback address is a config error, exit 2). To publish
+reads, put a reverse proxy in front of the loopback listener, and make the proxy:
+
+* forward only the read surface (`bbc_chainInfo`, `bbc_getBlock`, `bbc_getTransaction`,
+  `bbc_getReceipt`, `bbc_getAccount`, `bbc_getBalance`, `bbc_estimateFee`, `bbc_simulate`
+  and the matching `GET /v1/...` routes, `/v1/events`), refusing `bbc_getWork`,
+  `bbc_submitWork`, `admin_*`, `/v1/mining/*` and `/admin/*`, and JSON-RPC batches that
+  contain them;
+* apply its own per-client rate limit.
+
+The node sees every proxied request as coming from 127.0.0.1, so it cannot tell remote
+callers apart: loopback-only methods (mining, `admin_peers` with `rpc_peer_list`) are
+reachable through a transparent proxy, and all remote callers share one rate-limit bucket.
+The `Host` check (DNS-rebinding guard) does not help here: a non-browser client sets any
+`Host` it likes. (e2e A7, `scripts/e2e.sh`.)
 
 ## Logging
 

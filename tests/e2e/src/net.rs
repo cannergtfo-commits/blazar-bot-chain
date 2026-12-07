@@ -69,9 +69,6 @@ pub struct Network {
     pub nodes: Vec<NodeProc>,
 }
 
-pub fn free_tcp() -> u16 {
-    TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(0)
-}
 pub fn free_udp() -> u16 {
     UdpSocket::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(0)
 }
@@ -135,10 +132,6 @@ impl Network {
             n.opts.recovery_full_pow,
             n.opts.max_reorg_depth,
         );
-        if !n.rpc_addr.ip().is_loopback() {
-            // must precede the first [table]
-            s = s.replacen("\n\n[limits]", &format!("\nrpc_allowed_hosts = [\"{}\"]\n\n[limits]", n.rpc_addr.ip()), 1);
-        }
         if let Some((burst, per_sec)) = n.opts.rpc_limits {
             s.push_str(&format!("\n[rpc_limits]\nburst = {burst}\nper_sec = {per_sec}\n"));
         }

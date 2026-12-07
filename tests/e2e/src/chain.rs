@@ -35,7 +35,6 @@ pub struct Mined {
     pub block_id: String,
     pub coinbase: u128,
     pub work: Value,
-    pub nonce: u64,
 }
 
 /// Solve a getWork template with the regtest dev PoW (the same check the node runs).
@@ -80,7 +79,7 @@ pub fn mine_block(c: &Client, payout: &str) -> Result<Mined, String> {
                     .unwrap_or(0);
                 let height = work["height"].as_u64().unwrap_or(0);
                 let block_id = c.block(height)?["id"].as_str().unwrap_or("").to_string();
-                return Ok(Mined { height, block_id, coinbase, work, nonce });
+                return Ok(Mined { height, block_id, coinbase, work });
             }
             Some("stale") => continue,
             other => return Err(format!("submitWork: {other:?}")),

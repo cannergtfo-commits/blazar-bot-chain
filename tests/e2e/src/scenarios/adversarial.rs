@@ -4,7 +4,7 @@
 use crate::chain::{BBC, Ctx, hash_of, solve};
 use crate::client::codes;
 use crate::http;
-use crate::report::{Outcome, Pass};
+use crate::report::{Fail, Skip, Outcome, Pass};
 use crate::scenarios::tx::reason;
 use crate::wallet::{self, TxOpts, hex_tx};
 use crate::{ensure, tri};
@@ -154,7 +154,7 @@ pub fn oversized(c: &mut Ctx) -> Outcome {
     let ma = c.kv_wallet("miner-a");
     tri!(c.mine_checked(0, &ma));
     let mut o = tri!(c.opts(0, w5));
-    o.gas_limit = 7_000_000;
+    o.gas_limit = 12_000_000;
     o.max_storage_deposit = 0;
     let n0 = o.nonce;
     let mut sent = 0;
@@ -271,8 +271,9 @@ pub fn malformed_rpc(c: &mut Ctx) -> Outcome {
 }
 
 /// Edge node: RPC on a non-loopback interface, writes off, default rate limits.
-pub fn edge_node(c: &mut Ctx, ext_ip: &str) -> Outcome {
-    let opts = crate::net::NodeOpts { writes: false, rpc_limits: None, rpc_ip: ext_ip.to_string(), ..Default::default() };
+pub fn edge_node(c: &mut Ctx, _ext_ip: &str) -> Outcome {
+    // a writes-off relay node with the default RPC limits (loopback: the only bind allowed)
+    let opts = crate::net::NodeOpts { writes: false, rpc_limits: None, ..Default::default() };
     let e = c.net.add("E-edge", opts);
     tri!(c.net.start(e, &[0]));
     c.kv.insert("edge".into(), e.to_string());
@@ -296,37 +297,136 @@ pub fn edge_node(c: &mut Ctx, ext_ip: &str) -> Outcome {
     ensure!(er.code == codes::WRITES_DISABLED, "writes-off sendRawTransaction: {er}");
     let er = tri!(r.call_err("bbc_submitWork", json!(["00".repeat(32), 1, "00".repeat(32)])));
     ensure!(er.code == codes::WRITES_DISABLED || er.code == codes::METHOD_NOT_FOUND, "writes-off submitWork: {er}");
-    let rest = crate::http::post_json(&format!("{}/v1/txs", r.base), &json!({"tx": hex_tx(&t)}));
-    notes.push(format!("REST POST /v1/txs: HTTP {}", rest.map(|x| x.status).unwrap_or(0)));
-    // non-loopback caller (we reach it on {ext_ip}): mining + admin hidden as unknown methods
-    let er = tri!(r.call_err("bbc_getWork", json!([sink])));
-    ensure!(er.code == codes::METHOD_NOT_FOUND, "remote getWork: {er}");
-    let er = tri!(r.call_err("admin_peers", json!([])));
-    ensure!(er.code == codes::METHOD_NOT_FOUND, "remote admin_peers: {er}");
-    let rr = tri!(r.rest("/v1/mining/work?address=".to_string().as_str()));
-    notes.push(format!("REST GET /v1/mining/work remote: HTTP {}", rr.status));
-    // reads still work remotely
-    ensure!(tri!(r.balance(&c.addr(w1))) > 0, "remote read failed");
-    // default limits: 20/s, burst 100 per IP
+    let rest = tri!(crate::http::post_json(&format!("{}/v1/txs", r.base), &json!({"tx": hex_tx(&t)})));
+    ensure!(rest.status == 403, "writes-off REST POST /v1/txs: HTTP {}", rest.status);
+    let er = r.try_call("bbc_getWork", json!([sink]));
+    notes.push(format!("getWork (loopback) with writes off: {}", match &er { Ok(_) => "template served (submitWork refused)".to_string(), Err(Ok(x)) => format!("{} {}", x.code, x.message), Err(Err(t)) => t.clone() }));
+    // reads still work
+    ensure!(tri!(r.balance(&c.addr(w1))) > 0, "read failed on the edge node");
+    // default limits (burst 100, 20/s per client)
     let mut limited = 0;
-    let mut retry_after = None;
     for _ in 0..250 {
-        match r.try_call("bbc_chainInfo", json!([])) {
-            Err(Ok(x)) if x.code == codes::RATE_LIMITED => limited += 1,
-            _ => {}
+        if let Err(Ok(x)) = r.try_call("bbc_chainInfo", json!([])) {
+            if x.code == codes::RATE_LIMITED {
+                limited += 1;
+            }
         }
     }
     let rr = crate::http::post_json(&format!("{}/rpc", r.base), &json!({"jsonrpc":"2.0","id":1,"method":"bbc_chainInfo"}));
-    if let Ok(x) = &rr {
-        retry_after = x.header("retry-after").map(str::to_string);
-    }
+    let retry_after = rr.ok().and_then(|x| x.header("retry-after").map(str::to_string));
     ensure!(limited >= 100, "only {limited} of 250 rapid calls rate limited (burst 100, 20/s)");
-    // a remote caller cannot claim the loopback mining budget: getWork stays hidden
-    notes.push(format!("{limited}/250 rapid remote calls → RATE_LIMITED (retry-after {retry_after:?})"));
-    Pass(format!(
-        "edge node on {ext_ip} (writes off, default limits) synced; sendRawTransaction → WRITES_DISABLED; getWork / admin_peers from a non-loopback peer → METHOD_NOT_FOUND; {}",
-        notes.join("; ")
-    ))
+    notes.push(format!("{limited}/250 rapid calls → RATE_LIMITED (Retry-After {retry_after:?})"));
+    Pass(format!("writes-off edge node (default limits) synced; sendRawTransaction / submitWork → WRITES_DISABLED, REST POST /v1/txs → 403; reads served; {}", notes.join("; ")))
+}
+
+/// A non-loopback `rpc_bind` is refused at start-up (exit 2, config error, before the
+/// status line).
+pub fn public_bind_refused(c: &mut Ctx, ext_ip: &str) -> Outcome {
+    if ext_ip.is_empty() {
+        return Skip("no non-loopback IPv4 address on this host".into());
+    }
+    let dir = c.net.root.join("public-bind");
+    tri!(crate::wallet::private_dir(&dir));
+    let port = tri!(std::net::TcpListener::bind((ext_ip, 0)).and_then(|l| l.local_addr()).map_err(|e| e.to_string())).port();
+    let cfg = dir.join("node.toml");
+    tri!(std::fs::write(&cfg, format!("network = \"regtest\"\np2p_bind = \"127.0.0.1:{}\"\nrpc_bind = \"{ext_ip}:{port}\"\n", crate::net::free_udp())).map_err(|e| e.to_string()));
+    let mut child = tri!(std::process::Command::new(&c.net.bin)
+        .arg("--config")
+        .arg(&cfg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let code = loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            break st.code();
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Fail(format!("node with rpc_bind {ext_ip}:{port} kept running"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut out = String::new();
+    let mut err = String::new();
+    use std::io::Read;
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut out);
+    }
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut err);
+    }
+    let last = err.lines().last().unwrap_or("").to_string();
+    ensure!(code == Some(2), "exit {code:?}: {last}");
+    ensure!(out.trim().is_empty(), "node printed its status line and started before refusing the public RPC bind: `{}` then `{last}`", crate::http::trunc(out.trim()));
+    Pass(format!("rpc_bind = {ext_ip}:{port} refused at start-up, exit 2, no status line: {last}"))
+}
+
+/// A transparent TCP proxy on a non-loopback address in front of a node's loopback RPC
+/// (the documented way to publish a node): what can a remote caller reach?
+pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
+    if ext_ip.is_empty() {
+        return Skip("no non-loopback IPv4 address on this host".into());
+    }
+    let upstream = c.net.nodes[0].rpc_addr;
+    let lst = tri!(std::net::TcpListener::bind((ext_ip, 0)).map_err(|e| e.to_string()));
+    let front = tri!(lst.local_addr().map_err(|e| e.to_string()));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st = stop.clone();
+    tri!(lst.set_nonblocking(true).map_err(|e| e.to_string()));
+    let th = std::thread::spawn(move || {
+        while !st.load(std::sync::atomic::Ordering::Relaxed) {
+            match lst.accept() {
+                Ok((down, _)) => {
+                    let _ = down.set_nonblocking(false);
+                    if let Ok(up) = std::net::TcpStream::connect(upstream) {
+                        let (mut d2, mut u2) = match (down.try_clone(), up.try_clone()) {
+                            (Ok(a), Ok(b)) => (a, b),
+                            _ => continue,
+                        };
+                        let (mut d, mut u) = (down, up);
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut d, &mut u);
+                            let _ = u.shutdown(std::net::Shutdown::Write);
+                        });
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut u2, &mut d2);
+                            let _ = d2.shutdown(std::net::Shutdown::Write);
+                        });
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    let call = |host: &str, method: &str, params: serde_json::Value| -> Result<crate::http::Resp, String> {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let head = format!("POST /rpc HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}", body.len());
+        http::raw(front, &head, body.as_bytes(), Duration::from_secs(10))
+    };
+    let pay = c.kv_wallet("miner-a");
+    let foreign = call(&front.to_string(), "bbc_chainInfo", json!([]));
+    let gw = call("127.0.0.1", "bbc_getWork", json!([pay]));
+    let ap = call("127.0.0.1", "admin_peers", json!([]));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = th.join();
+    let foreign = tri!(foreign);
+    let gw = tri!(gw);
+    let ap = tri!(ap);
+    ensure!(foreign.status == 403, "proxied call with the public Host header: HTTP {}", foreign.status);
+    let gw_served = gw.json().ok().is_some_and(|v| v.get("result").is_some());
+    let ap_served = ap.json().ok().is_some_and(|v| v.get("result").is_some());
+    if gw_served || ap_served {
+        return Fail(format!(
+            "BUG-6: behind a plain TCP proxy on {front} every caller looks loopback: a remote client that sends `Host: 127.0.0.1` gets bbc_getWork {} and admin_peers {} (rate limits also collapse into one bucket). The DNS-rebinding guard only stops browsers.",
+            if gw_served { "SERVED" } else { "hidden" },
+            if ap_served { "SERVED" } else { "hidden" }
+        ));
+    }
+    Pass(format!("via a TCP proxy on {front}: public Host → 403; getWork / admin_peers hidden"))
 }
 
 pub fn bad_pow(c: &mut Ctx) -> Outcome {

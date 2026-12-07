@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// JSON-RPC error codes (crates/bbc-rpc/src/lib.rs `errors`).
 pub mod codes {
     pub const PARSE_ERROR: i64 = -32700;
-    pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const NOT_FOUND: i64 = -32004;

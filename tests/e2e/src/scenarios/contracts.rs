@@ -29,7 +29,7 @@ fn fixture(c: &Ctx, name: &str) -> Result<Vec<u8>, String> {
 fn big_opts(c: &Ctx, w: usize, gas: u64) -> Result<TxOpts, String> {
     let mut o = c.opts(0, w)?;
     o.gas_limit = gas;
-    o.max_storage_deposit = 20 * BBC;
+    o.max_storage_deposit = 5 * BBC;
     Ok(o)
 }
 
@@ -66,15 +66,14 @@ pub fn token(c: &mut Ctx) -> Outcome {
     let w3 = tri!(c.wallet("w3"));
     let w4 = tri!(c.wallet("w4"));
     let code = tri!(fixture(c, "token"));
-    let a1 = c.addr(w1);
-    let dep0 = u128_of(&tri!(c.rpc(0).account(&a1))["storage_deposit"]);
     let supply: u128 = 1_000_000;
     let (tok, rc) = tri!(deploy(c, w1, code, cat(&[&supply.to_le_bytes(), &(2 * supply).to_le_bytes()]), 1));
     ensure!(rc["status"] == "success", "token deploy {rc}");
     let charged = u128_of(&rc["storage_deposit_charged"]);
     ensure!(charged > 0, "deploy charged no storage deposit {rc}");
-    let dep1 = u128_of(&tri!(c.rpc(2).account(&a1))["storage_deposit"]);
-    ensure!(dep1 == dep0 + charged, "account storage_deposit {dep0} -> {dep1}, receipt charged {charged}");
+    // the deposit is locked on the contract account (refunded to the recorded payer)
+    let dep1 = u128_of(&tri!(c.rpc(2).account(&tok.encode(Network::Regtest)))["storage_deposit"]);
+    ensure!(dep1 == charged, "contract storage_deposit {dep1} != receipt charged {charged}");
     c.kv.insert("token".into(), tok.encode(Network::Regtest));
     // init cannot run twice
     let rc = tri!(call(c, w1, &tok, "init", cat(&[&1u128.to_le_bytes(), &2u128.to_le_bytes()])));
@@ -114,7 +113,7 @@ pub fn token(c: &mut Ctx) -> Outcome {
     let e = c.rpc(0).try_send_raw(&hex_tx(&t));
     tri!(c.check_supply(0));
     Pass(format!(
-        "token deployed at {}… (storage deposit {charged} locked on the deployer, matches receipt); init once; transfer / over-balance revert / exact-balance; approve-reset rule; transfer_from ≤ allowance; owner-only mint ≤ cap; unknown entry {}",
+        "token deployed at {}… (storage deposit {charged} locked on the contract account, equals the receipt); init once; transfer / over-balance revert / exact-balance; approve-reset rule; transfer_from ≤ allowance; owner-only mint ≤ cap; unknown entry {}",
         &tok.encode(Network::Regtest)[..16],
         match &e { Err(_) => format!("refused ({})", reason(&e)), Ok(_) => "accepted".into() }
     ))
@@ -260,7 +259,7 @@ pub fn gas_and_malicious(c: &mut Ctx) -> Outcome {
     o.gas_limit = c.params.block_gas_limit + 1;
     let t = tri!(c.sign(w1, &o, Action::CallContract { contract: lp, value: Amount(0), entry: b"spin".to_vec(), args: vec![] }));
     let e2 = r.try_send_raw(&hex_tx(&t));
-    ensure!(e2.is_err(), "gas above block limit accepted");
+    ensure!(matches!(&e2, Err(Ok(x)) if x.code == codes::TX_REJECTED), "BUG-3: gas above the block gas limit admitted to the mempool (it can never be mined and blocks the sender's later nonces until it expires): {e2:?}");
     notes.push(format!("gas < intrinsic refused ({}), gas > block limit refused ({})", reason(&e), reason(&e2)));
     // 5. malicious / invalid modules: no memory max, > 256 pages, foreign import, garbage, > 192 KiB
     for (name, code) in [

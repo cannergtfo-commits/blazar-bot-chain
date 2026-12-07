@@ -165,7 +165,9 @@ fn run_local(args: &[String], rep: &mut Report) -> String {
     rep.run("A2", "adversarial", "oversized tx / body; block gas and byte caps under a flood", || adversarial::oversized(&mut c));
     rep.run("A3", "adversarial", "malformed JSON-RPC / REST input", || adversarial::malformed_rpc(&mut c));
     rep.run("A4", "adversarial", "bad PoW, forged mix, stale work, wrong-chain getWork", || adversarial::bad_pow(&mut c));
-    rep.run("A5", "adversarial", "writes off, non-loopback mining/admin refused, rate limits", || adversarial::edge_node(&mut c, &ip));
+    rep.run("A5", "adversarial", "writes-off relay node: writes refused, reads served, rate limits", || adversarial::edge_node(&mut c, &ip));
+    rep.run("A6", "adversarial", "non-loopback rpc_bind refused at start-up", || adversarial::public_bind_refused(&mut c, &ip));
+    rep.run("A7", "adversarial", "mining/admin methods not reachable from a remote caller via a proxy", || adversarial::behind_proxy(&mut c, &ip));
     rep.run("I1", "api", "JSON-RPC == REST on every node", || api::rpc_vs_rest(&mut c));
     rep.run("I2", "api", "simulate / estimateFee match execution", || api::simulate_matches(&mut c));
     rep.run("I3", "api", "SSE /v1/events streams new heads", || api::sse(&mut c));

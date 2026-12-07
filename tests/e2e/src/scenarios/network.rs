@@ -172,7 +172,11 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     tri!(n.start(x, &[]));
     tri!(n.start(y, &[x]));
     tri!(n.wait_peers(x, 1, 30));
+    // distinct payouts per side: identical templates (same parent, time, payout, no txs)
+    // would otherwise give both sides the very same blocks, i.e. no fork at all
     let pay = c.kv_wallet("cap-miner");
+    let pay_x = c.kv_wallet("cap-x");
+    let pay_y = c.kv_wallet("cap-y");
     for _ in 0..5 {
         tri!(mine_block(&n.rpc(x), &pay));
     }
@@ -183,10 +187,10 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     tri!(n.start(x, &[]));
     tri!(n.start(y, &[]));
     for _ in 0..10 {
-        tri!(mine_block(&n.rpc(y), &pay));
+        tri!(mine_block(&n.rpc(y), &pay_y));
     }
     for _ in 0..12 {
-        tri!(mine_block(&n.rpc(x), &pay));
+        tri!(mine_block(&n.rpc(x), &pay_x));
     }
     let x_tip = tri!(n.rpc(x).tip());
     n.stop(y);
@@ -199,10 +203,10 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     tri!(n.start(x, &[]));
     tri!(n.start(y, &[]));
     for _ in 0..20 {
-        tri!(mine_block(&n.rpc(x), &pay));
+        tri!(mine_block(&n.rpc(x), &pay_x));
     }
     for _ in 0..30 {
-        tri!(mine_block(&n.rpc(y), &pay));
+        tri!(mine_block(&n.rpc(y), &pay_y));
     }
     let xt = tri!(n.rpc(x).tip());
     let yt = tri!(n.rpc(y).tip());

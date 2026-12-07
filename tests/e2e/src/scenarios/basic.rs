@@ -133,12 +133,12 @@ pub fn mining(c: &mut Ctx) -> Outcome {
         tri!(c.mine_checked(node, pay));
     }
     // fund test wallets by mining to them (no premine: mining is the only source)
-    tri!(c.mine_n(1, &w1, 24));
+    tri!(c.mine_n(1, &w1, 48));
     tri!(c.mine_n(2, &w2, 8));
     let (h, _) = tri!(c.sync());
     let bal = tri!(c.rpc(3).balance(&w1));
-    ensure!(bal == 24 * INITIAL_REWARD, "w1 balance {bal} after 24 blocks");
-    Pass(format!("{h} blocks mined via getWork/submitWork on all 4 nodes, all synced; block 1 coinbase exactly 2.5 BBC to the payout; w1 = 60 BBC, w2 = 20 BBC from mining"))
+    ensure!(bal == 48 * INITIAL_REWARD, "w1 balance {bal} after 48 blocks");
+    Pass(format!("{h} blocks mined via getWork/submitWork on all 4 nodes, all synced; block 1 coinbase exactly 2.5 BBC to the payout; w1 = 120 BBC, w2 = 20 BBC from mining"))
 }
 
 pub fn emission_spec(c: &mut Ctx) -> Outcome {
