@@ -207,6 +207,10 @@ pub struct NodeConfig {
     /// Serve the read-only peer list (`admin_peers`, `GET /admin/peers`) to loopback
     /// callers without an admin token. Never served to remote callers. Default off.
     pub rpc_peer_list: bool,
+    /// Extra `Host` header names the RPC accepts besides localhost / 127.0.0.1 / [::1]
+    /// (DNS-rebinding guard). Required for a non-loopback `rpc_bind`: the RPC server
+    /// refuses a public bind without one. Mining and admin methods stay loopback-only.
+    pub rpc_allowed_hosts: Vec<String>,
     /// Logging (`[log]`; env `BBC_LOG` / `BBC_LOG_FORMAT` override).
     pub log: crate::logging::LogConfig,
     /// Peers to always keep connected (exempt from the netgroup rule).
@@ -247,6 +251,7 @@ impl Default for NodeConfig {
             rpc_allow_writes: false,
             rpc_limits: RpcLimits::default(),
             rpc_peer_list: false,
+            rpc_allowed_hosts: Vec::new(),
             log: crate::logging::LogConfig::default(),
             connect: Vec::new(),
             seeds: Vec::new(),
@@ -274,6 +279,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("rpc_allow_writes", &self.rpc_allow_writes)
             .field("rpc_limits", &self.rpc_limits)
             .field("rpc_peer_list", &self.rpc_peer_list)
+            .field("rpc_allowed_hosts", &self.rpc_allowed_hosts)
             .field("log", &self.log)
             .field("connect", &self.connect)
             .field("seeds", &self.seeds)
@@ -420,6 +426,19 @@ impl NodeConfig {
         {
             return Err(ConfigError::Range("connect / seeds / genesis_alloc length"));
         }
+        if self.rpc_allowed_hosts.len() > 64
+            || self
+                .rpc_allowed_hosts
+                .iter()
+                .any(|h| h.trim().is_empty() || h.len() > 253 || h.contains(['/', ' ', '@']))
+        {
+            return Err(ConfigError::Range("rpc_allowed_hosts (1-64 host names)"));
+        }
+        if !self.rpc_bind.ip().is_loopback() && self.rpc && self.rpc_allowed_hosts.is_empty() {
+            return Err(ConfigError::Range(
+                "a non-loopback rpc_bind needs rpc_allowed_hosts (DNS-rebinding guard)",
+            ));
+        }
         if self.network != "regtest" && !self.genesis_alloc.is_empty() {
             return Err(ConfigError::Range("genesis_alloc is regtest-only"));
         }
@@ -528,6 +547,25 @@ mod tests {
         ] {
             assert!(NodeConfig::from_toml(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn public_rpc_bind_needs_allowed_hosts() {
+        // e2e A5: without this key a node with a non-loopback rpc_bind printed its status
+        // line and then died when the RPC server refused the public bind.
+        let e = NodeConfig::from_toml("rpc_bind = \"10.0.0.5:8645\"\n").unwrap_err();
+        assert!(e.to_string().contains("rpc_allowed_hosts"), "{e}");
+        let c = NodeConfig::from_toml(
+            "rpc_bind = \"10.0.0.5:8645\"\nrpc_allowed_hosts = [\"10.0.0.5\"]\n",
+        )
+        .unwrap();
+        let sc = crate::rpc::server_config(&c);
+        assert_eq!(sc.allowed_hosts, vec!["10.0.0.5".to_string()]);
+        assert!(NodeConfig::from_toml("rpc_allowed_hosts = [\"\"]").is_err());
+        assert!(NodeConfig::from_toml("rpc_allowed_hosts = [\"a b\"]").is_err());
+        // loopback needs nothing; RPC off needs nothing
+        assert!(NodeConfig::from_toml("rpc_bind = \"127.0.0.1:1\"").is_ok());
+        assert!(NodeConfig::from_toml("rpc = false\nrpc_bind = \"10.0.0.5:1\"").is_ok());
     }
 
     #[test]

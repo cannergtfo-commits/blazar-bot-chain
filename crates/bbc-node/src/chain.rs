@@ -154,6 +154,15 @@ pub enum AdmitError {
     Pool(PoolError),
     /// Invalid against head state.
     Invalid(TxError),
+    /// `gas_limit` above the block gas limit: valid on its own but can never be mined, so
+    /// it would sit in the pool and block the sender's later nonces until it expires
+    /// (e2e BUG-3). Policy, not provable misbehaviour (peers are not penalised).
+    GasAboveBlockLimit {
+        /// The tx's gas limit.
+        gas_limit: u64,
+        /// The block gas limit.
+        block_gas_limit: u64,
+    },
 }
 
 /// A block template for mining.
@@ -898,6 +907,12 @@ impl ChainManager {
         }
         if self.txs.contains_key(&tx.body.txid()) {
             return Err(AdmitError::Known);
+        }
+        if tx.body.gas_limit > self.params.block_gas_limit {
+            return Err(AdmitError::GasAboveBlockLimit {
+                gas_limit: tx.body.gas_limit,
+                block_gas_limit: self.params.block_gas_limit,
+            });
         }
         self.mempool.precheck(&tx).map_err(AdmitError::Pool)?;
         let ts = self.tip_header().timestamp.saturating_add(1);
