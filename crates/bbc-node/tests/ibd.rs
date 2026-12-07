@@ -28,6 +28,7 @@ fn ibd_node(seed: u8, min_work_hex: String, depth: u64) -> Arc<Node> {
     let mut c: NodeConfig = cfg(seed);
     c.min_chain_work = Some(min_work_hex);
     c.limits.max_reorg_depth = depth;
+    c.limits.max_fork_header_depth = depth;
     Node::new(c).unwrap()
 }
 

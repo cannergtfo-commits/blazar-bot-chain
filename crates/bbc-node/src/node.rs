@@ -122,6 +122,20 @@ fn parse_seed(s: &str) -> Option<[u8; 32]> {
     <[u8; 32]>::try_from(b.as_slice()).ok()
 }
 
+/// Hard-coded release checkpoint per network `(height, block id hex)`, used when the
+/// config sets none. Empty until the public testnet is restarted for good (F6): each
+/// release then pins a recent block of the honest chain here (no online signing key; the
+/// release itself is the signature). See docs/RUNBOOK-51.md.
+pub fn release_checkpoint(network: &str) -> Option<(u64, &'static str)> {
+    RELEASE_CHECKPOINTS
+        .iter()
+        .find(|(n, _, _)| *n == network)
+        .map(|(_, h, id)| (*h, *id))
+}
+
+/// `(network, height, block id hex)` entries pinned at release time.
+pub const RELEASE_CHECKPOINTS: &[(&str, u64, &str)] = &[];
+
 /// OS randomness. Fails closed: the addrman bucket key must be secret (a predictable key
 /// lets an attacker pick addresses that land in chosen buckets, an eclipse aid).
 fn random_u64() -> Result<u64, NodeError> {
@@ -155,7 +169,13 @@ impl Node {
                 .map_err(|_| NodeError::Config("genesis_alloc: bad amount".into()))?;
             alloc.push((addr, amt));
         }
-        let checkpoint = match &cfg.checkpoint {
+        // The config's checkpoint wins; otherwise the one shipped with this release for
+        // the network (docs/RUNBOOK-51.md "Ship it").
+        let configured = cfg
+            .checkpoint
+            .clone()
+            .or_else(|| release_checkpoint(&cfg.network).map(|(h, id)| (h, id.to_string())));
+        let checkpoint = match &configured {
             Some((h, id)) => Some((
                 *h,
                 Hash32(parse_seed(id).ok_or(NodeError::Config("checkpoint: bad block id".into()))?),
@@ -207,6 +227,10 @@ impl Node {
             let mut c = lock(&node.chain);
             c.set_min_chain_work(min_work);
             c.set_recovery_full_pow(node.cfg.recovery_full_pow);
+            if let Some(dir) = &node.cfg.data_dir {
+                c.set_guard_file(dir.join(crate::reorg_guard::OPERATOR_FILE))
+                    .map_err(NodeError::Config)?;
+            }
             let t = std::time::Instant::now();
             let rep = c.recover(&node.gate, unix_now());
             let took = t.elapsed();
@@ -435,6 +459,52 @@ impl Node {
             Ok(o) => HeaderOutcome::Added(o),
             Err(r) => HeaderOutcome::Rejected(r),
         }
+    }
+
+    /// Operator: invalidate block `id` (split recovery; `admin_invalidateBlock`).
+    pub fn invalidate_block(
+        &self,
+        id: &Hash32,
+    ) -> Result<crate::chain::OperatorOutcome, crate::chain::OperatorError> {
+        let (r, tip) = {
+            let mut c = lock(&self.chain);
+            let r = c.invalidate_block(id, unix_now());
+            (r, c.tip_header())
+        };
+        self.after_operator(&r, tip);
+        r
+    }
+
+    /// Operator: reconsider a parked or invalidated block (`admin_reconsiderBlock`).
+    pub fn reconsider_block(
+        &self,
+        id: &Hash32,
+    ) -> Result<crate::chain::OperatorOutcome, crate::chain::OperatorError> {
+        let (r, tip) = {
+            let mut c = lock(&self.chain);
+            let r = c.reconsider_block(id, unix_now());
+            (r, c.tip_header())
+        };
+        self.after_operator(&r, tip);
+        r
+    }
+
+    fn after_operator(
+        &self,
+        r: &Result<crate::chain::OperatorOutcome, crate::chain::OperatorError>,
+        tip: BlockHeader,
+    ) {
+        if let Ok(o) = r {
+            self.gate.on_tip(lock(&self.chain).header_tip_height());
+            if o.connected > 0 || o.disconnected > 0 {
+                let _ = self.events.send(Event::Tip(Box::new(tip)));
+            }
+        }
+    }
+
+    /// Reorg guard status (`bbc_getReorgAlerts`).
+    pub fn reorg_status(&self) -> crate::reorg_guard::ReorgStatus {
+        lock(&self.chain).reorg_status()
     }
 
     /// Process a body for a known header; announces a new tip.

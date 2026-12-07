@@ -207,6 +207,24 @@ overturn any of these before launch.
   and `storage_deposit_error` carries the same typed `Rejection` as `bbc_simulate`'s
   `error`. A wallet must not sign `max_storage_deposit` from an estimate that has it.
   (A *valid* tx that needs no deposit still reports `"0"`.)
+* Review c89d733 W3R4-a: `call_cost` also applies to REST. `rest_handler` assembles
+  query/body params first, then charges `call_cost` (so `GET /v1/fees?tx=` is 10,
+  same as JSON-RPC).
+* Review ce12e41 W3R5-a: REST request-shape errors (malformed or non-object body,
+  GET with a body, POST with a query, duplicate key, or 415 unsupported media type)
+  charge 1 rate token, matching JSON-RPC's parse-error charge, so those 400/415s
+  cannot flood the limiter for free.
+* Review c89d733 W3R4-b: `storage_deposit_needed` is present when the dry run
+  *succeeded* (`ok` and `status == "success"`, including a real `"0"`), or when a
+  failed run still computed a non-zero figure (typically `storage_deposit_limit`,
+  so a wallet knows what to sign). A dry run that starts and then fails for
+  another reason (can't afford the deposit, revert, out of gas) copies `status`
+  and omits a `"0"` figure, which was runtime's `unwrap_or(0)` and must not be
+  trusted.
+* Review ce12e41 W3R5-b: the omit-0 / `status` / non-zero-on-`storage_deposit_limit`
+  rule is also in the `bbc_estimateFee` OpenRPC summary and `tx` param text, so
+  generated `llms.txt` (which uses the summary) and agent docs carry it. The
+  result schema stays a generic object.
 * Review d3d39c7 W3R3-f: `transfer_gas` assumes ML-DSA-65's fixed-width key and signature.
   It is pinned to the executed gas of real transfers by `estimate_transfer_gas_is_exact`
   (tests/adversarial, run by `scripts/ci.sh`) and, in the default `cargo test
@@ -225,6 +243,93 @@ overturn any of these before launch.
   intrinsic gas of an ML-DSA-65 transfer with / without the public key in the witness
   (177,848 / 106,552 with today's constants). There was no 150,000 default in this repo;
   `gas_limit` stays caller-supplied.
+* Review c89d733 W3R4-d: `bbc_getAccount`'s method summary (rpc `lib.rs`) includes
+  `code_hash`. OpenRPC / OpenAPI / `llms.txt` / `agent.md` are generated from that
+  table at runtime (`bbc_rpc::docs`, the docs:093-style generator; never `build:site`).
+  No checked-in snapshots.
+
+### W3-15 ATOMIC-SWAPS vs reorg-guard confirmations (review c89d733 W3R4-c)
+* **Deferred to the reorg-guard merge.** The HT-c bullet still says
+  "(≥ 6 h + 20 blocks in the defaults above)". The reorg-guard branch (adba329)
+  changes the protocol default to N=100 / recommended 120 and edits the same
+  document; a text merge is clean but leaves that one stale "20 blocks" line,
+  which would contradict `recommended_confirmations` = 120. Fix at that merge:
+  say `recommended_confirmations` (from `bbc_chainInfo.finality`), not a number.
+  The rest of the 86d42b7 checklist (pin the contract, check `timeout_kind` and
+  `sender`, min lock is responder policy) stays.
+
+### W3-15 Reorg guard: nodes refuse reorgs deeper than `max_reorg_depth` (policy, not consensus)
+* Spec: SPEC §4.6 rejected a **consensus** max-reorg-depth rule (permanent split risk)
+  and asked for alerts plus release checkpoints; §4.11 lists rented-hashrate 51% attacks
+  as the biggest consensus risk. Nothing said what a node does with a deep, heavier
+  branch. Before this entry the only depth rule was a pre-PoW header bound (1,000) that
+  is a DoS limit, not a defence: at 1,000 blocks (8 h 20 min) it protects nothing.
+* Chosen (**not consensus-critical**: block validity is unchanged, two nodes with
+  different N agree on every block's validity and only differ on which valid chain is
+  active): when a valid, PoW-verified branch with more work would disconnect **more than
+  N** blocks of the active chain, the node keeps its chain and **parks** the branch
+  (removes it from the header index, deletes its stored bodies, refuses its ids before
+  PoW; not provable, so the sender is not banned). A reorg of exactly N is accepted.
+  `limits.max_reorg_depth` = N, per-network default: **100 on testnet and mainnet**,
+  1,000 on regtest (the e2e and adversarial reorg tests keep working; tests that need it
+  set it explicitly). The old header bound is now `limits.max_fork_header_depth`
+  (default 1,000); the effective pre-PoW bound is `max(max_fork_header_depth, N)`.
+* Why 100 (≈ 50 min at 30 s):
+  * **Below coinbase maturity (120).** A refused reorg can never orphan a coinbase that
+    was already spendable, and anything an exchange credited after `recommended_confirmations`
+    (= N + 20 = 120) cannot be reversed on nodes running the policy without an operator
+    decision.
+  * **Above any honest reorg.** Natural reorgs on a 30 s chain are 1–3 blocks; ASERT
+    (half-life 2 h) barely moves in 50 min, so even a large honest hashrate swing does not
+    produce 100-block forks.
+  * **Split risk is bounded and visible.** A partition (or eclipsed pool) that mines more
+    than 100 blocks on its own needs, at a 30–40 % minority share and ASERT easing, several
+    hours; that is an incident, not normal operation, and it is reported (below) so
+    operators resolve it with `admin_reconsiderBlock` / a checkpoint (docs/RUNBOOK-51.md).
+    A smaller N (20, the old alert level) would turn a 10-minute network hiccup at low
+    hashrate into a manual split; a larger N (≥ 240) is the launch-ramp guidance for
+    exchanges anyway and buys little extra.
+  * Not a substitute for confirmations: an attacker with majority hashrate can still
+    reorg ≤ N blocks. Wallets/exchanges must wait **more than N** (`recommended_confirmations`).
+* Exemptions so a node can always leave a wrong or low-work chain (otherwise the guard
+  would make a fresh or eclipsed node permanently stuck): the guard is off while
+  recovering at startup, in IBD, while the active tip's work is below `min_chain_work`,
+  while the configured (or release) `checkpoint` is not on the active chain, and when
+  **neither** `min_chain_work` nor a checkpoint is set (`reason = unanchored`). This last
+  case is the shipped testnet default (RG-1): a fresh node that first activates a cheap
+  chain longer than N must still be able to switch to a later, heavier honest chain.
+  Once either anchor is set, the guard is enforced after the chain reaches it. On
+  restart the header recovery skips a stored header that contradicts the checkpoint or
+  a persisted operator invalidation.
+* Operator invalidations and a pending reconsider override are persisted in
+  `data_dir/reorg-operator` (RG-2) and re-applied before start-up recovery, so a restart
+  does not silently re-adopt an invalidated branch. A reconsider override also exempts
+  that root and its descendants from the pre-PoW `TooDeep` header bound (RG-3) and
+  expires after 8 hours if it never becomes active.
+* DoS: refusal happens only after PoW verification **and** after the branch out-works
+  the active chain (so alerts are credible); a parked branch is removed from the index
+  (bounded state: ≤ 64 parked branches, ≤ 200,000 refused ids, ≤ 64 alerts, oldest
+  evicted), its descendants are refused with one hash lookup before PoW,
+  `ChainIndex::remove_subtree` is one pass (was O(len × n) under the chain lock), and
+  the header bound above N still caps pre-PoW work. Headers rejected only as descendants
+  of a parked block are not remembered (unverified ids could fill the set).
+* Reporting: ERROR log `REORG REFUSED` (rate limited: 3 burst, then 1/min), counter,
+  `bbc_getReorgAlerts` (RPC / REST `/v1/reorg-alerts`, MCP `bbc_get_reorg_alerts`,
+  read-only) and `bbc_chainInfo.finality {max_reorg_depth, recommended_confirmations,
+  reorg_guard_enforced, reorgs_refused}`.
+* Operator recovery: `admin_invalidateBlock` / `admin_reconsiderBlock`, served only on
+  the loopback operator listener (`rpc_operator_bind`) and only with
+  `rpc_operator_methods = true` (validated to need the operator listener); never on the
+  proxied listener, never to a non-loopback or forwarded caller, never over MCP, and
+  absent from the public docs. Invalidations are in memory (max 256); a restart forgets
+  them, so a lasting choice is shipped as a `checkpoint`. `RELEASE_CHECKPOINTS` (empty
+  today) is the hook for hard-coded release checkpoints (no online signing key, D3).
+* **Revisit as hashrate grows.** N is policy and only as good as the cost of 100 blocks of
+  majority hashrate. A tool that estimates that cost from difficulty and rental prices and
+  turns it into confirmation guidance by value is **future work** (not implemented).
+  Tests: `bbc-node/tests/reorg_guard.rs`, `reorg_depth_restart.rs`
+  `guard_survives_a_snapshot_restart`, `bbc-consensus` `remove_subtree_takes_every_descendant_and_nothing_else`,
+  config tests, e2e `reorg_cap`.
 
 ### W3-11 bbc_call gas cap (review W3-C)
 * `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,

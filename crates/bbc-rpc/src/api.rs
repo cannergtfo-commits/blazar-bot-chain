@@ -67,7 +67,15 @@ pub struct ApiConfig {
     /// Serve the read-only `admin_peers` to [`Caller::loopback`] callers without the admin
     /// token (node config `rpc_peer_list`). Remote callers never see it. Off by default.
     pub peer_list: bool,
+    /// Serve the operator chain-control methods ([`OPERATOR_METHODS`]) to
+    /// [`Caller::loopback`] callers. The node sets it only on its operator listener
+    /// (`rpc_operator_bind` with `rpc_operator_methods`); never on a proxied listener,
+    /// never over MCP. Off by default.
+    pub operator_methods: bool,
 }
+
+/// Operator chain-control methods (split recovery, docs/RUNBOOK-51.md).
+pub const OPERATOR_METHODS: &[&str] = &["admin_invalidateBlock", "admin_reconsiderBlock"];
 
 /// Default for [`ApiConfig::max_concurrent_simulations`].
 pub const DEFAULT_MAX_CONCURRENT_SIMULATIONS: usize = 8;
@@ -78,6 +86,7 @@ impl Default for ApiConfig {
             allow_writes: false,
             max_concurrent_simulations: DEFAULT_MAX_CONCURRENT_SIMULATIONS,
             peer_list: false,
+            operator_methods: false,
         }
     }
 }
@@ -126,6 +135,10 @@ pub struct Caller {
     /// Mining methods (`bbc_getWork`, `bbc_submitWork`) require it: plain-HTTP work could
     /// be rewritten on the path (docs/MINING-RPC.md).
     pub loopback: bool,
+    /// The request carried a forwarding header (`X-Forwarded-For`, …). Operator methods
+    /// are refused when this is set, even with an admin token (the operator listener
+    /// must not be proxied).
+    pub forwarded: bool,
 }
 
 /// Methods only served to [`Caller::loopback`] callers.
@@ -155,6 +168,11 @@ fn backend_err(e: BackendError) -> RpcError {
     match e {
         BackendError::NotFound => RpcError::new(errors::NOT_FOUND, "not found"),
         BackendError::Unavailable => RpcError::new(errors::UNAVAILABLE, "unavailable"),
+        BackendError::Refused(why) => RpcError {
+            code: errors::OPERATOR_REFUSED,
+            message: "refused",
+            data: Some(json!({ "reason": why })),
+        },
         BackendError::Rejected(r) => RpcError {
             code: errors::TX_REJECTED,
             message: "transaction rejected",
@@ -390,7 +408,11 @@ impl Api {
         match m.kind {
             Kind::Admin
                 if !caller.admin
-                    && !(m.name == "admin_peers" && self.cfg.peer_list && caller.loopback) =>
+                    && !(m.name == "admin_peers" && self.cfg.peer_list && caller.loopback)
+                    && !(OPERATOR_METHODS.contains(&m.name)
+                        && self.cfg.operator_methods
+                        && caller.loopback
+                        && !caller.forwarded) =>
             {
                 // Indistinguishable from an unknown method to non-admin callers.
                 return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
@@ -402,6 +424,10 @@ impl Api {
                 ));
             }
             _ => {}
+        }
+        if OPERATOR_METHODS.contains(&m.name) && caller.forwarded {
+            // Even an admin token on a proxied operator port is refused (RG-4).
+            return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
         }
         if LOOPBACK_ONLY.contains(&m.name) && !caller.loopback {
             // Same answer as an unknown method: remote callers learn nothing.
@@ -494,11 +520,24 @@ impl Api {
                 if let Some(tx) = tx {
                     let _slot = self.sim_slot()?;
                     let sim = b.simulate(&tx);
-                    // Review W3R3-c: a refused / invalid dry run has no deposit figure;
-                    // say so instead of reporting a misleading "0".
+                    // Review W3R3-c / W3R4-b: a refused/invalid dry run carries
+                    // `storage_deposit_error` and no figure. A successful run
+                    // reports `storage_deposit_needed` (including `"0"` when
+                    // nothing is locked). A run that starts and then fails
+                    // copies `status`; the figure is reported only when it is
+                    // non-zero (e.g. `storage_deposit_limit` still tells the
+                    // wallet what to sign). A `"0"` on a failed run is
+                    // runtime's `unwrap_or(0)` and must not be trusted.
+                    est.status = sim.status.clone();
                     match sim.error {
                         Some(e) => est.storage_deposit_error = Some(e),
-                        None => est.storage_deposit_needed = Some(sim.storage_deposit_needed),
+                        None if sim.ok && sim.status.as_deref() == Some("success") => {
+                            est.storage_deposit_needed = Some(sim.storage_deposit_needed);
+                        }
+                        None if sim.storage_deposit_needed != "0" => {
+                            est.storage_deposit_needed = Some(sim.storage_deposit_needed);
+                        }
+                        None => {}
                     }
                 }
                 to_json(&est)
@@ -593,6 +632,24 @@ impl Api {
                 data: Some(json!({ "sse": "/v1/events" })),
             }),
             "admin_peers" => Ok(json!({ "peers": b.peers() })),
+            "bbc_getReorgAlerts" => match b.reorg_status() {
+                Some(st) => to_json(&st),
+                None => Err(RpcError::new(errors::UNAVAILABLE, "unavailable")),
+            },
+            "admin_invalidateBlock" | "admin_reconsiderBlock" => {
+                // Operator methods need the explicit opt-in even with an admin token.
+                if !self.cfg.operator_methods {
+                    return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
+                }
+                let (_, v) = p.get("id").ok_or(RpcError::param("id", "required"))?;
+                let id = parse_hash("id", v)?;
+                let r = if m.name == "admin_invalidateBlock" {
+                    b.invalidate_block(&id)
+                } else {
+                    b.reconsider_block(&id)
+                };
+                to_json(&r.map_err(backend_err)?)
+            }
             _ => Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found")),
         }
     }

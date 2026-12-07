@@ -250,6 +250,7 @@ impl McpServer {
                         Caller {
                             admin: false,
                             loopback: true,
+                            forwarded: false,
                         },
                     ) {
                         Ok(v) => wrap_untrusted(&v, false),
