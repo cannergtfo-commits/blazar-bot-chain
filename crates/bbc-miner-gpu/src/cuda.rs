@@ -38,7 +38,14 @@ impl CudaMiner {
     }
 
     fn build_dag(&mut self, cfg: &ProgPowConfig, height: u64, epoch: u32) -> Result<(), GpuError> {
-        let (bytes, entries, items) = dag_geometry(cfg, epoch)?;
+        let (bytes, entries, _items) = dag_geometry(cfg, epoch)?;
+        // The kernel reads whole 256-byte entries (index mod `entries`). The ethash size is
+        // an odd multiple of 128 bytes, so `bytes / 64` items overshoot by a half entry
+        // that is never read and has no room in the `entries`-sized buffer: generate only
+        // the `4 * entries` items the DAG holds (as the OpenCL path does).
+        let items = entries
+            .checked_mul(4)
+            .ok_or_else(|| GpuError::Invalid("DAG items".into()))?;
         self.dag = None; // free the old epoch first
         let free = self.dev.free_mem()?;
         let need = usize::try_from(bytes).map_err(|_| GpuError::Invalid("dag size".into()))?;
