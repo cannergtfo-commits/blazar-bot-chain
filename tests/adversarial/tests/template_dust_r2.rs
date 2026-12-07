@@ -193,7 +193,7 @@ fn empty_coinbase_follows_official_subsidy_boundaries() {
 /// TD2-a: a non-empty output below the dust floor (including zero) is refused by
 /// the miner. Consensus `settle_coinbase` already rejects those outputs.
 #[test]
-fn finding_miner_still_accepts_non_empty_sub_dust_amounts() {
+fn miner_refuses_non_empty_sub_dust_amounts() {
     let tn = ChainParams::testnet();
     let pol = policy_for(&tn);
     for amount in [0u128, 1, DUST - 1] {

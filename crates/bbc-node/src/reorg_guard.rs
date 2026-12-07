@@ -844,6 +844,40 @@ mod tests {
         assert!(read.is_err(), "read open of a FIFO must be refused");
         assert!(write.is_err(), "write open of a FIFO temp must be refused");
         assert!(full.is_err(), "read_persist_file must refuse a FIFO");
+
+        // RG4-b: hold a reader on the FIFO so a write-only O_NONBLOCK open does
+        // not fail with ENXIO. The refusal must then be the fstat regular-file
+        // check ("not a regular file").
+        let reader_path = tmp.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            opts.custom_flags(0x0800);
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            opts.custom_flags(0x0004);
+            let opened = opts.open(&reader_path);
+            let _ = ready_tx.send(opened.is_ok());
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(opened);
+        });
+        let reader_ok = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("FIFO reader did not open");
+        assert!(reader_ok, "could not attach a reader to the FIFO");
+        let with_reader = open_regular_nofollow(&tmp, true)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let _ = done_tx.send(());
+        let _ = reader.join();
+        let err = with_reader.expect_err("write open with a reader must still refuse a FIFO");
+        assert!(
+            err.contains("not a regular file"),
+            "expected fstat regular-file refusal, got {err}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

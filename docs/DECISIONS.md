@@ -248,15 +248,12 @@ overturn any of these before launch.
   table at runtime (`bbc_rpc::docs`, the docs:093-style generator; never `build:site`).
   No checked-in snapshots.
 
-### W3-15 ATOMIC-SWAPS vs reorg-guard confirmations (review c89d733 W3R4-c)
-* **Deferred to the reorg-guard merge.** The HT-c bullet still says
-  "(≥ 6 h + 20 blocks in the defaults above)". The reorg-guard branch (adba329)
-  changes the protocol default to N=100 / recommended 120 and edits the same
-  document; a text merge is clean but leaves that one stale "20 blocks" line,
-  which would contradict `recommended_confirmations` = 120. Fix at that merge:
-  say `recommended_confirmations` (from `bbc_chainInfo.finality`), not a number.
-  The rest of the 86d42b7 checklist (pin the contract, check `timeout_kind` and
-  `sender`, min lock is responder policy) stays.
+### W3R4-c ATOMIC-SWAPS vs reorg-guard confirmations (review c89d733)
+* **Done (fixed in the reorg-guard merge).** `docs/ATOMIC-SWAPS.md` now says
+  `recommended_confirmations` (from `bbc_chainInfo.finality`, 120 on testnet and
+  mainnet), not the stale "≥ 6 h + 20 blocks" line. The rest of the 86d42b7
+  checklist (pin the contract, check `timeout_kind` and `sender`, min lock is
+  responder policy) stays.
 
 ### W3-15 Reorg guard: nodes refuse reorgs deeper than `max_reorg_depth` (policy, not consensus)
 * Spec: SPEC §4.6 rejected a **consensus** max-reorg-depth rule (permanent split risk)
