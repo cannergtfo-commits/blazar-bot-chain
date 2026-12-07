@@ -86,6 +86,12 @@ pub struct ServerConfig {
     /// Requests from loopback are then keyed by the forwarded client address for rate
     /// limiting (E2R-b).
     pub trust_loopback: bool,
+    /// Header whose value keys the proxied rate bucket (HoS E3-b). Lower-case HTTP name.
+    /// Default `x-forwarded-for` (right-most entry, the one a correctly configured proxy
+    /// appends). Other forwarding headers are ignored for the key. An `X-Real-IP`-only
+    /// proxy must set this to `x-real-ip`; leaving the default lets a client-supplied
+    /// `X-Forwarded-For` choose the bucket.
+    pub proxy_client_header: String,
 }
 
 impl Default for ServerConfig {
@@ -105,6 +111,7 @@ impl Default for ServerConfig {
             sse_poll: Duration::from_secs(1),
             allowed_hosts: Vec::new(),
             trust_loopback: true,
+            proxy_client_header: DEFAULT_PROXY_CLIENT_HEADER.into(),
         }
     }
 }
@@ -232,6 +239,10 @@ struct AppState {
     admin_token: Option<Arc<[u8]>>,
     loopback_listener: bool,
     trust_loopback: bool,
+    proxy_client_header: String,
+    /// WARN when forwarding headers arrive on a trust-loopback listener (E3-a): last
+    /// log time and count since then.
+    proxy_on_trusted: Arc<std::sync::Mutex<(Option<std::time::Instant>, u64)>>,
     sse: Arc<Semaphore>,
     timeout: Duration,
     sse_max_lifetime: Duration,
@@ -272,46 +283,72 @@ fn forwarded(headers: &HeaderMap) -> bool {
     FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h))
 }
 
-/// The client address a proxy reports: the right-most `X-Forwarded-For` entry (the one
-/// the proxy itself appended), else `X-Real-IP`, else the last `Forwarded: for=`. Only
-/// used as a rate-limit key on a proxied listener; never for privileges.
-fn forwarded_client(headers: &HeaderMap) -> Option<std::net::IpAddr> {
-    fn ip(s: &str) -> Option<std::net::IpAddr> {
-        let s = s.trim().trim_matches('"');
-        if let Ok(a) = s.parse::<std::net::IpAddr>() {
-            return Some(a);
-        }
-        if let Ok(sa) = s.parse::<SocketAddr>() {
-            return Some(sa.ip());
-        }
-        s.trim_start_matches('[')
-            .split(']')
-            .next()
-            .and_then(|x| x.parse().ok())
+/// Headers that can carry a client address for the proxied rate-limit key (E3-b).
+pub const PROXY_CLIENT_HEADERS: &[&str] = &[
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "x-original-forwarded-for",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+];
+
+/// Default [`ServerConfig::proxy_client_header`].
+pub const DEFAULT_PROXY_CLIENT_HEADER: &str = "x-forwarded-for";
+
+/// Canonical lower-case name, or `None` if `name` is not a client-address header.
+pub fn parse_proxy_client_header(name: &str) -> Option<&'static str> {
+    let s = name.trim().to_ascii_lowercase();
+    PROXY_CLIENT_HEADERS.iter().copied().find(|h| *h == s)
+}
+
+fn header_ip(s: &str) -> Option<std::net::IpAddr> {
+    let s = s.trim().trim_matches('"');
+    if let Ok(a) = s.parse::<std::net::IpAddr>() {
+        return Some(a);
     }
-    let last = |name: &str| {
-        headers
-            .get_all(name)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .next_back()
-            .map(str::to_string)
-    };
-    if let Some(v) = last("x-forwarded-for") {
-        return v.rsplit(',').next().and_then(ip);
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return Some(sa.ip());
     }
-    if let Some(v) = last("x-real-ip") {
-        return ip(&v);
+    s.trim_start_matches('[')
+        .split(']')
+        .next()
+        .and_then(|x| x.parse().ok())
+}
+
+fn last_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .next_back()
+        .map(str::to_string)
+}
+
+/// The client address from the *configured* proxy header only (E3-b). For
+/// `x-forwarded-for` / `x-original-forwarded-for` this is the right-most entry (the one
+/// a correctly configured proxy appends). For `Forwarded` it is the last `for=`. Other
+/// headers are taken as a single IP. Only used as a rate-limit key; never for privileges.
+fn forwarded_client(headers: &HeaderMap, which: &str) -> Option<std::net::IpAddr> {
+    let which = parse_proxy_client_header(which).unwrap_or(DEFAULT_PROXY_CLIENT_HEADER);
+    let v = last_header(headers, which)?;
+    if which == "x-forwarded-for" || which == "x-original-forwarded-for" {
+        return v.rsplit(',').next().and_then(header_ip);
     }
-    let v = last("forwarded")?;
-    let elem = v.rsplit(',').next()?;
-    elem.split(';').find_map(|kv| {
-        let (k, val) = kv.split_once('=')?;
-        k.trim()
-            .eq_ignore_ascii_case("for")
-            .then(|| ip(val))
-            .flatten()
-    })
+    if which == "forwarded" {
+        let elem = v.rsplit(',').next()?;
+        return elem.split(';').find_map(|kv| {
+            let (k, val) = kv.split_once('=')?;
+            k.trim()
+                .eq_ignore_ascii_case("for")
+                .then(|| header_ip(val))
+                .flatten()
+        });
+    }
+    header_ip(&v)
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -332,17 +369,20 @@ impl AppState {
         mining_only: bool,
     ) -> Result<(), Duration> {
         let local = self.is_local(peer, headers);
+        if self.trust_loopback && forwarded(headers) {
+            self.note_proxy_on_trusted();
+        }
         let proxied = peer.ip().is_loopback() && (forwarded(headers) || !self.trust_loopback);
         let (lim, mining, key) = match &self.mining_limiter {
             Some(m) if local && mining_only => (m, true, peer.ip()),
             _ if proxied => {
-                // Proxied listener: the proxy is the only loopback client, so its report of
-                // the client address keys the bucket (unparsable: one shared bucket).
-                // Default listener: one "proxied" bucket, apart from the operator's.
+                // Proxied listener: the configured header keys the bucket (E3-b);
+                // unparsable / missing: one shared bucket. Default (trust-loopback)
+                // listener: one "proxied" bucket, apart from the operator's.
                 let key = if self.trust_loopback {
                     peer.ip()
                 } else {
-                    forwarded_client(headers).unwrap_or(peer.ip())
+                    forwarded_client(headers, &self.proxy_client_header).unwrap_or(peer.ip())
                 };
                 (&self.proxied_limiter, false, key)
             }
@@ -375,6 +415,29 @@ impl AppState {
             l.last = Some(now);
             l.general = 0;
             l.mining = 0;
+        }
+    }
+
+    /// Rate-limited WARN (first time, then at most once per 10 s) when a forwarding
+    /// header arrives on a `trust_loopback` listener: a proxy is in front of a listener
+    /// that still grants loopback privileges to header-less requests (HoS E3-a).
+    fn note_proxy_on_trusted(&self) {
+        let mut g = self
+            .proxy_on_trusted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.1 = g.1.saturating_add(1);
+        let now = std::time::Instant::now();
+        if g.0
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+        {
+            tracing::warn!(
+                target: "bbc_rpc",
+                seen = g.1,
+                "a proxy is in front of a trust-loopback listener; set rpc_trust_loopback = false and use rpc_operator_bind"
+            );
+            g.0 = Some(now);
+            g.1 = 0;
         }
     }
 
@@ -414,6 +477,10 @@ pub fn router(backend: Arc<dyn StateBackend>, cfg: &ServerConfig, listener: Sock
         admin_token: cfg.admin_token.as_ref().map(|t| Arc::from(t.as_bytes())),
         loopback_listener: listener.ip().is_loopback(),
         trust_loopback: cfg.trust_loopback,
+        proxy_client_header: parse_proxy_client_header(&cfg.proxy_client_header)
+            .unwrap_or(DEFAULT_PROXY_CLIENT_HEADER)
+            .to_string(),
+        proxy_on_trusted: Arc::new(std::sync::Mutex::new((None, 0))),
         sse: Arc::new(Semaphore::new(cfg.max_sse)),
         timeout: cfg.timeout,
         sse_max_lifetime: cfg.sse_max_lifetime,

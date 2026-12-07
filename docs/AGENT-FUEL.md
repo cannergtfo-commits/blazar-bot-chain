@@ -20,7 +20,8 @@ code deposit on a deploy), not a guessed delta. After someone else grows a slot 
 paid for, they become the payer; your own later growth of that slot is charged the
 whole slot, so a tight "delta" cap fails and you still pay the fee. `bbc_quoteDeploy`
 and (for T3) `bbc_simulate` / `bbc_estimateFee` should report the needed cap and warn
-when `cap + max fee > balance`.
+when `cap + max fee > balance`. The mempool treats the signed cap as spend (HoS E3-f),
+so an oversized cap is refused even if the tx would succeed on-chain; size it to need.
 
 **Contract storage (review R2-INFO).** Do not keep growing one shared slot: every grower
 locks the whole slot. Shard storage per user so each player's deposit stays proportional

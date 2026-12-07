@@ -216,6 +216,10 @@ pub struct NodeConfig {
     /// privileges: mining, `rpc_peer_list`, the mining budget. `None` (default): off. Only
     /// allowed together with `rpc_trust_loopback = false`.
     pub rpc_operator_bind: Option<SocketAddr>,
+    /// Header that keys the proxied rate-limit bucket (HoS E3-b). Default
+    /// `x-forwarded-for` (right-most entry). An `X-Real-IP`-only proxy must set this to
+    /// `x-real-ip`; otherwise a client-supplied `X-Forwarded-For` chooses the bucket.
+    pub rpc_proxy_client_header: String,
     /// MCP (Model Context Protocol) HTTP endpoint `POST /mcp` over this node's state.
     /// `None` (default): off. Must be a loopback address. Read tools mirror the RPC read
     /// methods; there are never signing, wallet or admin tools.
@@ -272,6 +276,7 @@ impl Default for NodeConfig {
             rpc_peer_list: false,
             rpc_trust_loopback: true,
             rpc_operator_bind: None,
+            rpc_proxy_client_header: bbc_rpc::server::DEFAULT_PROXY_CLIENT_HEADER.into(),
             mcp_bind: None,
             rpc_call_gas_cap: 5_000_000,
             rpc_simulate_gas_cap: 5_000_000,
@@ -305,6 +310,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("rpc_peer_list", &self.rpc_peer_list)
             .field("rpc_trust_loopback", &self.rpc_trust_loopback)
             .field("rpc_operator_bind", &self.rpc_operator_bind)
+            .field("rpc_proxy_client_header", &self.rpc_proxy_client_header)
             .field("mcp_bind", &self.mcp_bind)
             .field("rpc_call_gas_cap", &self.rpc_call_gas_cap)
             .field("rpc_simulate_gas_cap", &self.rpc_simulate_gas_cap)
@@ -530,6 +536,11 @@ impl NodeConfig {
                     "rpc_operator_bind must differ from rpc_bind and mcp_bind",
                 ));
             }
+        }
+        if bbc_rpc::server::parse_proxy_client_header(&self.rpc_proxy_client_header).is_none() {
+            return Err(ConfigError::Range(
+                "rpc_proxy_client_header must be a client-address header (x-forwarded-for, x-real-ip, forwarded, ...; see docs/NODE.md)",
+            ));
         }
         if self.network != "regtest" && !self.genesis_alloc.is_empty() {
             return Err(ConfigError::Range("genesis_alloc is regtest-only"));

@@ -21,6 +21,7 @@ rpc_bind = "127.0.0.1:8645"  # loopback only: a non-loopback address is a config
                              # (public RPC: proxied-listener mode only, see "Public RPC")
 rpc_trust_loopback = true    # false: no caller on rpc_bind is ever local (behind a proxy)
 # rpc_operator_bind = "127.0.0.1:8646"  # operator listener (needs rpc_trust_loopback = false)
+# rpc_proxy_client_header = "x-forwarded-for"  # rate-limit key (right-most); set "x-real-ip" for X-Real-IP-only proxies
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds
@@ -246,9 +247,14 @@ arithmetic the reorg re-check uses (below), so the re-check never evicts what ad
 accepted on an unchanged state. Max cost (`chain::max_cost`, HoS E2R-f) =
 `gas_limit × max_fee_per_gas` + value + native-module BBC amounts (vault stake, channel
 escrow on open / join, the BBC leg of an accepted swap offer) + the signed
-`max_storage_deposit`; a session `EXECUTE` counts its inner action. This is stricter
-than the runtime's up-front `max fee + value` check: set `max_storage_deposit` to what
-the tx may really need.
+`max_storage_deposit`; a session `EXECUTE` counts its inner action. Offer and channel
+amounts are read from the state at admission (HoS E3-e): if a maker cancels and
+re-creates the same offer id with a larger BBC `want` before inclusion, a pending chain
+may under-count; the tx then fails at execution and pays gas. This is pool policy, not
+consensus. The deposit term also makes the pool stricter than consensus for a tx that
+signs a generous `max_storage_deposit` (valid in a block, refused by the pool if the
+balance cannot cover the cap; HoS E3-f): wallets must size `max_storage_deposit` to
+what the tx may really need, not a large default.
 `bbc_sendRawTransaction` answers the txid (signature-independent; what
 `bbc_getTransaction` / `bbc_getReceipt` take) and is idempotent: resubmitting a pending or
 included tx answers the same txid and never includes it twice.
@@ -272,8 +278,10 @@ Txs of disconnected blocks are re-admitted lowest nonce first per sender (so a c
 spanning several disconnected blocks survives, HoS E2R-e) with full admission (dry run),
 but under a budget (E2R-d): about `READMIT_GAS_BLOCKS` (2) block gas limits of dry runs,
 at most 100 ms, in the reorg's chain-lock hold; the rest waits in a backlog (at most
-65,536 txs) that every later admission, mining template and block connection drains one
-block gas limit at a time. Tests: `tests/adversarial/tests/e2e_r2_review.rs`
+65,536 txs). When the cap is exceeded the backlog is truncated by `(sender, nonce)`
+**address order** (highest addresses dropped), not by insertion time (HoS E3-d). Every
+later admission, mining template and block connection drains one block gas limit at a
+time. Tests: `tests/adversarial/tests/e2e_r2_review.rs`
 `f1_reorg_readmission_stall_per_block_measured`, `f1_admission_and_reorg_worst_case_measured`.
 
 After any reorg, every sender with pending txs is re-checked against the new tip (HoS
@@ -418,9 +426,16 @@ layers, and only the second one makes a proxy safe:
 
 Relayed requests (a forwarding header, or any request on a proxied listener) use their
 own rate limiter, never the operator's bucket (E2R-b). On a proxied listener they are
-keyed by the client address the proxy reports (right-most `X-Forwarded-For`, else
-`X-Real-IP`, else the last `Forwarded: for=`), all others share one bucket. That key is
-only as good as the proxy: it must set or append `X-Forwarded-For` itself.
+keyed by the **configured** `rpc_proxy_client_header` only (default `x-forwarded-for`,
+the right-most entry; for `Forwarded`, the last `for=`). Other forwarding headers are
+ignored for the key (HoS E3-b). Missing or unparsable values share one bucket. IPv6
+keys are grouped by /64, coarsened to /48 when the client table is at least
+three-quarters full; a new key at capacity evicts the least-recently-used entry rather
+than refusing (HoS E3-c). That key is only as good as the proxy: it must set the
+configured header itself. **Per-client limits in the proxy are a MUST** (see "Public
+RPC"). A `trust_loopback` listener that receives a forwarding header logs a
+rate-limited WARN (first time, then at most once per 10 s): set
+`rpc_trust_loopback = false` and use `rpc_operator_bind` (HoS E3-a).
 
 Tests: `tests/adversarial/tests/e2e_r2_review.rs` (`proxied_listener_is_fail_closed_even_through_a_hop_by_hop_proxy`,
 `proxied_callers_have_their_own_rate_buckets`, `other_proxy_headers_are_never_local`,
@@ -440,24 +455,34 @@ Tests: `bbc-rpc/tests/api.rs` `loopback_mining_budget_is_separate_and_remote_sta
 
 ## Public RPC
 
-Only in proxied-listener mode, behind an HTTP reverse proxy on the node's host (pending
-HoS review of e2e-r3; until then the release stance stays "not supported"):
+Read-only, in proxied-listener mode, behind an HTTP reverse proxy on the node's host
+(nginx or Caddy). `rpc_allow_writes` stays false; never proxy `/mcp` or `rpc_operator_bind`.
 
 ```toml
 rpc_bind = "127.0.0.1:8645"           # the proxy's upstream
 rpc_trust_loopback = false            # nothing on rpc_bind is local
 rpc_operator_bind = "127.0.0.1:8646"  # operator: mining, peer list (never proxied)
-rpc_allow_writes = false              # unless sendRawTransaction should be public
+rpc_allow_writes = false              # public RPC is read-only
+rpc_proxy_client_header = "x-forwarded-for"  # right-most entry keys the bucket
 ```
 
 * `rpc_bind` stays loopback only (BUG-7: a non-loopback address is a config error); the
   node does not expose `bbc-rpc`'s `allow_public_bind` / `allowed_hosts`.
-* The proxy forwards to `rpc_bind` only and sets `X-Forwarded-For` (nginx
-  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, Caddy's default) so
-  each client gets its own rate bucket; do per-client limiting in the proxy as well.
-  Proxied callers never get mining, admin or the peer list, header or not (e2e A7).
+* The proxy forwards to `rpc_bind` only and **must** append `X-Forwarded-For` itself
+  (nginx `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, Caddy's default)
+  so each client gets its own rate bucket. **`X-Real-IP`-only setups are unsafe** with the
+  default: a client-supplied `X-Forwarded-For` chooses the bucket (HoS E3-b). If the
+  proxy sets only `X-Real-IP`, set `rpc_proxy_client_header = "x-real-ip"` (other
+  forwarding headers are then ignored for the key). Prefer appending XFF.
+* **Per-client request limits in the proxy are a MUST** (HoS E3-c), even though the node
+  evicts LRU entries and coarsens crowded IPv6 keys to /48. Example (nginx):
+  `limit_req_zone $binary_remote_addr zone=bbc:10m rate=10r/s;` plus
+  `limit_req zone=bbc burst=20 nodelay;` on the RPC location. The node's table is a
+  backstop, not a substitute.
+* Proxied callers never get mining, admin or the peer list, header or not (e2e A7).
 * Never proxy `rpc_operator_bind` or `/mcp` (see "MCP"). Without proxied-listener mode,
-  do not put any proxy in front of the RPC listener (N3, BUG-6).
+  do not put any proxy in front of the RPC listener (N3, BUG-6). A trust-loopback
+  listener that sees forwarding headers logs a rate-limited WARN (HoS E3-a).
 * The `Host` check (DNS-rebinding guard) still applies: the proxy must send `Host:
   127.0.0.1` / `localhost` upstream (nginx's default for `proxy_pass http://127.0.0.1:…`).
 
