@@ -120,13 +120,12 @@ fn parse_seed(s: &str) -> Option<[u8; 32]> {
     <[u8; 32]>::try_from(b.as_slice()).ok()
 }
 
-fn random_u64() -> u64 {
+/// OS randomness. Fails closed: the addrman bucket key must be secret (a predictable key
+/// lets an attacker pick addresses that land in chosen buckets, an eclipse aid).
+fn random_u64() -> Result<u64, NodeError> {
     let mut b = [0u8; 8];
-    if getrandom::fill(&mut b).is_err() {
-        // Fall back to time; only used for nonces that need uniqueness, not secrecy.
-        return unix_now() ^ u64::from(std::process::id()).rotate_left(32);
-    }
-    u64::from_le_bytes(b)
+    getrandom::fill(&mut b).map_err(|_| NodeError::Config("OS randomness unavailable".into()))?;
+    Ok(u64::from_le_bytes(b))
 }
 
 impl Node {
@@ -186,7 +185,7 @@ impl Node {
         gate.on_tip(0);
         let verifier = HeaderVerifier::new(pow, cfg.limits.header_workers, cfg.limits.header_queue);
         let (events, _) = broadcast::channel(1_024);
-        let net = NetState::new(&cfg, random_u64());
+        let net = NetState::new(&cfg, random_u64()?);
         let node = Arc::new(Node {
             chain: Mutex::new(chain),
             gate,
@@ -195,7 +194,7 @@ impl Node {
             events,
             net: Mutex::new(net),
             templates: Mutex::new(VecDeque::new()),
-            hello_nonce: random_u64(),
+            hello_nonce: random_u64()?,
             shutdown: tokio::sync::watch::channel(false).0,
             presync: Mutex::new(None),
             presync_skip: Mutex::new(VecDeque::new()),

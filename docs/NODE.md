@@ -22,6 +22,7 @@ rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWor
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds
 checkpoint = [1000, "<block id hex>"]
+min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)
 genesis_timestamp = 1767225600
 genesis_alloc = [["bbcr1...", "1000000000000000000000"]]
 
@@ -33,7 +34,11 @@ max_reorg_depth = 1000
 max_side_headers = 10000
 offwindow_builds_per_peer_per_hour = 1
 offwindow_builds_global_per_hour = 6
+max_pending_handshakes = 64          # inbound connections still in the handshake
+max_pending_handshakes_per_ip = 8
+tx_request_secs = 30                 # an unanswered GetTxs frees the wtxid after this
 # ... see crates/bbc-node/src/config.rs; NodeConfig::validate range-checks every value
+# (NaN and out-of-range values are refused, so no limit can be disabled from the file)
 ```
 
 Unknown keys are an error (`deny_unknown_fields`), so a typo cannot silently fall back
@@ -58,6 +63,15 @@ to a default.
   outstanding per peer, stalled requests reassigned after 20 s.
 * **Relay.** New tips are announced as a one-header `Headers` message; txs as
   `Inv{Tx, wtxid}` (M2: wtxid relay), fetched with `GetTxs`. Unrequested blocks/txs score.
+* **Inbound limits.** A QUIC connection takes a pending-handshake slot at accept, before
+  any TLS or ML-DSA work (`max_pending_handshakes`, `max_pending_handshakes_per_ip`),
+  released when the handshake ends either way (10 s deadline). Established inbound peers
+  are capped in total and per netgroup (below).
+* **Requests.** Bodies are requested along the best header chain only, at most
+  `blocks_in_flight_per_peer` per peer; a body that arrives after its request timed out
+  and moved to another peer is still accepted without a score. Tx requests (`GetTxs`)
+  expire after `tx_request_secs`, so a peer that announces txs and never serves them
+  cannot block their relay.
 * **Peer policy.** Token buckets per peer for messages, bytes and txs; scoring per
   `Violation` with ban at 100. Provable misbehaviour only: invalid PoW, an invalid block
   body, a consensus-invalid or checkpoint-violating header, malformed or oversize
@@ -104,6 +118,34 @@ Tests: `powgate::tests::cycling_100_old_epochs_is_bounded`, `pin_follows_every_t
 `reorg_deeper_than_limit_is_refused_before_pow`, `checkpoint_pins_height_and_floors_forks`,
 `side_branches_are_bounded`, `heavier_branch_reorgs_and_pins_tip_epoch`).
 
+## IBD presync (T8 side-branch low-work limits)
+
+Early history is cheap to mine, so during initial sync a peer could serve a long chain of
+valid-PoW, low-work headers: memory, and worse, once stored as the best header chain it
+makes the honest fork point look deeper than `max_reorg_depth`. `crate::presync` closes
+this (Bitcoin's headers-presync idea, simplified):
+
+* **IBD** = best header work < `min_chain_work` (release-pinned; 0 on regtest = never).
+* One **sync peer** at a time (outbound preferred; an inbound peer only while we have no
+  eligible outbound peer). Other peers' headers are ignored during IBD (not scored).
+* **Presync:** each header from the sync peer is fully validated (consensus checks with
+  the expected target and base fee from its parent, MTP, checkpoint, PoW gate with the
+  window following the presynced chain, then full PoW on the bounded verifier) against a
+  constant-size rolling context. Nothing is stored except one header id every
+  `COMMIT_EVERY` (500) headers plus the final one.
+* When the presynced work reaches `min_chain_work`, the same peer's headers are
+  **redownloaded** through the normal storing path (PoW verified again), and every header
+  at a committed height must carry the committed id (else: ban). A peer whose chain ends
+  below `min_chain_work` is disconnected and skipped for 10 minutes, not banned. A sync
+  peer without progress for 60 s loses the slot.
+* The max-reorg-depth rule is off while in IBD (only presync-proven headers are stored),
+  on again afterwards.
+
+Residual: a sync peer can make us verify PoW for a low-work chain until it ends; ASERT
+and the future-time rule bound how many such headers exist, a release checkpoint caps the
+fake chain below its height, and the peer is then skipped. Tests: `presync::tests`,
+`tests/ibd.rs`.
+
 ## Execution and reorgs
 
 The active chain follows the best header chain whose bodies are present and valid.
@@ -117,8 +159,9 @@ match its header blames the sender and keeps the header (`BlockReject::Mismatch`
 ## Mempool
 
 `bbc-mempool`: keyed by wtxid (M2), fee-per-byte ordering with an ordered index (L3, no
-full scans: L4), atomic eviction across all indexes (M3), per-sender cap, a bounded
-reject cache for permanently invalid wtxids. Admission dry-runs the tx in a sandbox on
+full scans: L4), atomic eviction across all indexes (M3) with a 10 % bump, RBF by
+(sender, nonce), expiry by `valid_until`, per-sender cap, a bounded reject cache for
+permanently invalid wtxids (never filled on witness failures). Admission dry-runs the tx in a sandbox on
 top of the sender's lower-nonce pending txs. `bbc-adversarial` `million_tx_flood` keeps
 memory bounded under 10^6 txs.
 
@@ -142,15 +185,22 @@ follows `tip` back to genesis, re-verifies PoW and replays every block. This is
 O(chain length) at start-up and is replaced by the T4 JMT state store behind a state
 trait; the chain manager only needs "state at block X" and "snapshot/restore".
 
+## Devnet (T8 acceptance)
+
+`tests/devnet.rs` runs four in-process nodes over real QUIC on loopback with file stores:
+100 blocks mined round-robin, one node killed (`Node::shutdown`) and restarted from its
+data directory (recovers its 100 blocks before any peer, then catches up), a partition
+{A,B} | {C,D} with both sides mining, and the heal: all four converge on the heavier
+side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
+
 ## Deferred (not in this change)
 
-* 4-node devnet in CI with kill/restart and partition; Prometheus metrics; structured
-  logs (the node prints one JSON status line).
-* ASN-based netgroups, anchors and feeler connections; compact blocks; RBF and expiry.
-* Headers presync / minimum chain work before storing a side branch, and "one IBD peer
-  verified at a time" (today: the fork-depth rule, the PoW gate and the side-branch
-  bound limit what an IBD peer can make us verify or store).
+* Prometheus metrics and structured logs (the node prints one JSON status line); a
+  multi-process devnet script (the in-process test covers the acceptance run).
+* ASN-based netgroups, anchors and feeler connections; compact blocks.
 * Per-identity (rather than per-connection) build budgets; the global budget bounds
   reconnect churn.
+* Side-branch *bodies* stay on disk after their headers are evicted (bounded by what
+  passed the PoW gate; pruning comes with the JMT store).
 * Contract calls in the node RPC backend (returns Unavailable) and holdings.
-* 1 h fuzz runs per codec (targets `p2p_decode`, `p2p_handshake` exist; short runs only).
+* The testnet `min_chain_work` and checkpoint values (set at release).
