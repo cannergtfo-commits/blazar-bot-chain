@@ -1,6 +1,6 @@
 //! Review of e2e-r4 @ dc11b5d (E3-a WARN, E3-b `rpc_proxy_client_header`, E3-c LRU /
-//! /48 client table, docs). Defense-in-depth only: no exploit payloads.
-//! `finding_*` tests pass while the gap exists.
+//! /48 client table, docs). E4-a/b/c/d/f findings flipped after the r5 fixes;
+//! `finding_*` names kept.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -85,7 +85,20 @@ fn proxied_cfg(header: &str) -> ServerConfig {
 // E3-a: WARN on a trust-loopback listener that sees forwarding headers
 // ---------------------------------------------------------------------------------------
 
-static WARNS: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+static WARNS: OnceLock<(Arc<AtomicUsize>, Arc<AtomicUsize>)> = OnceLock::new();
+
+fn warn_counts() -> &'static (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    WARNS.get_or_init(|| {
+        let trust = Arc::new(AtomicUsize::new(0));
+        let missing = Arc::new(AtomicUsize::new(0));
+        tracing::subscriber::set_global_default(Counter {
+            trust: trust.clone(),
+            missing: missing.clone(),
+        })
+        .unwrap();
+        (trust, missing)
+    })
+}
 
 struct Msg(String);
 impl tracing::field::Visit for Msg {
@@ -96,7 +109,10 @@ impl tracing::field::Visit for Msg {
     }
 }
 
-struct Counter(Arc<AtomicUsize>);
+struct Counter {
+    trust: Arc<AtomicUsize>,
+    missing: Arc<AtomicUsize>,
+}
 impl tracing::Subscriber for Counter {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
@@ -109,11 +125,14 @@ impl tracing::Subscriber for Counter {
     fn event(&self, e: &tracing::Event<'_>) {
         let mut m = Msg(String::new());
         e.record(&mut m);
-        if *e.metadata().level() == tracing::Level::WARN
-            && e.metadata().target() == "bbc_rpc"
-            && m.0.contains("trust-loopback")
-        {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        if *e.metadata().level() != tracing::Level::WARN || e.metadata().target() != "bbc_rpc" {
+            return;
+        }
+        if m.0.contains("trust-loopback") {
+            self.trust.fetch_add(1, Ordering::SeqCst);
+        }
+        if m.0.contains("rpc_proxy_client_header") {
+            self.missing.fetch_add(1, Ordering::SeqCst);
         }
     }
     fn enter(&self, _: &tracing::span::Id) {}
@@ -126,11 +145,7 @@ impl tracing::Subscriber for Counter {
 /// listener. Rate-limited (429) requests still count, so a drained bucket cannot hide it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warn_fires_once_per_window_and_cannot_be_spammed_or_suppressed() {
-    let n = WARNS.get_or_init(|| {
-        let n = Arc::new(AtomicUsize::new(0));
-        tracing::subscriber::set_global_default(Counter(n.clone())).unwrap();
-        n
-    });
+    let n = &warn_counts().0;
     // Trust-loopback listener (default) with a tiny bucket so most requests are 429.
     let t = listener(ServerConfig {
         rate: RateConfig {
@@ -360,10 +375,10 @@ fn small(cap: usize) -> RateLimiter {
 /// FINDING E4-a (LOW-MED): "evict the least-recently-used entry" is not LRU. The prune scan
 /// (`refill` on every bucket when a new key meets a full table) rewrites `Bucket::last` of
 /// *every* entry to `now`, so all entries tie and `min_by_key(last)` returns whichever is
-/// first in HashMap iteration order. The most recently used, drained key is evicted as
-/// often as the oldest, and then comes back with a fresh full bucket.
-/// Control: 4 slots, A (oldest) .. D (newest, drained). A real LRU never evicts D when E
-/// arrives; here D is evicted in about a quarter of 400 independent maps.
+/// first in HashMap iteration order. Fixed (E4-a/b): live keys are not evicted; a new
+/// key on a full table goes to a shared overflow bucket. `seen` is written only by
+/// check, so a future eviction would be real LRU. Control: 4 slots, A (oldest) .. D
+/// (newest, drained). Neither D nor A may come back with a fresh 10-token bucket.
 #[test]
 fn finding_eviction_is_not_lru_because_the_prune_scan_refreshes_every_last() {
     let t0 = Instant::now();
@@ -388,18 +403,17 @@ fn finding_eviction_is_not_lru_because_the_prune_scan_refreshes_every_last() {
         oldest_evicted += u32::from(l2.check_at(k(0), 10, now).is_ok());
     }
     eprintln!(
-        "E4-a most-recent drained key evicted in {mru_evicted}/400 trials; oldest in {oldest_evicted}/400 (LRU: 0 and 400)"
+        "E4-a most-recent drained key evicted in {mru_evicted}/400 trials; oldest in {oldest_evicted}/400 (overflow, no live eviction: 0 and 0)"
     );
-    assert!(mru_evicted > 40, "MRU evicted only {mru_evicted}");
-    assert!(
-        oldest_evicted < 360,
-        "oldest evicted {oldest_evicted}: looks like a real LRU"
+    assert_eq!(mru_evicted, 0, "MRU must not be evicted ({mru_evicted})");
+    assert_eq!(
+        oldest_evicted, 0,
+        "live keys must not be evicted; new keys go to overflow ({oldest_evicted})"
     );
 }
 
-/// A *hot* key (requesting every millisecond, never idle) under churn: honest new keys keep
-/// the table full. A real LRU would never evict it (allowance burst + rate*T). Measured
-/// effective rate vs the 5/s refill, at several table sizes with churn = 8*cap new keys/s.
+/// A *hot* key (requesting every millisecond, never idle) under churn: new keys keep
+/// the table full and go to overflow (E4-b). The hot key must stay within burst + rate*T.
 fn hot_key_admitted(cap: usize, secs: u64) -> u64 {
     let l = small(cap);
     let t0 = Instant::now();
@@ -441,8 +455,8 @@ fn finding_hot_key_is_evicted_under_churn_and_gets_fresh_buckets() {
         any_over |= over > 0;
     }
     assert!(
-        any_over,
-        "no run exceeded the allowance: eviction no longer reaches a hot key"
+        !any_over,
+        "a hot key must stay within 2x its allowance under churn; eviction/overflow must not refill it"
     );
 }
 
@@ -459,10 +473,9 @@ fn cycle(keys: u32, cap: usize, rps: u32, secs: u32) -> (u64, u64) {
     (ok, all)
 }
 
-/// With at most `cap` keys an attacker's aggregate is bounded by keys*(burst+rate*T);
-/// above capacity eviction hands out fresh buckets and the bound is exceeded (2.8x at
-/// 2*cap here). At the default 65,536 slots that needs >65k distinct client keys, whose
-/// aggregate allowance is already >1.3 M tokens/s, so this is not a practical bypass.
+/// With at most `cap` keys an attacker's aggregate is bounded by keys*(burst+rate*T).
+/// Above capacity, extra keys share one overflow bucket (E4-b) and cannot exceed
+/// (cap+1)*(burst+rate*T).
 #[test]
 fn finding_above_capacity_keys_exceed_the_per_key_allowance() {
     let (cap, rps, secs) = (64usize, 4000u32, 10u32);
@@ -478,17 +491,20 @@ fn finding_above_capacity_keys_exceed_the_per_key_allowance() {
         if k as usize <= cap {
             assert!(ok <= bound(k) + u64::from(k), "k={k}: {ok} > bound");
         } else {
-            assert!(ok > bound(k), "k={k}: {ok} within allowance");
+            // Overflow is one shared bucket, so the extra keys cannot exceed
+            // (cap + 1) * (burst + rate*T).
+            let cap_bound = bound(cap as u32) + bound(1);
+            assert!(
+                ok <= cap_bound + u64::from(cap as u32),
+                "k={k}: {ok} exceeded cap+overflow allowance {cap_bound}"
+            );
         }
     }
 }
 
-/// FINDING E4-b (LOW-MED): cost under the limiter mutex (default 65,536 slots). With a full,
-/// non-prunable table every new key does two O(n) passes (refill/prune, then the min scan):
-/// measured ~0.9 ms. While another thread hammers new keys, an honest client with an
-/// existing key (108 ns when idle) waits milliseconds, with sub-second stalls. Every proxied
-/// request takes this mutex, so one hammering source stalls all public RPC. Needs the table
-/// to be full of live keys (see the sustained-rate test below for the key rate needed).
+/// HoS E4-b: a full, non-prunable table maps new keys to a shared overflow bucket
+/// (O(1)); prune runs at most once per 100 ms. An honest existing key must not stall
+/// for milliseconds under a new-key hammer.
 #[test]
 fn finding_full_table_new_key_cost_and_honest_latency_measured() {
     let l = Arc::new(RateLimiter::new(RateConfig::default()));
@@ -546,8 +562,12 @@ fn finding_full_table_new_key_cost_and_honest_latency_measured() {
     );
     assert!(worst < Duration::from_millis(250), "single call {worst:?}");
     assert!(
-        new_avg > base_avg * 20,
-        "new {new_avg:?} vs hit {base_avg:?}"
+        new_avg < Duration::from_millis(1),
+        "new key on a full table must be O(1) after a rate-limited prune, got {new_avg:?} (hit {base_avg:?})"
+    );
+    assert!(
+        att_max < Duration::from_millis(50),
+        "honest existing key stalled {att_max:?} under a new-key hammer"
     );
 }
 
@@ -581,15 +601,19 @@ fn sustained_new_key_rate_needed_to_keep_the_table_full_is_measured() {
         );
         cost.push(per_sim_sec);
     }
-    assert!(cost[3] > cost[0] * 3.0, "{cost:?}");
+    assert!(
+        cost[3] < 1.0,
+        "overflow + rate-limited prune must not burn a core at 32k new keys/s: {cost:?}"
+    );
 }
 
-/// FINDING E4-e (INFO): a proxied listener whose proxy does not set the configured header
-/// (e.g. X-Real-IP-only nginx with the default `x-forwarded-for`) collapses *all* clients
-/// into one shared bucket, silently: no WARN (the WARN is for trust-loopback listeners
-/// only). One abusive client starves everyone. Fail-closed for attackers, not fair.
+/// HoS E4-f: a proxied listener whose proxy does not set the configured header still
+/// collapses all such clients into one shared (peer) bucket, fail-closed, but now logs
+/// a rate-limited WARN so the misconfiguration is not silent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finding_missing_configured_header_collapses_all_clients_silently() {
+    let missing = &warn_counts().1;
+    let before = missing.load(Ordering::SeqCst);
     let p = listener(proxied_cfg("x-forwarded-for")).await;
     for _ in 0..12 {
         status(p, b"X-Real-IP: 203.0.113.66\r\n").await;
@@ -599,14 +623,20 @@ async fn finding_missing_configured_header_collapses_all_clients_silently() {
         limited(&st),
         "innocent client (other X-Real-IP) starved: {st}"
     );
+    let after = missing.load(Ordering::SeqCst);
+    assert!(
+        after > before,
+        "missing configured header must WARN, not stay silent (before={before} after={after})"
+    );
+    assert!(
+        after <= before + 1,
+        "WARN is rate-limited to once per 10 s (before={before} after={after})"
+    );
 }
 
-/// FINDING E4-c (LOW): once the table is 3/4 full, every *new* IPv6 client is keyed by
-/// /48. Honest users who share a /48 (a campus, an enterprise, a carrier pool handing each
-/// device a /64 out of a /48) share one bucket for as long as the table is crowded. Also
-/// the key flips between /64 and /48 as the fill level crosses 3/4, so one client holds
-/// two buckets (its old /64 entry and the new /48 entry): a drained client gets a fresh
-/// bucket when the table crowds.
+/// HoS E4-c: /48 coarsening was dropped. Honest users who share a /48 keep their own
+/// /64 buckets even when the table is crowded, and a drained /64 cannot flip to a
+/// fresh /48 bucket.
 #[test]
 fn finding_crowded_table_shares_one_bucket_per_48_and_flips_keys() {
     let mk = || small(1000);
@@ -635,9 +665,9 @@ fn finding_crowded_table_shares_one_bucket_per_48_and_flips_keys() {
     }
     let denied = run(&crowded);
     eprintln!("E4-c crowded table: {denied}/100 honest requests of one /48 denied (calm: 0)");
-    assert!(
-        denied >= 80,
-        "20 users share one 10-token bucket: denied {denied}"
+    assert_eq!(
+        denied, 0,
+        "20 users must keep their own /64 buckets when crowded: denied {denied}"
     );
 
     let l = mk();
@@ -650,8 +680,8 @@ fn finding_crowded_table_shares_one_bucket_per_48_and_flips_keys() {
         let _ = l.check_at(v4(i), 1, t0);
     }
     assert!(
-        l.check_at(c, 1, t0).is_ok(),
-        "after the table crowds the same client is keyed by /48: fresh bucket (x2 budget)"
+        l.check_at(c, 1, t0).is_err(),
+        "a drained /64 must not flip to a fresh /48 bucket when the table crowds"
     );
 }
 
@@ -659,17 +689,14 @@ fn finding_crowded_table_shares_one_bucket_per_48_and_flips_keys() {
 // Docs: the nginx example
 // ---------------------------------------------------------------------------------------
 
-/// The shipped example uses the right directives and does not reintroduce E3-b (it appends
-/// XFF and never trusts X-Real-IP). FINDING E4-d (LOW, doc): `limit_req_zone
-/// $binary_remote_addr` keys IPv6 by the full /128, so a client with a /64 rotates
-/// addresses past the proxy limit; the node's /64-keyed table is then the only bound.
+/// The shipped example appends XFF (does not reintroduce E3-b), keys IPv6 per /64
+/// rather than /128, returns 429, has a global ~200 r/s zone, and notes `real_ip`
+/// when nginx itself sits behind a CDN (HoS E4-d).
 #[test]
 fn finding_nginx_example_is_correct_but_limits_ipv6_per_address() {
     let doc = include_str!("../../../docs/NODE.md");
     let sec = &doc[doc.find("## Public RPC").expect("Public RPC section")..];
     assert!(sec.contains("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"));
-    assert!(sec.contains("limit_req_zone $binary_remote_addr zone=bbc:10m rate=10r/s;"));
-    assert!(sec.contains("limit_req zone=bbc burst=20 nodelay;"));
     assert!(sec.contains("rpc_allow_writes = false"));
     assert!(
         sec.contains("never proxy"),
@@ -679,7 +706,9 @@ fn finding_nginx_example_is_correct_but_limits_ipv6_per_address() {
         !sec.contains("proxy_set_header X-Real-IP"),
         "example must not rely on X-Real-IP"
     );
-    // Residual: the key is the full address; there is no /64 aggregation and no 429 status.
-    assert!(!sec.contains("limit_req_status"));
-    assert!(!sec.contains("map $remote_addr") && !sec.contains("/64 aggregation"));
+    assert!(sec.contains("limit_req_status 429"));
+    assert!(sec.contains("map $remote_addr") && sec.contains("/64 aggregation"));
+    assert!(sec.contains("rate=200r/s"));
+    assert!(sec.contains("real_ip_header") && sec.contains("set_real_ip_from"));
+    assert!(sec.contains("Do not lower") || sec.contains("do not lower"));
 }

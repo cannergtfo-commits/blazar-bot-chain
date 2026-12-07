@@ -243,6 +243,9 @@ struct AppState {
     /// WARN when forwarding headers arrive on a trust-loopback listener (E3-a): last
     /// log time and count since then.
     proxy_on_trusted: Arc<std::sync::Mutex<(Option<std::time::Instant>, u64)>>,
+    /// WARN when a proxied listener never sees the configured client-address header
+    /// (E4-f): last log time and count since then.
+    missing_proxy_header: Arc<std::sync::Mutex<(Option<std::time::Instant>, u64)>>,
     sse: Arc<Semaphore>,
     timeout: Duration,
     sse_max_lifetime: Duration,
@@ -372,6 +375,9 @@ impl AppState {
         if self.trust_loopback && forwarded(headers) {
             self.note_proxy_on_trusted();
         }
+        if !self.trust_loopback && !headers.contains_key(self.proxy_client_header.as_str()) {
+            self.note_missing_proxy_header();
+        }
         let proxied = peer.ip().is_loopback() && (forwarded(headers) || !self.trust_loopback);
         let (lim, mining, key) = match &self.mining_limiter {
             Some(m) if local && mining_only => (m, true, peer.ip()),
@@ -441,6 +447,31 @@ impl AppState {
         }
     }
 
+    /// Rate-limited WARN (first time, then at most once per 10 s) when a proxied
+    /// listener receives a request with no configured `rpc_proxy_client_header`.
+    /// Those requests share one bucket (the TCP peer); without a warning that
+    /// collapse was silent (HoS E4-f).
+    fn note_missing_proxy_header(&self) {
+        let mut g = self
+            .missing_proxy_header
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.1 = g.1.saturating_add(1);
+        let now = std::time::Instant::now();
+        if g.0
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+        {
+            tracing::warn!(
+                target: "bbc_rpc",
+                seen = g.1,
+                header = self.proxy_client_header.as_str(),
+                "proxied listener saw no usable rpc_proxy_client_header; all such clients share one bucket"
+            );
+            g.0 = Some(now);
+            g.1 = 0;
+        }
+    }
+
     /// Loopback privileges: only with `trust_loopback` on (never on a proxied listener,
     /// HoS E2R-a), on a loopback listener, from a loopback peer, without any proxy
     /// forwarding header ([`FORWARDING_HEADERS`]; HoS F2 / E2R-c). Mining, admin,
@@ -481,6 +512,7 @@ pub fn router(backend: Arc<dyn StateBackend>, cfg: &ServerConfig, listener: Sock
             .unwrap_or(DEFAULT_PROXY_CLIENT_HEADER)
             .to_string(),
         proxy_on_trusted: Arc::new(std::sync::Mutex::new((None, 0))),
+        missing_proxy_header: Arc::new(std::sync::Mutex::new((None, 0))),
         sse: Arc::new(Semaphore::new(cfg.max_sse)),
         timeout: cfg.timeout,
         sse_max_lifetime: cfg.sse_max_lifetime,

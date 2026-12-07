@@ -125,8 +125,9 @@ async fn finding_x_real_ip_proxy_lets_client_choose_its_bucket() {
     );
 }
 
-/// HoS E3-c: a full client table evicts an idle LRU entry (and coarsens crowded IPv6
-/// to /48) so an honest newcomer is admitted. Per-client limits in the proxy remain a MUST.
+/// HoS E3-c / E4-b: a full client table sends a newcomer to the shared overflow
+/// bucket (live keys stay; /48 coarsening was dropped). Per-client limits in the
+/// proxy remain a MUST, together with a global cap.
 #[test]
 fn finding_full_client_table_refuses_new_clients() {
     let l = RateLimiter::new(RateConfig {
@@ -144,11 +145,11 @@ fn finding_full_client_table_refuses_new_clients() {
     let honest: IpAddr = "198.51.100.20".parse().unwrap();
     assert!(
         l.check_at(honest, 1, now).is_ok(),
-        "a new honest client is admitted; one /48 cannot hold the table"
+        "a new honest client is admitted via the overflow bucket"
     );
     assert!(
-        l.clients() < 64,
-        "crowded /64s of one /48 coarsened instead of filling every slot"
+        l.clients() <= 64,
+        "overflow is not a table slot; live keys stay"
     );
     assert!(l.check_at(honest, 1, now + Duration::from_secs(6)).is_ok());
 }

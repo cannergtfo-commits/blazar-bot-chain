@@ -417,14 +417,23 @@ Relayed requests (a forwarding header, or any request on a proxied listener) use
 own rate limiter, never the operator's bucket (E2R-b). On a proxied listener they are
 keyed by the **configured** `rpc_proxy_client_header` only (default `x-forwarded-for`,
 the right-most entry; for `Forwarded`, the last `for=`). Other forwarding headers are
-ignored for the key (HoS E3-b). Missing or unparsable values share one bucket. IPv6
-keys are grouped by /64, coarsened to /48 when the client table is at least
-three-quarters full; a new key at capacity evicts the least-recently-used entry rather
-than refusing (HoS E3-c). That key is only as good as the proxy: it must set the
-configured header itself. **Per-client limits in the proxy are a MUST** (see "Public
-RPC"). A `trust_loopback` listener that receives a forwarding header logs a
+ignored for the key (HoS E3-b). Missing, empty-last-hop, or unparsable values
+(including obs-text) share one bucket — the TCP peer, fail-closed (HoS E4-e): a
+client can starve that shared bucket, not anyone else's. IPv6 keys are always grouped
+by /64 (crowded-table /48 coarsening was dropped, HoS E4-c: it made honest users in
+one /48 share a bucket, and a /64→/48 flip handed a drained client a fresh one).
+The client table is capped at `rpc_limits.max_clients` (default 65,536; do not lower
+it). Idle (fully refilled) buckets are pruned at most once per 100 ms; refill never
+updates the per-entry `seen` timestamp, which only a real `check` writes (HoS E4-a).
+Live keys are not evicted. A new key on a full, non-prunable table is charged to one
+shared overflow bucket (O(1), fail-closed; HoS E4-b). That key is only as good as the
+proxy: it **must append** the configured header itself (right-most `X-Forwarded-For`
+by default). **Per-client and global request limits in the proxy are a MUST** (see
+"Public RPC"). A `trust_loopback` listener that receives a forwarding header logs a
 rate-limited WARN (first time, then at most once per 10 s): set
-`rpc_trust_loopback = false` and use `rpc_operator_bind` (HoS E3-a).
+`rpc_trust_loopback = false` and use `rpc_operator_bind` (HoS E3-a). A proxied
+listener that never sees the configured header logs a similar WARN (HoS E4-f);
+those requests all share the peer bucket.
 
 Tests: `tests/adversarial/tests/e2e_r2_review.rs` (`proxied_listener_is_fail_closed_even_through_a_hop_by_hop_proxy`,
 `proxied_callers_have_their_own_rate_buckets`, `other_proxy_headers_are_never_local`,
@@ -446,6 +455,10 @@ Tests: `bbc-rpc/tests/api.rs` `loopback_mining_budget_is_separate_and_remote_sta
 
 Read-only, in proxied-listener mode, behind an HTTP reverse proxy on the node's host
 (nginx or Caddy). `rpc_allow_writes` stays false; never proxy `/mcp` or `rpc_operator_bind`.
+The proxy **must** append the right-most `X-Forwarded-For` (or set the header named by
+`rpc_proxy_client_header`), **must** enforce per-client **and** global request limits
+(about 200 r/s globally), and `rpc_limits.max_clients` must stay at the default 65,536
+(do not lower it).
 
 ```toml
 rpc_bind = "127.0.0.1:8645"           # the proxy's upstream
@@ -463,15 +476,47 @@ rpc_proxy_client_header = "x-forwarded-for"  # right-most entry keys the bucket
   default: a client-supplied `X-Forwarded-For` chooses the bucket (HoS E3-b). If the
   proxy sets only `X-Real-IP`, set `rpc_proxy_client_header = "x-real-ip"` (other
   forwarding headers are then ignored for the key). Prefer appending XFF.
-* **Per-client request limits in the proxy are a MUST** (HoS E3-c), even though the node
-  evicts LRU entries and coarsens crowded IPv6 keys to /48. Example (nginx):
-  `limit_req_zone $binary_remote_addr zone=bbc:10m rate=10r/s;` plus
-  `limit_req zone=bbc burst=20 nodelay;` on the RPC location. The node's table is a
-  backstop, not a substitute.
+* **Per-client and global request limits in the proxy are a MUST.** The node has no
+  global proxied budget, so N clients get N × the per-client allowance; a global cap
+  (about 200 r/s) is the real bound on aggregate load and keeps the table-full path
+  out of reach. Do not lower `rpc_limits.max_clients` (config minimum 16 is for tests;
+  the default 65,536 is the public-RPC setting). The node's table is a backstop, not
+  a substitute. Example (nginx). `$binary_remote_addr` keys IPv6 per /128, so a /64
+  owner would get 2^64 proxy buckets; use a `map` for IPv6 /64 aggregation, return
+  429 rather than nginx's default 503, and (if this nginx is itself behind a CDN)
+  set `real_ip_header` / `set_real_ip_from` first or the key is the CDN edge:
+
+```nginx
+# /64 aggregation for IPv6; IPv4 uses the full address.
+map $remote_addr $bbc_client {
+    "~*^((?:[0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}):" $1;
+    default                                           $binary_remote_addr;
+}
+limit_req_zone $bbc_client zone=bbc_per_client:10m rate=10r/s;
+limit_req_zone $server_name zone=bbc_global:1m rate=200r/s;
+limit_req_status 429;
+# Behind a CDN:
+#   real_ip_header    X-Forwarded-For;   # or CF-Connecting-IP
+#   set_real_ip_from  10.0.0.0/8;        # replace with the CDN prefixes
+
+server {
+    location /rpc {
+        limit_req zone=bbc_per_client burst=20 nodelay;
+        limit_req zone=bbc_global burst=50 nodelay;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Host 127.0.0.1;
+        proxy_pass http://127.0.0.1:8645/rpc;
+    }
+}
+```
+
+  Caddy appends XFF by default; it still needs equivalent per-client and global
+  request limits.
 * Proxied callers never get mining, admin or the peer list, header or not (e2e A7).
 * Never proxy `rpc_operator_bind` or `/mcp` (see "MCP"). Without proxied-listener mode,
   do not put any proxy in front of the RPC listener (N3, BUG-6). A trust-loopback
-  listener that sees forwarding headers logs a rate-limited WARN (HoS E3-a).
+  listener that sees forwarding headers logs a rate-limited WARN (HoS E3-a). A proxied
+  listener that never sees the configured header logs a rate-limited WARN (HoS E4-f).
 * The `Host` check (DNS-rebinding guard) still applies: the proxy must send `Host:
   127.0.0.1` / `localhost` upstream (nginx's default for `proxy_pass http://127.0.0.1:…`).
 
