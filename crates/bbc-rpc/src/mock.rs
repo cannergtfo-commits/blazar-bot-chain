@@ -583,9 +583,9 @@ impl StateBackend for MockBackend {
             &self.params,
             &self.genesis_id(),
             &template,
-            &header,
+            header,
             &outputs,
-            &leaves,
+            &[],
         ))
     }
 

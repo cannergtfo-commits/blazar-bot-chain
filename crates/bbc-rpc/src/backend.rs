@@ -312,25 +312,34 @@ pub fn network_name(n: bbc_types::Network) -> &'static str {
 
 /// getwork `algo` string for `params`.
 pub fn algo_name(params: &ChainParams) -> &'static str {
-    match params.pow {
-        bbc_types::params::PowKind::ProgPow094 => "progpow-0.9.4-bbc",
-        bbc_types::params::PowKind::DevSha3 => "dev-sha3",
-    }
+    params.pow.algo_name()
 }
 
 impl Work {
-    /// Build a v2 template from a header (nonce/mix ignored), its coinbase outputs and the
-    /// full `tx_root` leaf list (`leaves[0]` must be the coinbase id). Shared by the node
-    /// and the mock so both serve exactly the checked format.
+    /// Build a v2 template (same signature as the T6 proposal, so the miner's tests and
+    /// fuzz targets call it unchanged). Sets `header.tx_root` to the Merkle root of
+    /// `[coinbase_id(chain_id, height, outputs), tx_ids...]`, where `tx_ids` are the
+    /// block's transaction leaves (wtxids, see `bbc_types::block`), zeroes nonce/mix and
+    /// derives `pow_preimage` from the result, so the served branch always folds to the
+    /// served `tx_root`. A caller holding a real block body must check that the returned
+    /// `header.tx_root` equals its own (the node does).
     pub fn build(
         params: &ChainParams,
         genesis: &Hash32,
         template: &Hash32,
-        header: &bbc_types::BlockHeader,
+        header: bbc_types::BlockHeader,
         outputs: &[(Address, u128)],
-        leaves: &[Hash32],
+        tx_ids: &[Hash32],
     ) -> Work {
-        let mut h = header.clone();
+        let mut leaves = Vec::with_capacity(tx_ids.len().saturating_add(1));
+        leaves.push(bbc_types::coinbase_id(
+            header.chain_id,
+            header.height,
+            outputs,
+        ));
+        leaves.extend_from_slice(tx_ids);
+        let mut h = header;
+        h.tx_root = bbc_crypto::hash::merkle_root(&leaves);
         h.nonce = 0;
         h.mix_hash = Hash32::ZERO;
         let target = hex::encode(h.target.to_be_bytes::<32>());
@@ -371,7 +380,7 @@ impl Work {
                     })
                     .collect(),
             },
-            coinbase_branch: bbc_crypto::hash::merkle_branch_first(leaves)
+            coinbase_branch: bbc_crypto::hash::merkle_branch_first(&leaves)
                 .iter()
                 .map(Hash32::to_hex)
                 .collect(),

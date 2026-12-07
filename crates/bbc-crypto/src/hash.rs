@@ -77,7 +77,8 @@ pub mod tags {
     pub const STATE_CODE: &str = "BBC/v1/state-code";
     /// Receipt leaf for the block receipts root.
     pub const RECEIPT: &str = "BBC/v1/receipt";
-    /// Coinbase commitment: first leaf of the block `tx_root` (height + payout outputs).
+    /// Coinbase commitment `coinbase_id` (chain id, height, payout outputs): leaf 0 of
+    /// the block `tx_root` (getwork v2 / R-T6-M3, adopted by T3; see `bbc_types::coinbase`).
     pub const COINBASE: &str = "BBC/v1/coinbase";
     /// P2P identity transcript signed by the ML-DSA node key over the TLS exporter
     /// (SPEC §3.4, track T3).

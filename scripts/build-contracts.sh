@@ -20,7 +20,10 @@ export BBC_BUILD_ROOT="${root}"
 # Honour a caller's CARGO_TARGET_DIR (CI boxes keep targets off the source disk). The wasm
 # build gets its own sub-directory so its RUSTC_WRAPPER/RUSTFLAGS never invalidate the
 # host workspace's cache. The output bytes do not depend on this path (see above).
-if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+# BBC_CONTRACTS_TARGET_DIR (the T6 branch's override) wins if set.
+if [[ -n "${BBC_CONTRACTS_TARGET_DIR:-}" ]]; then
+  target="${BBC_CONTRACTS_TARGET_DIR}"
+elif [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
   target="${CARGO_TARGET_DIR}/bbc-contracts-wasm"
 else
   target="${root}/contracts/target"

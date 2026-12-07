@@ -185,14 +185,20 @@ impl StateBackend for NodeBackend {
             .work(*payout)
             .map_err(|_| BackendError::Unavailable)?;
         let c = lock(&self.node.chain);
-        Ok(Work::build(
+        let w = Work::build(
             c.params(),
             &c.genesis_id(),
             &id,
-            &t.block.header,
+            t.block.header.clone(),
             &t.block.coinbase_pairs(),
-            &t.leaves,
-        ))
+            t.leaves.get(1..).unwrap_or(&[]),
+        );
+        // Work::build recomputes tx_root from the coinbase and tx leaves; it must equal
+        // the template block's own root, or the miner would mine a header we never accept.
+        if w.header.tx_root != t.block.header.tx_root.to_hex() {
+            return Err(BackendError::Unavailable);
+        }
+        Ok(w)
     }
 
     fn submit_work(

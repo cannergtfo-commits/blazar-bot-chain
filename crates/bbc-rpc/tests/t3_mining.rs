@@ -224,3 +224,48 @@ fn simulate_and_estimate_report_storage_deposit_needed() {
     let est = call(&a, "bbc_estimateFee", json!({}), Caller::default())["result"].clone();
     assert!(est.get("storage_deposit_needed").is_none());
 }
+
+/// `Work::build` keeps the T6 call shape (header by value, tx leaves without the
+/// coinbase) and recomputes `tx_root`, so the served branch folds to the served root for
+/// any number of transaction leaves, whatever `tx_root` the caller passed in.
+#[test]
+fn work_build_recomputes_tx_root_with_tx_leaves() {
+    use bbc_crypto::hash::merkle_root;
+    use bbc_rpc::backend::Work;
+    let p = ChainParams::regtest();
+    let payout = Address([9; 32]);
+    let outputs = [(payout, 123u128)];
+    for n in 0u8..6 {
+        let txs: Vec<Hash32> = (0..n).map(|i| Hash32([i.wrapping_add(1); 32])).collect();
+        let header = BlockHeader {
+            version: bbc_types::header::HEADER_VERSION,
+            chain_id: p.chain_id,
+            height: 7,
+            prev_id: Hash32([3; 32]),
+            timestamp: 1,
+            tx_root: Hash32([0xee; 32]),
+            state_root: Hash32::ZERO,
+            receipts_root: Hash32::ZERO,
+            target: p.pow_limit,
+            base_fee: 1,
+            gas_used: 0,
+            gas_limit: p.block_gas_limit,
+            nonce: 99,
+            mix_hash: Hash32([1; 32]),
+        };
+        let w = Work::build(&p, &Hash32::ZERO, &Hash32::ZERO, header, &outputs, &txs);
+        let cb = bbc_types::coinbase_id(p.chain_id, 7, &outputs);
+        let mut leaves = vec![cb];
+        leaves.extend_from_slice(&txs);
+        let root = merkle_root(&leaves);
+        assert_eq!(w.header.tx_root, root.to_hex());
+        assert_eq!(w.tx_count, u64::from(n) + 1);
+        let branch: Vec<Hash32> = w
+            .coinbase_branch
+            .iter()
+            .map(|s| h32(&Value::String(s.clone())))
+            .collect();
+        assert_eq!(merkle_root_from_first(&cb, &branch, w.tx_count), Some(root));
+        assert_eq!(w.algo, p.pow.algo_name());
+    }
+}
