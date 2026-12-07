@@ -10,6 +10,11 @@
 //!   its subtree is removed.
 //! * The active chain follows the most-work header chain whose bodies are all present and
 //!   valid. Reorgs restore a bounded snapshot and replay; depth is capped.
+//! * Reorg guard (node policy, DECISIONS W3-15): a more-work branch whose adoption would
+//!   disconnect more than `max_reorg_depth` active blocks is parked (taken out of the
+//!   header tree, its ids refused, an ERROR alert raised) instead of adopted. Operators
+//!   recover from splits with [`ChainManager::invalidate_block`] /
+//!   [`ChainManager::reconsider_block`] (docs/RUNBOOK-51.md).
 //! * State is in memory (see [`crate::store`] for the persistence plan). Every
 //!   `limits.state_snapshot_interval` blocks a persistent snapshot is written
 //!   ([`crate::snapshot`]); start-up loads the newest valid one and replays only the
@@ -17,6 +22,7 @@
 
 use crate::config::Limits;
 use crate::powgate::{Decision, DeferPow, PowGate, PreVerified, Refusal};
+use crate::reorg_guard::{AlertKind, Record, RecordKind, ReorgAlert, ReorgGuard, ReorgStatus};
 pub use crate::snapshot::{ReceiptSummary, TxLoc};
 use crate::store::ChainStore;
 use bbc_consensus::chain::{ChainError, ChainIndex, InsertOutcome};
@@ -71,8 +77,15 @@ pub enum HeaderReject {
     UnknownParent,
     /// Consensus-invalid (provable; ban).
     Invalid(String),
-    /// Fork point deeper than `max_reorg_depth` below the best tip.
+    /// Fork point deeper than the header depth bound ([`Limits::header_depth`]) below the
+    /// best header tip (refused before PoW).
     TooDeep,
+    /// The header is (or extends) a branch the reorg guard parked or the operator
+    /// invalidated. Not provable: an honest peer on the other side of a split sends these.
+    Parked,
+    /// This header completed a more-work branch whose adoption would disconnect more than
+    /// `max_reorg_depth` active blocks: the branch was parked (reorg guard). Not provable.
+    ReorgRefused,
     /// Fork point below the checkpoint floor, or wrong id at the checkpoint height.
     Checkpoint,
     /// The PoW gate refused (no score: it may be honest, but we will not pay for it now).
@@ -146,6 +159,52 @@ pub struct Activation {
     pub disconnected: Vec<Hash32>,
     /// Blocks found invalid (subtrees removed).
     pub invalid: Vec<Hash32>,
+}
+
+/// Operator chain-control failures (`admin_invalidateBlock` / `admin_reconsiderBlock`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperatorError {
+    /// Unknown block (not in the header tree, or not a refused one for a reconsider).
+    NotFound,
+    /// Genesis cannot be invalidated.
+    Genesis,
+    /// The block is at or below the configured checkpoint on the active chain.
+    Checkpoint,
+    /// Too many operator invalidations in force (reconsider some first).
+    TooMany,
+    /// The state at the parent could not be rebuilt (nothing changed).
+    ReplayFailed,
+}
+
+impl std::fmt::Display for OperatorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OperatorError::NotFound => "unknown block (or not refused)",
+            OperatorError::Genesis => "genesis cannot be invalidated",
+            OperatorError::Checkpoint => "block is at or below the checkpoint",
+            OperatorError::TooMany => "too many operator invalidations in force",
+            OperatorError::ReplayFailed => "could not rebuild the parent state",
+        })
+    }
+}
+
+/// What an operator action did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorOutcome {
+    /// The block acted on.
+    pub block: Hash32,
+    /// Its height.
+    pub height: u64,
+    /// Active blocks disconnected.
+    pub disconnected: u64,
+    /// Active blocks connected afterwards.
+    pub connected: u64,
+    /// Headers removed (invalidate) or restored from local block files (reconsider).
+    pub headers: u64,
+    /// Active tip height afterwards.
+    pub tip_height: u64,
+    /// Active tip afterwards.
+    pub tip: Hash32,
 }
 
 /// Admission failures.
@@ -242,6 +301,8 @@ pub struct ChainManager {
     pub rejects: RejectCache,
     /// Reorged-out txs waiting for re-admission, in (sender, nonce) order (E2R-d/e).
     readmit: VecDeque<SignedTx>,
+    /// Reorg guard bookkeeping (parked branches, operator records, alerts).
+    guard: ReorgGuard,
 }
 
 /// Tx errors that prove the relaying peer sent garbage whatever the state or timing
@@ -342,6 +403,7 @@ impl ChainManager {
             mempool,
             rejects,
             readmit: VecDeque::new(),
+            guard: ReorgGuard::default(),
         })
     }
 
@@ -532,6 +594,9 @@ impl ChainManager {
         if self.invalid.contains(&id) || self.invalid.contains(&h.prev_id) {
             return Err(HeaderReject::KnownInvalid);
         }
+        if self.guard.is_refused(&id) || self.guard.is_refused(&h.prev_id) {
+            return Err(HeaderReject::Parked);
+        }
         if !self.index.contains(&h.prev_id) {
             return Err(HeaderReject::UnknownParent);
         }
@@ -546,7 +611,7 @@ impl ChainManager {
         // is off: headers are only stored after presync proved `min_chain_work`, and a
         // long low-work chain must never make the honest chain look "too deep".
         let tip_h = self.header_tip_height();
-        let depth = self.limits.max_reorg_depth;
+        let depth = self.limits.header_depth();
         let fp_h = if self.in_ibd() {
             let fp = self
                 .index
@@ -556,15 +621,16 @@ impl ChainManager {
                 .height_of(&fp)
                 .ok_or(HeaderReject::UnknownParent)?
         } else {
-            let fp = self
-                .index
-                .fork_point(&h.prev_id, depth.saturating_add(1))
-                .ok_or(HeaderReject::TooDeep)?;
+            let Some(fp) = self.index.fork_point(&h.prev_id, depth.saturating_add(1)) else {
+                self.guard.note_deep_header();
+                return Err(HeaderReject::TooDeep);
+            };
             let fp_h = self
                 .index
                 .height_of(&fp)
                 .ok_or(HeaderReject::UnknownParent)?;
             if tip_h.saturating_sub(fp_h) > depth {
+                self.guard.note_deep_header();
                 return Err(HeaderReject::TooDeep);
             }
             fp_h
@@ -607,8 +673,16 @@ impl ChainManager {
             Err(ChainError::UnknownParent) => return Err(HeaderReject::UnknownParent),
             Err(e) => return Err(HeaderReject::Invalid(e.to_string())),
         };
-        if matches!(out, InsertOutcome::Extended | InsertOutcome::Reorg { .. }) {
+        // Reorg guard: a header that makes a too-deep branch the best one parks that
+        // branch at once (headers only: no body of it is ever requested).
+        let parked = matches!(out, InsertOutcome::Reorg { .. })
+            && !self.recovering
+            && self.settle_guard(now) > 0;
+        if parked || matches!(out, InsertOutcome::Extended | InsertOutcome::Reorg { .. }) {
             gate.on_tip(self.header_tip_height());
+        }
+        if parked && !self.index.contains(&id) {
+            return Err(HeaderReject::ReorgRefused);
         }
         let cap = self
             .index
@@ -820,7 +894,7 @@ impl ChainManager {
         let iv = self.limits.snapshot_interval.max(1);
         if h.is_multiple_of(iv) {
             self.snapshots.insert(h, (id, self.state.clone()));
-            let keep_from = h.saturating_sub(self.limits.max_reorg_depth.saturating_add(iv));
+            let keep_from = h.saturating_sub(self.limits.header_depth().saturating_add(iv));
             // Keep the newest snapshot at or below keep_from so replay stays short.
             let floor = self
                 .snapshots
@@ -886,7 +960,14 @@ impl ChainManager {
         let (old_tip, old_height) = (self.tip_id(), self.tip_height());
         let mut act = Activation::default();
         let mut back = Vec::new();
+        let now = crate::node::unix_now();
         for _round in 0..8 {
+            // Backstop for the guard in `insert_verified` (the active tip may have moved
+            // since): never disconnect more than `max_reorg_depth` blocks.
+            self.settle_guard(now);
+            if self.guard_blocks_switch() {
+                break;
+            }
             let fork = self.fork_with_best();
             // Candidate: furthest best-chain block above the fork with contiguous bodies.
             let best = self.header_tip_height();
@@ -952,6 +1033,12 @@ impl ChainManager {
         if !act.connected.is_empty() || !act.disconnected.is_empty() {
             let _ = self.store.put_tip(&self.tip_id());
             self.log_activation(&act, old_tip, old_height);
+        }
+        // A reconsidered branch is active again: back to the normal policy.
+        if let Some((h, id)) = self.guard.allow
+            && self.active_at(h) == Some(id)
+        {
+            self.guard.allow = None;
         }
         // Re-admit transactions of disconnected blocks (best effort, bounded by the pool),
         // lowest nonce first per sender so chains spanning several disconnected blocks
@@ -1186,6 +1273,308 @@ impl ChainManager {
             self.progress_log = (Some(now), 0);
         }
         tracing::debug!(height, tip = %tip.to_hex(), connected = n, "tip updated");
+    }
+
+    // ------------------------------------------------------------------ reorg guard
+
+    /// Whether the reorg guard is enforced now: not during start-up recovery or IBD, and
+    /// only once the active chain has `min_chain_work` and contains the configured
+    /// checkpoint (a node still syncing toward a known-good chain must be able to leave
+    /// a low-work or wrong-side chain however deep the switch).
+    pub fn guard_enforced(&self) -> bool {
+        if self.recovering || self.in_ibd() {
+            return false;
+        }
+        let active_work = self
+            .index
+            .work_of(&self.tip_id())
+            .unwrap_or(bbc_types::U256::ZERO);
+        if active_work < self.min_chain_work {
+            return false;
+        }
+        self.checkpoint
+            .is_none_or(|(ch, cid)| self.active_at(ch) == Some(cid))
+    }
+
+    /// Active blocks a switch to the best header chain would disconnect.
+    fn switch_depth(&self) -> (u64, u64) {
+        let fork = self.fork_with_best();
+        (fork, self.tip_height().saturating_sub(fork))
+    }
+
+    /// The best header chain is still too deep to adopt (guard enforced, no override):
+    /// only possible if [`Self::settle_guard`] hit its round limit.
+    fn guard_blocks_switch(&self) -> bool {
+        if !self.guard_enforced() {
+            return false;
+        }
+        let (fork, depth) = self.switch_depth();
+        depth > self.limits.max_reorg_depth && !self.allowed(fork)
+    }
+
+    /// Operator override (reconsider): the best chain contains the reconsidered block.
+    fn allowed(&self, fork: u64) -> bool {
+        self.guard
+            .allow
+            .is_some_and(|(h, id)| h > fork && self.index.best_at(h) == Some(id))
+    }
+
+    /// Park branches until adopting the best header chain disconnects at most
+    /// `max_reorg_depth` active blocks (bounded rounds). Returns how many were parked.
+    fn settle_guard(&mut self, now: u64) -> usize {
+        let mut n = 0usize;
+        for _ in 0..crate::reorg_guard::MAX_PARKED {
+            if self.park_too_deep(now).is_none() {
+                break;
+            }
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
+    /// If adopting the best header chain would disconnect more than `max_reorg_depth`
+    /// active blocks, park it: remove the branch above the fork from the header tree,
+    /// delete any of its stored bodies, refuse its ids, raise the alert. Returns the
+    /// parked root.
+    fn park_too_deep(&mut self, now: u64) -> Option<Hash32> {
+        if !self.guard_enforced() {
+            return None;
+        }
+        let (fork, depth) = self.switch_depth();
+        let max = self.limits.max_reorg_depth;
+        if depth <= max || self.allowed(fork) {
+            return None;
+        }
+        let root_height = fork.saturating_add(1);
+        let root = self.index.best_at(root_height)?;
+        let branch_tip = self.index.best();
+        let branch_height = self.header_tip_height();
+        let removed = self.index.remove_subtree(&root);
+        if removed.is_empty() {
+            return None;
+        }
+        for r in &removed {
+            if self.store.has_block(r) {
+                let _ = self.store.remove_block(r);
+            }
+        }
+        let headers = u64::try_from(removed.len()).unwrap_or(u64::MAX);
+        self.guard.add(Record {
+            root,
+            root_height,
+            ids: removed,
+            kind: RecordKind::Parked,
+        });
+        let alert = ReorgAlert {
+            seq: 0,
+            unix_time: now,
+            kind: AlertKind::DeepReorgRefused,
+            fork_height: fork,
+            depth,
+            max_reorg_depth: max,
+            active_height: self.tip_height(),
+            active_tip: self.tip_id(),
+            branch_root: root,
+            branch_tip,
+            branch_height,
+            headers,
+        };
+        let seq = self.guard.push_alert(alert);
+        if let Some(suppressed) = crate::reorg_guard::ALERT_LOG.allow() {
+            tracing::error!(
+                target: "bbc_node::chain",
+                alert = "deep_reorg_refused",
+                seq,
+                fork_height = fork,
+                depth,
+                max_reorg_depth = max,
+                active_height = self.tip_height(),
+                active_tip = %self.tip_id().to_hex(),
+                branch_root = %root.to_hex(),
+                branch_tip = %branch_tip.to_hex(),
+                branch_height,
+                suppressed,
+                "REORG REFUSED: a branch with more work would disconnect more than max_reorg_depth blocks (possible 51% attack or network split; see docs/RUNBOOK-51.md)"
+            );
+        }
+        Some(root)
+    }
+
+    /// Guard status for `bbc_getReorgAlerts` / `bbc_chainInfo`.
+    pub fn reorg_status(&self) -> ReorgStatus {
+        ReorgStatus {
+            max_reorg_depth: self.limits.max_reorg_depth,
+            recommended_confirmations: self.limits.recommended_confirmations(),
+            enforced: self.guard_enforced(),
+            refused_total: self.guard.refused_total,
+            deep_headers_refused: self.guard.deep_headers(),
+            last_refused_unix: self.guard.last_refused_unix,
+            parked_branches: self.guard.count(RecordKind::Parked),
+            operator_invalidated: self.guard.count(RecordKind::Operator),
+            alerts: self.guard.alerts(),
+        }
+    }
+
+    /// Operator: treat block `id` and its descendants as invalid (split recovery). If it
+    /// is active, the chain is disconnected to its parent first; the node then follows
+    /// the best remaining branch (still under the guard). Bodies are kept on disk so
+    /// [`Self::reconsider_block`] can restore them. Not persisted across restarts (use a
+    /// checkpoint for that, docs/RUNBOOK-51.md).
+    pub fn invalidate_block(
+        &mut self,
+        id: &Hash32,
+        now: u64,
+    ) -> Result<OperatorOutcome, OperatorError> {
+        if *id == self.genesis_id {
+            return Err(OperatorError::Genesis);
+        }
+        let h = self.index.height_of(id).ok_or(OperatorError::NotFound)?;
+        if self.guard.operator_full() {
+            return Err(OperatorError::TooMany);
+        }
+        let active = self.active_at(h) == Some(*id);
+        if let Some((ch, cid)) = self.checkpoint
+            && active
+            && h <= ch
+            && self.active_at(ch) == Some(cid)
+        {
+            return Err(OperatorError::Checkpoint);
+        }
+        let (old_tip, old_height) = (self.tip_id(), self.tip_height());
+        let mut act = Activation::default();
+        let mut back = Vec::new();
+        if active {
+            let parent = h.saturating_sub(1);
+            self.disconnect_to(parent, &mut act, &mut back);
+            if self.tip_height() != parent {
+                return Err(OperatorError::ReplayFailed);
+            }
+            let _ = self.store.put_tip(&self.tip_id());
+            self.log_activation(&act, old_tip, old_height);
+        }
+        let removed = self.index.remove_subtree(id);
+        let headers = u64::try_from(removed.len()).unwrap_or(u64::MAX);
+        if let Some((_, a)) = self.guard.allow
+            && removed.contains(&a)
+        {
+            self.guard.allow = None;
+        }
+        self.guard.add(Record {
+            root: *id,
+            root_height: h,
+            ids: removed,
+            kind: RecordKind::Operator,
+        });
+        let more = self.activate();
+        if !back.is_empty() {
+            self.queue_readmit(back);
+            let budget = self
+                .params
+                .block_gas_limit
+                .saturating_mul(READMIT_GAS_BLOCKS);
+            self.readmit_step(budget);
+        }
+        if !act.disconnected.is_empty() {
+            let all: BTreeSet<Address> = self.mempool.senders().into_iter().collect();
+            self.revalidate_senders(&all);
+        }
+        let disconnected = u64::try_from(
+            act.disconnected
+                .len()
+                .saturating_add(more.disconnected.len()),
+        )
+        .unwrap_or(u64::MAX);
+        let out = OperatorOutcome {
+            block: *id,
+            height: h,
+            disconnected,
+            connected: u64::try_from(more.connected.len()).unwrap_or(u64::MAX),
+            headers,
+            tip_height: self.tip_height(),
+            tip: self.tip_id(),
+        };
+        self.operator_alert(
+            AlertKind::OperatorInvalidate,
+            &out,
+            h.saturating_sub(1),
+            now,
+        );
+        Ok(out)
+    }
+
+    /// Operator: undo a park or an invalidation covering `id` (the record's root or any
+    /// block in it). Headers whose bodies are still on disk (operator invalidations) go
+    /// back into the tree at once (PoW re-verified); a parked branch (headers only) is
+    /// re-sent by peers. The branch through the record's root may then be adopted
+    /// however deep the switch (one-shot override, cleared once it is active).
+    pub fn reconsider_block(
+        &mut self,
+        id: &Hash32,
+        now: u64,
+    ) -> Result<OperatorOutcome, OperatorError> {
+        let rec = self.guard.take(id).ok_or(OperatorError::NotFound)?;
+        self.guard.allow = Some((rec.root_height, rec.root));
+        let mut hs: Vec<BlockHeader> = rec
+            .ids
+            .iter()
+            .filter_map(|i| self.store.get_header(i))
+            .collect();
+        hs.sort_by_key(|h| h.height);
+        let mut restored = 0u64;
+        for h in hs {
+            if self.index.contains(&h.prev_id)
+                && self.index.insert(h, now, self.pow.as_ref()).is_ok()
+            {
+                restored = restored.saturating_add(1);
+            }
+        }
+        let a = self.activate();
+        let out = OperatorOutcome {
+            block: rec.root,
+            height: rec.root_height,
+            disconnected: u64::try_from(a.disconnected.len()).unwrap_or(u64::MAX),
+            connected: u64::try_from(a.connected.len()).unwrap_or(u64::MAX),
+            headers: restored,
+            tip_height: self.tip_height(),
+            tip: self.tip_id(),
+        };
+        self.operator_alert(
+            AlertKind::OperatorReconsider,
+            &out,
+            rec.root_height.saturating_sub(1),
+            now,
+        );
+        Ok(out)
+    }
+
+    fn operator_alert(&mut self, kind: AlertKind, o: &OperatorOutcome, fork: u64, now: u64) {
+        let alert = ReorgAlert {
+            seq: 0,
+            unix_time: now,
+            kind,
+            fork_height: fork,
+            depth: o.disconnected,
+            max_reorg_depth: self.limits.max_reorg_depth,
+            active_height: o.tip_height,
+            active_tip: o.tip,
+            branch_root: o.block,
+            branch_tip: o.block,
+            branch_height: o.height,
+            headers: o.headers,
+        };
+        let seq = self.guard.push_alert(alert);
+        tracing::warn!(
+            target: "bbc_node::chain",
+            alert = kind.as_str(),
+            seq,
+            block = %o.block.to_hex(),
+            height = o.height,
+            disconnected = o.disconnected,
+            connected = o.connected,
+            headers = o.headers,
+            tip_height = o.tip_height,
+            "operator chain control"
+        );
     }
 
     // ------------------------------------------------------------------ transactions
@@ -1445,6 +1834,14 @@ impl ChainManager {
         if self.invalid.contains(&id) || !self.index.contains(&h.prev_id) {
             return false;
         }
+        // A checkpoint added to the config (split recovery, docs/RUNBOOK-51.md) also
+        // applies to stored headers: the other side of the split is not rebuilt.
+        if let Some((ch, cid)) = self.checkpoint
+            && h.height == ch
+            && id != cid
+        {
+            return false;
+        }
         if h.height > trusted || self.recovery_full_pow {
             if self.pow.verify(&h).is_err() {
                 return false;
@@ -1581,7 +1978,7 @@ impl ChainManager {
         let top = u64::try_from(ids.len().saturating_sub(1)).unwrap_or(0);
         let reach = self
             .limits
-            .max_reorg_depth
+            .header_depth()
             .saturating_add(self.limits.snapshot_interval.max(1));
         let floor = top.saturating_sub(reach);
         let mut scratch = Recovery::default();

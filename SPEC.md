@@ -390,12 +390,20 @@ miner-influenced, so contracts must not use them for randomness or tight deadlin
   interval once T3 has relay-latency data. Selfish mining remains
   profitable above roughly 25–33% of hashrate. That is a known PoW property; fast block
   relay (compact blocks) narrows it.
-* Finality is **probabilistic**. Recommended confirmations: under 100 BBC, 20 blocks
-  (10 min); exchanges and bridges, at least 240 blocks (2 h) plus monitoring. These are
-  raised if testnet hashrate is volatile.
-* No consensus-level "max reorg depth" rule: it can split the network permanently. Nodes
-  **alert** on reorgs deeper than 20 blocks, and release binaries may embed **hard-coded
-  checkpoints** (as Bitcoin once did) with no online signing key. See decision D3.
+* Finality is **probabilistic**. Recommended confirmations: more than the node's
+  `max_reorg_depth`, i.e. `recommended_confirmations` from `bbc_chainInfo.finality`
+  (120 blocks, 1 h, with the default N = 100); exchanges and bridges, at least 240 blocks
+  (2 h) plus monitoring during the launch ramp (§4.11). These are raised if testnet
+  hashrate is volatile.
+* No consensus-level "max reorg depth" rule: it can split the network permanently.
+  Instead a **node policy** (DECISIONS W3-15): a node refuses ("parks") a heavier branch
+  that would disconnect more than `max_reorg_depth` blocks (default 100 on testnet and
+  mainnet, 1,000 on regtest), logs an ERROR, counts it and reports it through
+  `bbc_getReorgAlerts` (RPC, REST, MCP). Block validity is unchanged. The policy is off
+  in IBD, below `min_chain_work` and before the checkpoint is reached. Operators resolve a
+  split with loopback-only `admin_invalidateBlock` / `admin_reconsiderBlock` and a
+  checkpoint (docs/RUNBOOK-51.md). Release binaries may embed **hard-coded checkpoints**
+  (as Bitcoin once did) with no online signing key. See decision D3.
 * Coinbase maturity is `coinbase_maturity` blocks: 120 (1 h) on mainnet and testnet, 10
   on regtest (§13.1). Exact rule (consensus, `bbc-runtime::maturity`):
   * every coinbase output paid by the block at height `h` is recorded in a per-address
@@ -693,9 +701,12 @@ and, later, rollups.
 ### 4.11 The biggest consensus risk: 51% on a young PoW chain
 Small PoW chains (ETC, BTG, Vertcoin, and others) have been double-spent with rented
 hashpower. Mitigations, from cheap to costly:
-1. Confirmation guidance by value (§4.6).
-2. Reorg monitoring and public alerts.
-3. Hard-coded release checkpoints.
+1. Confirmation guidance by value (§4.6): always more than `max_reorg_depth`.
+2. Reorg guard (node policy, §4.6, DECISIONS W3-15): nodes refuse reorgs deeper than
+   `max_reorg_depth` (100) and raise alerts (`bbc_getReorgAlerts`); public monitoring on
+   top. N is policy to revisit as hashrate grows; an estimate of the cost of N blocks of
+   majority hashrate (to derive confirmation counts by value) is future work.
+3. Hard-coded release checkpoints, and operator split recovery (docs/RUNBOOK-51.md).
 4. Security budget from fees: no burn, miners earn 50% of base fees (smoothed over ~1 day
    through the miner pool, which also removes the incentive to reorg a fee-rich block)
    and all tips (§4.8).

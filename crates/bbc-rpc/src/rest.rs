@@ -75,7 +75,8 @@ mod tests {
             let path = pat
                 .replace("{id_or_height}", "5")
                 .replace("{txid}", "ab")
-                .replace("{address}", "x");
+                .replace("{address}", "x")
+                .replace("{id}", "ab");
             let r = resolve(verb, &path).expect(m.name);
             assert_eq!(r.method.name, m.name);
         }

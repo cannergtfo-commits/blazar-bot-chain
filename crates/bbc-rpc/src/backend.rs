@@ -31,6 +31,95 @@ pub struct ChainInfo {
     pub block_gas_limit: u64,
     /// Target block time.
     pub target_block_time_secs: u64,
+    /// Reorg guard and confirmation guidance of this node (`None` on the mock).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finality: Option<FinalityInfo>,
+}
+
+/// The node's reorg guard (node policy, DECISIONS W3-15) and the confirmation count it
+/// implies. Wallets, exchanges and swap bots wait for `recommended_confirmations`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FinalityInfo {
+    /// The node refuses reorgs that would disconnect more active blocks than this.
+    pub max_reorg_depth: u64,
+    /// Confirmations to wait before treating a payment as final on this node
+    /// (`max_reorg_depth + 20`; always more than `max_reorg_depth`).
+    pub recommended_confirmations: u64,
+    /// Whether the guard is enforced now (off during initial sync).
+    pub reorg_guard_enforced: bool,
+    /// Deep reorgs refused since the node started (non-zero: see `bbc_getReorgAlerts`).
+    pub reorgs_refused: u64,
+}
+
+/// One reorg-guard alert (`bbc_getReorgAlerts`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReorgAlertInfo {
+    /// Sequence number (monotonic since start; poll with it to see new alerts).
+    pub seq: u64,
+    /// Unix seconds (node clock).
+    pub unix_time: u64,
+    /// `deep_reorg_refused`, `operator_invalidate` or `operator_reconsider`.
+    pub kind: String,
+    /// Last block shared by the active chain and the branch.
+    pub fork_height: u64,
+    /// Active blocks the switch would disconnect (refused) or did disconnect (operator).
+    pub depth: u64,
+    /// Guard depth at the time.
+    pub max_reorg_depth: u64,
+    /// Active tip height at the time.
+    pub active_height: u64,
+    /// Active tip id (hex).
+    pub active_tip: String,
+    /// First block of the branch (hex).
+    pub branch_root: String,
+    /// Tip of the refused branch (hex).
+    pub branch_tip: String,
+    /// Height of `branch_tip`.
+    pub branch_height: u64,
+    /// Headers removed from / restored to the header tree.
+    pub headers: u64,
+}
+
+/// Reorg guard status (`bbc_getReorgAlerts`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReorgStatusInfo {
+    /// Guard depth.
+    pub max_reorg_depth: u64,
+    /// `max_reorg_depth + 20`.
+    pub recommended_confirmations: u64,
+    /// Enforced now (off in IBD, below `min_chain_work` or the checkpoint).
+    pub enforced: bool,
+    /// Deep reorgs refused since start.
+    pub refused_total: u64,
+    /// Unverified deep-fork headers refused before PoW since start (no alert).
+    pub deep_headers_refused: u64,
+    /// Unix time of the last refused reorg.
+    pub last_refused_unix: Option<u64>,
+    /// Parked branches remembered.
+    pub parked_branches: u64,
+    /// Operator invalidations in force.
+    pub operator_invalidated: u64,
+    /// Alerts, newest first (at most 64).
+    pub alerts: Vec<ReorgAlertInfo>,
+}
+
+/// Result of `admin_invalidateBlock` / `admin_reconsiderBlock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OperatorResult {
+    /// Block acted on (hex): the record root for a reconsider.
+    pub block: String,
+    /// Its height.
+    pub height: u64,
+    /// Active blocks disconnected.
+    pub disconnected: u64,
+    /// Active blocks connected afterwards.
+    pub connected: u64,
+    /// Headers removed (invalidate) or restored from local block files (reconsider).
+    pub headers: u64,
+    /// Active tip height afterwards.
+    pub tip_height: u64,
+    /// Active tip afterwards (hex).
+    pub tip: String,
 }
 
 /// What fee estimation needs from the head block.
@@ -698,6 +787,8 @@ pub enum BackendError {
     Rejected(Rejection),
     /// Temporarily unavailable (syncing, overloaded).
     Unavailable,
+    /// An operator request the node refused (short, fixed reason; no internals).
+    Refused(&'static str),
 }
 
 /// Chain state as seen by the API.
@@ -753,4 +844,16 @@ pub trait StateBackend: Send + Sync + 'static {
     ) -> Result<WorkResult, BackendError>;
     /// Connected peers (admin only).
     fn peers(&self) -> Vec<String>;
+    /// Reorg guard status and alerts (`None`: this backend has no guard).
+    fn reorg_status(&self) -> Option<ReorgStatusInfo> {
+        None
+    }
+    /// Operator: invalidate a block (operator listener only; see `ApiConfig`).
+    fn invalidate_block(&self, _id: &Hash32) -> Result<OperatorResult, BackendError> {
+        Err(BackendError::Unavailable)
+    }
+    /// Operator: reconsider a parked or invalidated block.
+    fn reconsider_block(&self, _id: &Hash32) -> Result<OperatorResult, BackendError> {
+        Err(BackendError::Unavailable)
+    }
 }

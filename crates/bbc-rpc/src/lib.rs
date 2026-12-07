@@ -327,12 +327,36 @@ pub const METHODS: &[Method] = &[
         cost: 5,
     },
     Method {
+        name: "bbc_getReorgAlerts",
+        rest: "GET /v1/reorg-alerts",
+        kind: Kind::Read,
+        summary: "Reorg guard: max_reorg_depth, recommended_confirmations (wait this many before treating a payment or HTLC lock as final), whether it is enforced, refused deep reorgs (possible 51% attack or network split) and operator actions, newest first.",
+        params: &[],
+        cost: 1,
+    },
+    Method {
         name: "admin_peers",
         rest: "GET /admin/peers",
         kind: Kind::Admin,
         summary: "Connected peers (loopback listener + loopback peer + token only; or loopback without a token when the node enables rpc_peer_list).",
         params: &[],
         cost: 1,
+    },
+    Method {
+        name: "admin_invalidateBlock",
+        rest: "POST /admin/invalidate/{id}",
+        kind: Kind::Admin,
+        summary: "Operator split recovery: treat a block and its descendants as invalid (disconnects it if active). Operator listener only, with rpc_operator_methods.",
+        params: &[p("id", T::Hash, true, "Block id.")],
+        cost: 5,
+    },
+    Method {
+        name: "admin_reconsiderBlock",
+        rest: "POST /admin/reconsider/{id}",
+        kind: Kind::Admin,
+        summary: "Operator split recovery: undo a reorg-guard park or an invalidation covering this block; the branch through it may then be adopted however deep. Operator listener only, with rpc_operator_methods.",
+        params: &[p("id", T::Hash, true, "Block id.")],
+        cost: 5,
     },
 ];
 
@@ -360,6 +384,8 @@ pub mod errors {
     pub const BUSY: i32 = -32008;
     /// Transaction rejected (data carries a machine-readable reason, e.g. `BadNonce`).
     pub const TX_REJECTED: i32 = -32010;
+    /// Operator request refused (data carries a short reason).
+    pub const OPERATOR_REFUSED: i32 = -32011;
 }
 
 /// Look up a method by name.

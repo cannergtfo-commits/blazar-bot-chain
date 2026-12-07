@@ -70,8 +70,29 @@ fn main() {
             rpc_operator = cfg.rpc_operator_bind.map(|a| a.to_string()).unwrap_or_else(|| "off".into()),
             mcp = cfg.mcp_bind.map(|a| a.to_string()).unwrap_or_else(|| "off".into()),
             mcp_writes = cfg.mcp_allow_writes,
+            max_reorg_depth = cfg.limits.max_reorg_depth,
+            recommended_confirmations = cfg.limits.recommended_confirmations(),
+            rpc_operator_methods = cfg.rpc_operator_methods,
             "node started"
         );
+        // The reorg guard (DECISIONS W3-15) is only as good as the chain it starts on: a
+        // fresh node without min_chain_work / a checkpoint can be fed a low-work chain.
+        if cfg.network != "regtest" {
+            if cfg.min_chain_work.is_none() && bbc_node::node::release_checkpoint(&cfg.network).is_none() && cfg.checkpoint.is_none() {
+                tracing::warn!(
+                    target: "bbc_node",
+                    network = %cfg.network,
+                    "no min_chain_work and no checkpoint: initial sync trusts the most-work chain it is shown (docs/RUNBOOK-51.md)"
+                );
+            }
+            if cfg.limits.max_reorg_depth < 60 {
+                tracing::warn!(
+                    target: "bbc_node",
+                    max_reorg_depth = cfg.limits.max_reorg_depth,
+                    "max_reorg_depth below 60 blocks (30 min): ordinary partitions may split this node off (docs/RUNBOOK-51.md)"
+                );
+            }
+        }
         if cfg.mcp_bind.is_some() {
             let (n, c) = (node.clone(), cfg.clone());
             tokio::spawn(async move {

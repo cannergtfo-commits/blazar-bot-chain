@@ -31,6 +31,7 @@ pub mod net;
 pub mod node;
 pub mod powgate;
 pub mod presync;
+pub mod reorg_guard;
 pub mod rpc;
 pub mod snapshot;
 pub mod store;

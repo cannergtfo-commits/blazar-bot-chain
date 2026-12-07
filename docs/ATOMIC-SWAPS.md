@@ -123,8 +123,33 @@ included on BBC and have it survive reorgs. Recommendations (testnet defaults):
   as target when turning `T_A − now` into time (`(T_A − h) × 15 s`).
 * `Δ ≥ 6 h` (and ≥ 2 × the worst confirmation + inclusion time on both chains under
   congestion). Typical: `T_A = now + 48 h` (5,760 blocks), `T_B = now + 24 h`.
-* Confirmations before acting on a lock: BBC ≥ 20 blocks (nodes alert on reorgs deeper
-  than 20), Polygon: finalized (milestone) blocks.
+* Confirmations before acting on a lock: BBC **more than `max_reorg_depth`**, i.e. at
+  least `recommended_confirmations` from `bbc_chainInfo.finality` (120 on testnet and
+  mainnet: `max_reorg_depth` 100 + 20 margin, DECISIONS W3-15); Polygon: finalized
+  (milestone) blocks. Read the value from your own node, never hard-code it: it is node
+  policy and will change as hashrate grows. Nodes refuse (and report through
+  `bbc_getReorgAlerts`) reorgs deeper than `max_reorg_depth`, so a lock buried deeper
+  than that cannot be reorged out on your node without an operator action; a shallower
+  one can, by anyone who rents enough hashrate. During the launch ramp exchanges and
+  bridges use ≥ 240 (SPEC §4.11).
+* **Claims must be buried before the timeout, not just included.** A reorg that starts
+  below a claim and passes `T_A` lets the initiator mine a refund instead. B therefore
+  claims on BBC no later than height `T_A − recommended_confirmations` (with blocks
+  assumed twice as fast, 120 blocks are 30 min of wall time) and treats the swap as done
+  only once the claim has `recommended_confirmations` itself. Likewise A treats a
+  refund as final only after `recommended_confirmations`.
+* Window check (testnet numbers): B waits 120 blocks (≤ 2 h at half speed, ≥ 30 min at
+  double speed) for A's lock before locking on Polygon, so `T_B − now` must leave A time
+  to claim after that; then B needs `Δ` ≥ secret detection + inclusion + 120 blocks
+  before `T_A`. At worst (half-speed blocks) that is about 2 h + inclusion, so `Δ ≥ 6 h`
+  still covers twice it, and the typical 48 h / 24 h split leaves ≥ 20 h either way.
+  Do not shorten `Δ` below `2 × recommended_confirmations × 60 s` (blocks at half speed)
+  plus your inclusion budget; re-check it whenever `recommended_confirmations` changes.
+* The HTLC contract only requires `timeout > now` (and at most 172,800 blocks away); it
+  does **not** enforce these minimums. Responders refuse to quote or lock when
+  `T_A − h < recommended_confirmations` (lock) `+ (T_B − now)` (in blocks at 15 s) `+ Δ`
+  (in blocks at 15 s), and initiators refuse `T_B` windows shorter than their own
+  confirmation wait on Polygon plus a claim.
 * Responders refuse to lock when the remaining `T_A` window is below their policy, and
   claim as soon as the secret appears (with a fee bump), never "near" `T_A`.
 * Prefer height timeouts on BBC. A timestamp timeout can be moved by miners within the
@@ -167,7 +192,7 @@ included on BBC and have it survive reorgs. Recommendations (testnet defaults):
 | Censorship / congestion near a deadline | A miner (or a full mempool) can delay a claim past the timeout. Mitigated only by margins and early claims. Residual. |
 | Timestamp manipulation | Bounded by MTP-11 and the +120 s future limit; heights are recommended. |
 | Hashrate swings | Height deadlines drift in wall time; responders convert conservatively (above). |
-| Reorgs | BBC has no finality; act only after ≥ 20 confirmations. A reorg after a claim can resurrect the escrow until the claim is re-mined: re-broadcast. |
+| Reorgs | BBC has no finality. Nodes refuse reorgs deeper than `max_reorg_depth` (policy, not consensus; 100 on testnet/mainnet), so act only after `recommended_confirmations` (> `max_reorg_depth`; 120) and claim at least that many blocks before `T_A`. Shallower reorgs remain possible for anyone with majority hashrate: that is what the confirmations are for. A reorg after a claim can resurrect the escrow until the claim is re-mined: re-broadcast. Watch `bbc_getReorgAlerts`: a `deep_reorg_refused` alert means the network may be split; stop quoting until operators resolve it (docs/RUNBOOK-51.md). |
 | Id collisions | Ids are derived from contract, sender and a per-sender nonce, with a domain tag; a stored id is never overwritten (`AlreadyExists`). |
 | Hash / length mismatch across chains | Both sides must use the same algorithm (stored in the record) and exactly 32-byte preimages. |
 | Secret reuse | The contract cannot prevent it; reusing a secret exposes every swap under that hash once revealed. |

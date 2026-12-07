@@ -67,7 +67,15 @@ pub struct ApiConfig {
     /// Serve the read-only `admin_peers` to [`Caller::loopback`] callers without the admin
     /// token (node config `rpc_peer_list`). Remote callers never see it. Off by default.
     pub peer_list: bool,
+    /// Serve the operator chain-control methods ([`OPERATOR_METHODS`]) to
+    /// [`Caller::loopback`] callers. The node sets it only on its operator listener
+    /// (`rpc_operator_bind` with `rpc_operator_methods`); never on a proxied listener,
+    /// never over MCP. Off by default.
+    pub operator_methods: bool,
 }
+
+/// Operator chain-control methods (split recovery, docs/RUNBOOK-51.md).
+pub const OPERATOR_METHODS: &[&str] = &["admin_invalidateBlock", "admin_reconsiderBlock"];
 
 /// Default for [`ApiConfig::max_concurrent_simulations`].
 pub const DEFAULT_MAX_CONCURRENT_SIMULATIONS: usize = 8;
@@ -78,6 +86,7 @@ impl Default for ApiConfig {
             allow_writes: false,
             max_concurrent_simulations: DEFAULT_MAX_CONCURRENT_SIMULATIONS,
             peer_list: false,
+            operator_methods: false,
         }
     }
 }
@@ -155,6 +164,11 @@ fn backend_err(e: BackendError) -> RpcError {
     match e {
         BackendError::NotFound => RpcError::new(errors::NOT_FOUND, "not found"),
         BackendError::Unavailable => RpcError::new(errors::UNAVAILABLE, "unavailable"),
+        BackendError::Refused(why) => RpcError {
+            code: errors::OPERATOR_REFUSED,
+            message: "refused",
+            data: Some(json!({ "reason": why })),
+        },
         BackendError::Rejected(r) => RpcError {
             code: errors::TX_REJECTED,
             message: "transaction rejected",
@@ -390,7 +404,10 @@ impl Api {
         match m.kind {
             Kind::Admin
                 if !caller.admin
-                    && !(m.name == "admin_peers" && self.cfg.peer_list && caller.loopback) =>
+                    && !(m.name == "admin_peers" && self.cfg.peer_list && caller.loopback)
+                    && !(OPERATOR_METHODS.contains(&m.name)
+                        && self.cfg.operator_methods
+                        && caller.loopback) =>
             {
                 // Indistinguishable from an unknown method to non-admin callers.
                 return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
@@ -593,6 +610,24 @@ impl Api {
                 data: Some(json!({ "sse": "/v1/events" })),
             }),
             "admin_peers" => Ok(json!({ "peers": b.peers() })),
+            "bbc_getReorgAlerts" => match b.reorg_status() {
+                Some(st) => to_json(&st),
+                None => Err(RpcError::new(errors::UNAVAILABLE, "unavailable")),
+            },
+            "admin_invalidateBlock" | "admin_reconsiderBlock" => {
+                // Operator methods need the explicit opt-in even with an admin token.
+                if !self.cfg.operator_methods {
+                    return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
+                }
+                let (_, v) = p.get("id").ok_or(RpcError::param("id", "required"))?;
+                let id = parse_hash("id", v)?;
+                let r = if m.name == "admin_invalidateBlock" {
+                    b.invalidate_block(&id)
+                } else {
+                    b.reconsider_block(&id)
+                };
+                to_json(&r.map_err(backend_err)?)
+            }
             _ => Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found")),
         }
     }

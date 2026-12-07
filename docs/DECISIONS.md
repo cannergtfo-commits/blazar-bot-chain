@@ -226,6 +226,69 @@ overturn any of these before launch.
   (177,848 / 106,552 with today's constants). There was no 150,000 default in this repo;
   `gas_limit` stays caller-supplied.
 
+### W3-15 Reorg guard: nodes refuse reorgs deeper than `max_reorg_depth` (policy, not consensus)
+* Spec: SPEC §4.6 rejected a **consensus** max-reorg-depth rule (permanent split risk)
+  and asked for alerts plus release checkpoints; §4.11 lists rented-hashrate 51% attacks
+  as the biggest consensus risk. Nothing said what a node does with a deep, heavier
+  branch. Before this entry the only depth rule was a pre-PoW header bound (1,000) that
+  is a DoS limit, not a defence: at 1,000 blocks (8 h 20 min) it protects nothing.
+* Chosen (**not consensus-critical**: block validity is unchanged, two nodes with
+  different N agree on every block's validity and only differ on which valid chain is
+  active): when a valid, PoW-verified branch with more work would disconnect **more than
+  N** blocks of the active chain, the node keeps its chain and **parks** the branch
+  (removes it from the header index, deletes its stored bodies, refuses its ids before
+  PoW; not provable, so the sender is not banned). A reorg of exactly N is accepted.
+  `limits.max_reorg_depth` = N, per-network default: **100 on testnet and mainnet**,
+  1,000 on regtest (the e2e and adversarial reorg tests keep working; tests that need it
+  set it explicitly). The old header bound is now `limits.max_fork_header_depth`
+  (default 1,000); the effective pre-PoW bound is `max(max_fork_header_depth, N)`.
+* Why 100 (≈ 50 min at 30 s):
+  * **Below coinbase maturity (120).** A refused reorg can never orphan a coinbase that
+    was already spendable, and anything an exchange credited after `recommended_confirmations`
+    (= N + 20 = 120) cannot be reversed on nodes running the policy without an operator
+    decision.
+  * **Above any honest reorg.** Natural reorgs on a 30 s chain are 1–3 blocks; ASERT
+    (half-life 2 h) barely moves in 50 min, so even a large honest hashrate swing does not
+    produce 100-block forks.
+  * **Split risk is bounded and visible.** A partition (or eclipsed pool) that mines more
+    than 100 blocks on its own needs, at a 30–40 % minority share and ASERT easing, several
+    hours; that is an incident, not normal operation, and it is reported (below) so
+    operators resolve it with `admin_reconsiderBlock` / a checkpoint (docs/RUNBOOK-51.md).
+    A smaller N (20, the old alert level) would turn a 10-minute network hiccup at low
+    hashrate into a manual split; a larger N (≥ 240) is the launch-ramp guidance for
+    exchanges anyway and buys little extra.
+  * Not a substitute for confirmations: an attacker with majority hashrate can still
+    reorg ≤ N blocks. Wallets/exchanges must wait **more than N** (`recommended_confirmations`).
+* Exemptions so a node can always leave a wrong or low-work chain (otherwise the guard
+  would make a fresh or eclipsed node permanently stuck): the guard is off while
+  recovering at startup, in IBD, while the active tip's work is below `min_chain_work`,
+  and while the configured (or release) `checkpoint` is not on the active chain. On
+  restart the header recovery skips a stored header that contradicts the checkpoint.
+* DoS: refusal happens only after PoW verification **and** after the branch out-works
+  the active chain (so alerts are credible); a parked branch is removed from the index
+  (bounded state: ≤ 64 parked branches, ≤ 200,000 refused ids, ≤ 64 alerts, oldest
+  evicted), its descendants are refused with one hash lookup before PoW,
+  `ChainIndex::remove_subtree` is one pass (was O(len × n) under the chain lock), and
+  the header bound above N still caps pre-PoW work. Headers rejected only as descendants
+  of a parked block are not remembered (unverified ids could fill the set).
+* Reporting: ERROR log `REORG REFUSED` (rate limited: 3 burst, then 1/min), counter,
+  `bbc_getReorgAlerts` (RPC / REST `/v1/reorg-alerts`, MCP `bbc_get_reorg_alerts`,
+  read-only) and `bbc_chainInfo.finality {max_reorg_depth, recommended_confirmations,
+  reorg_guard_enforced, reorgs_refused}`.
+* Operator recovery: `admin_invalidateBlock` / `admin_reconsiderBlock`, served only on
+  the loopback operator listener (`rpc_operator_bind`) and only with
+  `rpc_operator_methods = true` (validated to need the operator listener); never on the
+  proxied listener, never to a non-loopback or forwarded caller, never over MCP, and
+  absent from the public docs. Invalidations are in memory (max 256); a restart forgets
+  them, so a lasting choice is shipped as a `checkpoint`. `RELEASE_CHECKPOINTS` (empty
+  today) is the hook for hard-coded release checkpoints (no online signing key, D3).
+* **Revisit as hashrate grows.** N is policy and only as good as the cost of 100 blocks of
+  majority hashrate. A tool that estimates that cost from difficulty and rental prices and
+  turns it into confirmation guidance by value is **future work** (not implemented).
+  Tests: `bbc-node/tests/reorg_guard.rs`, `reorg_depth_restart.rs`
+  `guard_survives_a_snapshot_restart`, `bbc-consensus` `remove_subtree_takes_every_descendant_and_nothing_else`,
+  config tests, e2e `reorg_cap`.
+
 ### W3-11 bbc_call gas cap (review W3-C)
 * `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,
   below the block gas limit that the API allows. The call still runs under the chain lock
