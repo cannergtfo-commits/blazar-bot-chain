@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BBC Miner</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="/favicon.svg" alt="" width="34" height="34">
+    <div><b>BBC Miner</b><small>Blazar Bot Chain</small></div>
+  </div>
+  <div class="top-right">
+    <span id="netpill" class="pill">testnet</span>
+    <span id="nodepill" class="pill"><i class="dot"></i><span id="nodepilltext">node</span></span>
+    <span id="ver" class="muted"></span>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main>
+  <section class="card hero">
+    <div class="hero-left">
+      <div class="label">Hashrate</div>
+      <div class="big" id="hashrate">0 H/s</div>
+      <canvas id="spark" width="560" height="90"></canvas>
+      <div class="status-line"><span id="statusdot" class="dot"></span><span id="statustext">Idle</span></div>
+    </div>
+    <div class="hero-right">
+      <button id="startbtn" class="btn primary xl">Start mining</button>
+      <div id="starthint" class="hint"></div>
+    </div>
+  </section>
+
+  <section class="grid stats">
+    <div class="card stat"><div class="label">Blocks accepted</div><div class="val ok" id="s-accepted">0</div></div>
+    <div class="card stat"><div class="label">Rejected</div><div class="val bad" id="s-rejected">0</div><div class="sub" id="s-rejected-sub">stale 0 · invalid 0</div></div>
+    <div class="card stat"><div class="label">Chain height</div><div class="val" id="s-height">–</div></div>
+    <div class="card stat"><div class="label">Difficulty</div><div class="val" id="s-diff">–</div><div class="sub">expected hashes per block</div></div>
+    <div class="card stat"><div class="label">Uptime</div><div class="val" id="s-uptime">–</div></div>
+    <div class="card stat"><div class="label">Estimate (solo)</div><div class="val" id="s-est">–</div><div class="sub" id="s-est-sub">needs a running miner</div></div>
+  </section>
+
+  <section class="grid two">
+    <div class="card" id="walletcard">
+      <h2>Wallet</h2>
+      <div id="wallet-view" class="hidden">
+        <div class="label">Payout address</div>
+        <div class="addr-row"><code id="addr"></code><button class="btn small" id="copybtn">Copy</button></div>
+        <div id="addrmode" class="badge"></div>
+        <div id="walletfile" class="hint"></div>
+        <div class="balances">
+          <div><div class="label">Total</div><div class="val2" id="b-total">–</div></div>
+          <div><div class="label">Mature (spendable)</div><div class="val2 ok" id="b-mature">–</div></div>
+          <div><div class="label">Immature</div><div class="val2 warn" id="b-immature">–</div></div>
+        </div>
+        <div class="hint" id="maturehint"></div>
+        <button class="btn small ghost" id="changeaddr">Change address</button>
+      </div>
+      <div id="wallet-setup">
+        <div class="setup-block">
+          <h3>Create a new wallet</h3>
+          <p class="hint">Your key is made on this PC and saved in an encrypted file. It is never shown or sent anywhere. <b>Remember the password</b>: it cannot be recovered.</p>
+          <input id="pw1" type="password" placeholder="Password (10+ characters)" autocomplete="new-password">
+          <input id="pw2" type="password" placeholder="Repeat password" autocomplete="new-password">
+          <button class="btn primary" id="createbtn">Create wallet</button>
+        </div>
+        <div class="setup-or">or</div>
+        <div class="setup-block">
+          <h3>Use an address I already have</h3>
+          <p class="hint">Receive-only: you paste a BBC address and no key is stored here.</p>
+          <input id="pasteaddr" type="text" placeholder="tbbc1…" spellcheck="false" autocomplete="off">
+          <button class="btn" id="usebtn">Use this address</button>
+          <div id="walletlist" class="walletlist"></div>
+        </div>
+        <button class="btn small ghost hidden" id="cancelchange">Cancel</button>
+      </div>
+      <div id="walleterr" class="err"></div>
+    </div>
+
+    <div class="card">
+      <h2>Settings</h2>
+      <div class="label">Network</div>
+      <div class="seg" id="netseg"></div>
+      <div id="netnote" class="hint"></div>
+
+      <div class="label sp">Node</div>
+      <div class="seg" id="nodeseg">
+        <button data-mode="local">Local node</button>
+        <button data-mode="custom">Node URL</button>
+      </div>
+      <div id="customnode" class="hidden row">
+        <input id="nodeurl" type="text" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:8645/rpc">
+        <button class="btn small" id="applynode">Apply</button>
+      </div>
+      <div class="hint" id="nodehint">The node must run on this PC (or be tunnelled to it) with mining enabled.</div>
+
+      <div class="label sp">Hardware</div>
+      <div class="seg" id="hwseg"></div>
+      <div id="cpuopts">
+        <div class="row"><input type="range" id="threads" min="1" max="8" value="8"><span id="threadsval" class="mono"></span></div>
+        <div class="hint">CPU mining is slow on testnet (it is mainly for trying things out). Fewer threads keep your PC responsive.</div>
+      </div>
+      <div id="gpuopts" class="hidden">
+        <select id="devsel"></select>
+        <div class="hint" id="gpuhint"></div>
+      </div>
+      <div id="seterr" class="err"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Log</h2>
+    <div id="log" class="log" aria-live="polite"></div>
+  </section>
+</main>
+
+<footer>No telemetry. This page only talks to the program on your own PC, and the program only talks to the node you chose. Testnet coins have no value.</footer>
+<script src="/app.js"></script>
+</body>
+</html>

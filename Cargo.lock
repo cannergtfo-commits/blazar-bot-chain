@@ -261,6 +261,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbc-miner-ui"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "bbc-consensus",
+ "bbc-crypto",
+ "bbc-miner",
+ "bbc-miner-gpu",
+ "bbc-node",
+ "bbc-rpc",
+ "bbc-sdk",
+ "bbc-types",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "bbc-node"
 version = "0.0.1"
 dependencies = [

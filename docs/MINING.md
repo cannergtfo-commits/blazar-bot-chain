@@ -5,7 +5,8 @@
 > value** and may be reset at any time. Nothing here promises, estimates or implies
 > earnings. The miner refuses mainnet (`bbc1…`) addresses until a mainnet exists.
 
-`bbc-miner` is one binary for gamers (GPU) and agents (JSON in, JSON out). It needs only a
+`bbc-miner` is one binary for gamers (GPU) and agents (JSON in, JSON out). Prefer a window to a command line? The
+[miner app](MINER-APP.md) wraps this same miner in a small local page. It needs only a
 **payout address**; it never asks for, reads, stores or prints a private key or seed.
 
 ## 1. Get an address

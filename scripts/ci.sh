@@ -27,10 +27,12 @@ step "fetch lockfile crates (all targets)"; cargo fetch --locked
 step "fmt";     cargo fmt --all -- --check
 step "clippy";  cargo clippy --workspace --all-targets --all-features -- -D warnings
 # The Windows-only FFI paths (DLL search hardening, share-locked NVRTC open, LoadLibraryExW) do not
-# compile on Linux; lint them for the MSVC target when it is installed (no linker needed).
+# compile on Linux; lint them for the MSVC target when it is installed (no linker needed). The
+# miner app (bbc-miner-ui) has Windows-only code too (no console window for the miner child,
+# rundll32 browser launch); it is linted here with the GPU backends compiled in.
 if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-msvc; then
   step "clippy (Windows target: GPU FFI)"
-  cargo clippy --locked --target x86_64-pc-windows-msvc -p bbc-gpu-ffi -p bbc-miner-gpu --all-features -- -D warnings
+  cargo clippy --locked --target x86_64-pc-windows-msvc -p bbc-gpu-ffi -p bbc-miner-gpu -p bbc-miner-ui --all-features -- -D warnings
 else echo "note: rustup target x86_64-pc-windows-msvc not installed; Windows FFI clippy skipped"; fi
 step "build";   cargo build --workspace --all-features
 step "test";    cargo test --workspace --all-features

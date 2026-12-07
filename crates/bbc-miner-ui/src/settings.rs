@@ -1,0 +1,321 @@
+//! User settings: validation, defaults and persistence (`settings.json` in the data dir).
+
+use bbc_crypto::{Address, Network};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Default node URL (a local node with `rpc_allow_writes = true`).
+pub const DEFAULT_NODE_URL: &str = "http://127.0.0.1:8645/rpc";
+/// Most CPU threads the UI accepts (0 = automatic).
+pub const MAX_THREADS: usize = 256;
+/// Highest GPU device index the UI accepts.
+pub const MAX_DEVICE: usize = 63;
+
+/// Everything the user can choose. Persisted as JSON; unknown fields are ignored and
+/// missing ones default, so an old file keeps working.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// `testnet` or `regtest` (`mainnet` is refused until a mainnet genesis exists).
+    pub network: String,
+    /// Payout address (bech32m), `None` until the user creates or pastes one.
+    pub address: Option<String>,
+    /// Node JSON-RPC URL (loopback only).
+    pub node_url: String,
+    /// `cpu`, `cuda` or `opencl`.
+    pub backend: String,
+    /// CPU threads (0 = all cores).
+    pub threads: usize,
+    /// GPU device index.
+    pub device: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            network: "testnet".into(),
+            address: None,
+            node_url: DEFAULT_NODE_URL.into(),
+            backend: "cpu".into(),
+            threads: 0,
+            device: 0,
+        }
+    }
+}
+
+/// The wallet network for a setting string.
+pub fn parse_network(s: &str) -> Result<Network, String> {
+    match s {
+        "testnet" => Ok(Network::Testnet),
+        "regtest" => Ok(Network::Regtest),
+        "mainnet" => Err(
+            "Mainnet is not launched yet (there is no mainnet genesis). Use testnet or regtest."
+                .into(),
+        ),
+        _ => Err("unknown network (use testnet or regtest)".into()),
+    }
+}
+
+/// Parse a pasted address for `network`. Explains the common mistakes.
+pub fn parse_address(addr: &str, network: Network) -> Result<Address, String> {
+    let a = addr.trim();
+    if a.is_empty() || a.len() > 128 || !a.is_ascii() {
+        return Err("that is not a BBC address".into());
+    }
+    if let Ok(parsed) = Address::decode(a, network) {
+        return Ok(parsed);
+    }
+    if Address::decode(a, Network::Mainnet).is_ok() {
+        return Err(
+            "That is a mainnet (bbc1...) address, but BBC mainnet is not launched. Use a \
+             testnet (tbbc1...) or regtest (rbbc1...) address."
+                .into(),
+        );
+    }
+    let other = if network == Network::Testnet {
+        Network::Regtest
+    } else {
+        Network::Testnet
+    };
+    if Address::decode(a, other).is_ok() {
+        return Err("that address belongs to a different network than the one selected".into());
+    }
+    Err(
+        "that is not a valid BBC address (testnet addresses start with tbbc1, regtest with rbbc1)"
+            .into(),
+    )
+}
+
+/// Check the node URL syntax and that it is loopback (the miner refuses anything else).
+/// Resolves the host name, so call it off the async threads.
+pub fn check_node_url(url: &str) -> Result<(), String> {
+    bbc_miner::rpc::parse_url(url)
+        .map(|_| ())
+        .map_err(|e| bbc_miner::rpc::sanitize(&e.to_string()))
+}
+
+impl Settings {
+    /// Offline validation of every field except the node URL's reachability/DNS (see
+    /// [`check_node_url`]). The address, when set, must decode for the selected network.
+    pub fn validate(&self) -> Result<(), String> {
+        let net = parse_network(&self.network)?;
+        if let Some(a) = &self.address {
+            parse_address(a, net)?;
+        }
+        match self.backend.as_str() {
+            "cpu" | "cuda" | "opencl" => {}
+            _ => return Err("backend must be cpu, cuda or opencl".into()),
+        }
+        if self.backend != "cpu" && net == Network::Regtest {
+            return Err("regtest uses a test proof-of-work: mine it with the CPU".into());
+        }
+        if self.threads > MAX_THREADS {
+            return Err(format!("threads must be 0..={MAX_THREADS}"));
+        }
+        if self.device > MAX_DEVICE {
+            return Err(format!("device must be 0..={MAX_DEVICE}"));
+        }
+        if self.node_url.len() > 2048 || !self.node_url.starts_with("http://") {
+            return Err("node URL must start with http:// (a node on this PC)".into());
+        }
+        Ok(())
+    }
+
+    /// `bbc-miner mine` arguments for these settings (the address must be set).
+    pub fn miner_args(&self) -> Result<Vec<String>, String> {
+        let address = self
+            .address
+            .clone()
+            .ok_or("choose or create a payout address first")?;
+        let mut a: Vec<String> = vec![
+            "mine".into(),
+            "--address".into(),
+            address,
+            "--rpc".into(),
+            self.node_url.clone(),
+            "--json".into(),
+            "--poll-ms".into(),
+            "1000".into(),
+        ];
+        if self.backend == "cpu" {
+            if self.threads > 0 {
+                a.push("--threads".into());
+                a.push(self.threads.to_string());
+            }
+        } else {
+            a.push("--backend".into());
+            a.push(self.backend.clone());
+            a.push("--device".into());
+            a.push(self.device.to_string());
+        }
+        Ok(a)
+    }
+}
+
+/// Per-user data directory: `%APPDATA%\bbc-miner` (Windows), `~/Library/Application
+/// Support/bbc-miner` (macOS), `$XDG_DATA_HOME/bbc-miner` or `~/.local/share/bbc-miner`.
+pub fn default_data_dir() -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        env("APPDATA").map(|p| p.join("bbc-miner"))
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|p| p.join("Library/Application Support/bbc-miner"))
+    } else {
+        env("XDG_DATA_HOME")
+            .or_else(|| env("HOME").map(|p| p.join(".local/share")))
+            .map(|p| p.join("bbc-miner"))
+    }
+}
+
+/// Create `dir` (and parents); on Unix make it private (0700).
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn settings_path(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
+}
+
+/// Load settings, falling back to defaults when the file is missing or invalid. A file
+/// that fails validation is ignored rather than trusted (the user re-chooses).
+pub fn load(dir: &Path) -> Settings {
+    let Ok(raw) = std::fs::read(settings_path(dir)) else {
+        return Settings::default();
+    };
+    if raw.len() > 64 * 1024 {
+        return Settings::default();
+    }
+    match serde_json::from_slice::<Settings>(&raw) {
+        Ok(s) if s.validate().is_ok() => s,
+        _ => Settings::default(),
+    }
+}
+
+/// Save settings atomically (temp file + rename).
+pub fn save(dir: &Path, s: &Settings) -> std::io::Result<()> {
+    ensure_private_dir(dir)?;
+    let tmp = dir.join("settings.json.tmp");
+    let body = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, settings_path(dir))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn addr(n: Network) -> String {
+        Address([7; 32]).encode(n)
+    }
+
+    #[test]
+    fn mainnet_is_refused_everywhere() {
+        let mut s = Settings {
+            network: "mainnet".into(),
+            ..Settings::default()
+        };
+        assert!(s.validate().unwrap_err().contains("not launched"));
+        s.network = "testnet".into();
+        s.address = Some(addr(Network::Mainnet));
+        assert!(s.validate().unwrap_err().contains("mainnet"));
+    }
+
+    #[test]
+    fn address_must_match_network() {
+        let t = addr(Network::Testnet);
+        let r = addr(Network::Regtest);
+        assert!(t.starts_with("tbbc1") && r.starts_with("rbbc1"));
+        assert!(parse_address(&t, Network::Testnet).is_ok());
+        assert!(parse_address(&format!("  {t}\n"), Network::Testnet).is_ok());
+        assert!(
+            parse_address(&r, Network::Testnet)
+                .unwrap_err()
+                .contains("different network")
+        );
+        for bad in ["", "tbbc1", "hello", "tbbc1qqqq", "\u{1F600}"] {
+            assert!(parse_address(bad, Network::Testnet).is_err(), "{bad}");
+        }
+        let long = "a".repeat(500);
+        assert!(parse_address(&long, Network::Testnet).is_err());
+    }
+
+    #[test]
+    fn validate_catches_bad_fields() {
+        let ok = Settings::default();
+        assert!(ok.validate().is_ok());
+        let mut s = ok.clone();
+        s.backend = "metal".into();
+        assert!(s.validate().is_err());
+        let mut s = ok.clone();
+        s.threads = 100_000;
+        assert!(s.validate().is_err());
+        let mut s = ok.clone();
+        s.node_url = "https://127.0.0.1".into();
+        assert!(s.validate().is_err());
+        let mut s = ok;
+        s.network = "regtest".into();
+        s.backend = "cuda".into();
+        assert!(s.validate().unwrap_err().contains("CPU"));
+    }
+
+    #[test]
+    fn miner_args_cpu_and_gpu() {
+        let mut s = Settings {
+            address: Some(addr(Network::Testnet)),
+            threads: 3,
+            ..Settings::default()
+        };
+        let a = s.miner_args().unwrap();
+        assert_eq!(a[0], "mine");
+        assert!(a.windows(2).any(|w| w == ["--threads", "3"]));
+        assert!(!a.iter().any(|x| x == "--backend"));
+        assert!(a.iter().any(|x| x == "--json"));
+        s.backend = "cuda".into();
+        s.device = 1;
+        let a = s.miner_args().unwrap();
+        assert!(a.windows(2).any(|w| w == ["--backend", "cuda"]));
+        assert!(a.windows(2).any(|w| w == ["--device", "1"]));
+        assert!(!a.iter().any(|x| x == "--threads"));
+        s.address = None;
+        assert!(s.miner_args().is_err());
+    }
+
+    #[test]
+    fn node_url_must_be_loopback() {
+        assert!(check_node_url("http://127.0.0.1:8645/rpc").is_ok());
+        assert!(check_node_url("http://localhost:8645/rpc").is_ok());
+        assert!(check_node_url("http://192.0.2.1:8645/rpc").is_err());
+        assert!(check_node_url("http://user:pw@127.0.0.1/rpc").is_err());
+        assert!(check_node_url("https://127.0.0.1/rpc").is_err());
+    }
+
+    #[test]
+    fn save_load_round_trip_and_garbage_falls_back() {
+        let d = std::env::temp_dir().join(format!("bbc-ui-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(load(&d), Settings::default());
+        let s = Settings {
+            address: Some(addr(Network::Testnet)),
+            threads: 2,
+            ..Settings::default()
+        };
+        save(&d, &s).unwrap();
+        assert_eq!(load(&d), s);
+        std::fs::write(d.join("settings.json"), b"{not json").unwrap();
+        assert_eq!(load(&d), Settings::default());
+        std::fs::write(d.join("settings.json"), br#"{"network":"mainnet"}"#).unwrap();
+        assert_eq!(load(&d), Settings::default());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -118,3 +118,7 @@ opt-level = 3
 
 [profile.dev.package.libcrux-intrinsics]
 opt-level = 3
+
+# Wallet creation (bbc-miner-ui) derives its keystore key with Argon2id (256 MiB, 3 passes).
+[profile.dev.package.argon2]
+opt-level = 3

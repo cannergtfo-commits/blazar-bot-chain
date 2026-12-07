@@ -42,6 +42,7 @@
 | `libloading` 0.9, `dlopen2` 0.9 (+ `dlopen2_derive`) (`dlopen2` transitive, optional) | via cudarc / opencl-sys | ISC / MIT | Runtime shared-library loading for the GPU drivers |
 | `serde` 1, `serde_json` 1 | bbc-miner | MIT/Apache-2.0 | getwork JSON + telemetry |
 | `axum` 0.8, `tokio` 1 (dev) | bbc-miner tests | MIT | Mock getwork node for end-to-end miner tests |
+| `axum` 0.8, `tokio` 1, `serde`/`serde_json`, `getrandom` 0.4 (workspace) | bbc-miner-ui | MIT / MIT/Apache-2.0 | The miner app's loopback-only web server (127.0.0.1, random per-launch token, Host/Origin checks; one fallback handler so every route sits behind the guard), JSON API, and the 256-bit session token from the OS CSPRNG. No new external crate: bbc-miner-ui adds only workspace crates (`bbc-miner`, `bbc-sdk`, `bbc-crypto` with `keystore`, `bbc-consensus`). Wallet creation uses the existing keystore (Argon2id + XChaCha20-Poly1305); the miner crates still have no key paths (`bbc-miner/tests/no_private_keys.rs` is unchanged). Dev-only: `bbc-node`, `bbc-rpc` for the end-to-end test |
 
 Planned (each needs a review when added):
 * `jmt`, `redb` or `rocksdb` (T4).
