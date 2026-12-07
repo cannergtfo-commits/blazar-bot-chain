@@ -19,6 +19,7 @@ Requires nightly + cargo-fuzz: `cargo install cargo-fuzz`, then from repo root:
 | `mempool` | `Mempool::{insert,remove}` | no panic; count cap; duplicate handling; accounting drains to empty |
 | `events_file` | bbc-node per-block events file decode | no panic or over-allocation; accepted ⇒ canonical re-encode (wave 3: 600 s, 67.7 M runs, cov 194, no crash) |
 | `native_ops` | native modules 1-4 call sequences | no panic; failure ⇒ state root unchanged; no integrity errors on module-built state; BBC conserved; deposit ledgers exact (wave 3: 600 s, 4.88 M runs, cov 1730, no crash) |
+| `session_args` | session-key GRANT/REVOKE/EXECUTE parsing, stored records | no panic; EXECUTE inner action canonical, modules 1-4 only, never a forbidden method; records decode canonically (review 03e28a6: 600 s, 101.9 M runs, cov 1346, no crash; re-runs of events_file 51.8 M / native_ops 19.8 M, no crash) |
 
 `apply_tx` and `verify_sig` sign/verify ML-DSA per run, so they are slow (~200–300 exec/s);
 give them the longest budgets. Pending until the code exists: block/body decoding,
