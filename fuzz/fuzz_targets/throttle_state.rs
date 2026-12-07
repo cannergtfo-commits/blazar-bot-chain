@@ -119,11 +119,16 @@ fuzz_target!(|inp: In| {
                 if let IpAddr::V4(v) = c {
                     assert!(net.bans.ip_banned(&IpAddr::V6(v.to_ipv6_mapped()), now));
                 }
-                // IPv6 bans cover the /64 (R4N-c).
+                // IPv6 bans cover every address that shares the /64 key (R4N-c).
+                // Some addresses in the same raw /64 canonicalize to IPv4 (compat /
+                // NAT64), so only assert when `ip_key` still matches.
                 if let IpAddr::V6(v) = c {
                     let mut sib = v.octets();
                     sib[15] ^= 0xff;
-                    assert!(net.bans.ip_banned(&IpAddr::V6(sib.into()), now));
+                    let sib = IpAddr::V6(sib.into());
+                    if ip_key(sib) == ip_key(ip) {
+                        assert!(net.bans.ip_banned(&sib, now));
+                    }
                 }
             }
             Op::Free {
