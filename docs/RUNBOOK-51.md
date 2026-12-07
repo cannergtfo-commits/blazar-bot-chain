@@ -160,8 +160,10 @@ After the decision, pin it so restarts and new nodes follow it:
   most-work chain it is shown (a WARN is logged at start-up). Set one of them before
   you treat `recommended_confirmations` as a hard floor.
 * Operator invalidations and an unused reconsider override are written to
-  `data_dir/reorg-operator` and survive a restart. A present but unreadable file
-  refuses start-up (delete it only if you intend to drop those invalidations).
+  `data_dir/reorg-operator` (mode 0600) and survive a restart. The node reads it
+  only as a regular file (no symlink follow), at most 32 MiB. A present but
+  unreadable, oversized, or non-regular file refuses start-up (delete it only if
+  you intend to drop those invalidations).
   A restart without that file (or an in-memory node) still forgets them; a checkpoint
   is what new nodes and other operators follow.
 * Reconsidering a parked branch after the active tip has grown past `header_depth`

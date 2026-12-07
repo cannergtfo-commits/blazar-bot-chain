@@ -237,7 +237,9 @@ exactly N blocks is accepted. Bounds: 64 parked branches, 200,000 refused ids, 6
   * Both return `{block, height, disconnected, connected, headers, tip_height, tip}`;
     refusals are `-32011` with `data.reason` (`not found`, `genesis`, `checkpoint`,
     `too many`, …). Invalidations and an unused reconsider override are persisted in
-    `data_dir/reorg-operator` (checksummed; a corrupt file refuses start-up). A
+    `data_dir/reorg-operator` (checksummed, mode 0600; reads are capped at 32 MiB,
+    regular files only, no symlink follow; a missing file is fine, anything else
+    refuses start-up). A
     reconsidered parked branch is exempt from the pre-PoW `TooDeep` bound until the
     override expires (8 hours) or the branch becomes active. Still ship a `checkpoint`
     so other nodes follow the same choice.

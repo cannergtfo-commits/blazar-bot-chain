@@ -166,8 +166,10 @@ included on BBC and have it survive reorgs. Recommendations (testnet defaults):
 * **Minimum lock duration is responder policy, not a contract rule** (review HT-c). The
   contract accepts any timeout in the future (`now + 1` is claimable only in its own
   block) up to 60 days. A lock that is too short to act on is the responder's to refuse:
-  require `T_A − now` ≥ `Δ` plus its own confirmation, relay and claim time (≥ 6 h +
-  20 blocks in the defaults above) and never lock on the other chain otherwise. We did
+  require `T_A − now` ≥ `Δ` plus its own confirmation, relay and claim time
+  (`recommended_confirmations` from `bbc_chainInfo.finality`, 120 on testnet and
+  mainnet with the default N = 100, plus the `Δ ≥ 6 h` guidance above) and never
+  lock on the other chain otherwise. We did
   not add an on-chain floor: it would change the audited wasm (hash, address and review)
   for a check every responder already needs for its own reasons.
 
