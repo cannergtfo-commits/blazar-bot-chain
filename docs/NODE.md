@@ -44,6 +44,8 @@ state_snapshots_kept = 2             # newest snapshots on the active chain kept
 
 recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
 rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)
+# mcp_bind = "127.0.0.1:8650" # MCP `POST /mcp` (off when absent; loopback only; read tools)
+mcp_allow_writes = false    # true (also needs rpc_allow_writes): relay already-signed txs
 
 [rpc_limits]                # per client IP token buckets (bounds in config.rs)
 burst = 100                 # 1..=10000
@@ -374,6 +376,14 @@ requires the header's `receipts_root`; a block without a file must have had no e
 `topic` filters, ≤ 256 logs per page and a cursor. A missing or tampered file fails the
 call (`UNAVAILABLE`) instead of returning partial results.
 
+## MCP (wave 3)
+
+`mcp_bind` serves the `bbc-mcp` tools over this node's state at `POST /mcp`. It is off by
+default and the bind must be loopback (checked by config validation and again by the
+transport). Read tools mirror the RPC read methods. The only write tool relays an
+already-signed transaction, and it is offered only when both `mcp_allow_writes` and
+`rpc_allow_writes` are set. There are no signing, key, wallet or admin tools.
+
 ## Deferred (not in this change)
 
 * Prometheus metrics; a multi-process devnet script (the in-process test covers the
@@ -392,5 +402,5 @@ call (`UNAVAILABLE`) instead of returning partial results.
   reconnect churn.
 * Side-branch *bodies* stay on disk after their headers are evicted (bounded by what
   passed the PoW gate; pruning comes with the JMT store).
-* Contract calls in the node RPC backend (returns Unavailable) and holdings.
+* Native modules emit no events yet; channel WASM re-execution (DECISIONS W3-5, W3-7).
 * The testnet `min_chain_work` and checkpoint values (set at release).

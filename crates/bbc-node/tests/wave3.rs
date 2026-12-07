@@ -343,3 +343,114 @@ async fn native_tokens_and_items_show_in_holdings() {
     let r = call(&a, "bbc_getReceipt", json!([txid.to_hex()]))["result"].clone();
     assert_eq!(r["status"], "failed", "{r}");
 }
+
+fn mcp_call(s: &bbc_mcp::McpServer, tool: &str, args: Value) -> Value {
+    let r = s
+        .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}))
+        .unwrap();
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    r["result"]["structuredContent"]["result"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_on_a_live_node_mirrors_rpc_reads_and_has_no_signing_tools() {
+    let n = node(63);
+    let (contract, _) = token_chain(&n, 1).await;
+    let c = NodeConfig {
+        mcp_bind: Some("127.0.0.1:0".parse().unwrap()),
+        ..cfg(63)
+    };
+    c.validate().unwrap();
+    let m = bbc_node::mcp::server(n.clone(), &c);
+    let a = api(&n);
+    let alice = user(1).addr.encode(Network::Regtest);
+    let k = contract.encode(Network::Regtest);
+    for (tool, method, args) in [
+        (
+            "bbc_get_balance",
+            "bbc_getBalance",
+            json!({"address": alice}),
+        ),
+        ("bbc_chain_info", "bbc_chainInfo", json!({})),
+        (
+            "bbc_get_logs",
+            "bbc_getLogs",
+            json!({"from_height": 1, "to_height": 5, "contract": k}),
+        ),
+        (
+            "bbc_get_token_balances",
+            "bbc_getTokenBalances",
+            json!({"address": alice}),
+        ),
+    ] {
+        let via_rpc = call(&a, method, args.clone())["result"].clone();
+        assert!(!via_rpc.is_null(), "{method}");
+        assert_eq!(mcp_call(&m, tool, args), via_rpc, "{tool}");
+    }
+    let list = m
+        .handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .unwrap();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"bbc_call"), "{names:?}");
+    for n in &names {
+        assert!(
+            !["send", "submit", "admin", "sign", "wallet", "key"]
+                .iter()
+                .any(|bad| n.contains(bad)),
+            "unexpected tool {n}"
+        );
+    }
+    let r = m
+        .handle(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bbc_send_raw_transaction","arguments":{"tx":"00"}}}))
+        .unwrap();
+    assert!(r.get("error").is_some(), "{r}");
+
+    // Writes only with both switches; never a signing tool.
+    let w = NodeConfig {
+        rpc_allow_writes: true,
+        mcp_allow_writes: true,
+        ..c.clone()
+    };
+    w.validate().unwrap();
+    let names: Vec<String> = bbc_node::mcp::server(n.clone(), &w)
+        .tools()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(names.iter().any(|t| t == "bbc_send_raw_transaction"));
+    assert!(
+        names
+            .iter()
+            .all(|t| !t.contains("sign") && !t.contains("wallet") && !t.starts_with("admin"))
+    );
+
+    // Config: loopback only; writes need RPC writes and a bind.
+    for bad in [
+        NodeConfig {
+            mcp_bind: Some("0.0.0.0:8650".parse().unwrap()),
+            ..cfg(63)
+        },
+        NodeConfig {
+            mcp_allow_writes: true,
+            ..c.clone()
+        },
+        NodeConfig {
+            mcp_allow_writes: true,
+            rpc_allow_writes: true,
+            ..cfg(63)
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    assert_eq!(NodeConfig::default().mcp_bind, None);
+    // The transport itself refuses a public bind.
+    let err = bbc_mcp::http::serve(m, "0.0.0.0:0".parse().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+}

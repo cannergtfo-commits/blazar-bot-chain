@@ -23,6 +23,7 @@ bbc-mempool = { path = "crates/bbc-mempool" }
 bbc-p2p = { path = "crates/bbc-p2p" }
 bbc-rpc = { path = "crates/bbc-rpc" }
 bbc-vm = { path = "crates/bbc-vm" }
+bbc-mcp = { path = "crates/bbc-mcp" }
 bbc-contract-sdk = { path = "crates/bbc-contract-sdk", default-features = false }
 
 # external crates: keep this list short; every addition needs a line in docs/DEPENDENCIES.md

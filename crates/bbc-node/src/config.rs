@@ -207,6 +207,13 @@ pub struct NodeConfig {
     /// Serve the read-only peer list (`admin_peers`, `GET /admin/peers`) to loopback
     /// callers without an admin token. Never served to remote callers. Default off.
     pub rpc_peer_list: bool,
+    /// MCP (Model Context Protocol) HTTP endpoint `POST /mcp` over this node's state.
+    /// `None` (default): off. Must be a loopback address. Read tools mirror the RPC read
+    /// methods; there are never signing, wallet or admin tools.
+    pub mcp_bind: Option<SocketAddr>,
+    /// Expose the MCP write tool (relay an already-signed tx). Default off; requires
+    /// `rpc_allow_writes` too.
+    pub mcp_allow_writes: bool,
     /// Logging (`[log]`; env `BBC_LOG` / `BBC_LOG_FORMAT` override).
     pub log: crate::logging::LogConfig,
     /// Peers to always keep connected (exempt from the netgroup rule).
@@ -247,6 +254,8 @@ impl Default for NodeConfig {
             rpc_allow_writes: false,
             rpc_limits: RpcLimits::default(),
             rpc_peer_list: false,
+            mcp_bind: None,
+            mcp_allow_writes: false,
             log: crate::logging::LogConfig::default(),
             connect: Vec::new(),
             seeds: Vec::new(),
@@ -274,6 +283,8 @@ impl std::fmt::Debug for NodeConfig {
             .field("rpc_allow_writes", &self.rpc_allow_writes)
             .field("rpc_limits", &self.rpc_limits)
             .field("rpc_peer_list", &self.rpc_peer_list)
+            .field("mcp_bind", &self.mcp_bind)
+            .field("mcp_allow_writes", &self.mcp_allow_writes)
             .field("log", &self.log)
             .field("connect", &self.connect)
             .field("seeds", &self.seeds)
@@ -472,6 +483,14 @@ impl NodeConfig {
         }
         if self.network != "regtest" && !self.genesis_alloc.is_empty() {
             return Err(ConfigError::Range("genesis_alloc is regtest-only"));
+        }
+        if self.mcp_bind.is_some_and(|a| !a.ip().is_loopback()) {
+            return Err(ConfigError::Range("mcp_bind must be a loopback address"));
+        }
+        if self.mcp_allow_writes && (self.mcp_bind.is_none() || !self.rpc_allow_writes) {
+            return Err(ConfigError::Range(
+                "mcp_allow_writes needs mcp_bind and rpc_allow_writes",
+            ));
         }
         self.rpc_limits.validate()?;
         self.log.validate().map_err(ConfigError::Range)?;

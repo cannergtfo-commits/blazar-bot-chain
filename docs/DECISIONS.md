@@ -137,3 +137,12 @@ overturn any of these before launch.
 * Residual: the cap is in base units of BBC only. Token amounts moved by an in-scope
   token method aren't capped beyond the use count; restrict with `Module(1, method)`
   scopes and short expiries.
+
+### W3-10 MCP on a live node: off, loopback, read-only by default
+* Spec: SPEC §8 (MCP mirrors the agent API, local transport). It doesn't say whether a
+  node embeds it.
+* Chosen: an optional `mcp_bind` (default off), which config validation and
+  `bbc_mcp::http::serve` both require to be loopback. Writes need `mcp_allow_writes` and
+  `rpc_allow_writes`, and only relay already-signed txs. Admin and subscribe methods are
+  never exposed. No signing or wallet tool exists in any crate. A bind failure is fatal
+  at start-up, the same as RPC.

@@ -266,6 +266,7 @@ version = "0.0.1"
 dependencies = [
  "bbc-consensus",
  "bbc-crypto",
+ "bbc-mcp",
  "bbc-mempool",
  "bbc-p2p",
  "bbc-pow",
