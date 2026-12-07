@@ -475,10 +475,15 @@ fn header_and_payout_are_rebuilt_locally() {
             "splits the reward",
             work_paying(&[(me(), 1), (thief, 4)], t),
         ),
-        ("no outputs", work_paying(&[], t)),
     ] {
         assert!(Job::from_work(&w, &policy()).is_err(), "{tag} accepted");
     }
+    // d8f5f79 (GB-20): an empty coinbase is valid (claim below the dust floor); "every
+    // output pays --address" holds vacuously, and leaf 0 of tx_root must still match.
+    assert!(
+        Job::from_work(&work_paying(&[], t), &policy()).is_ok(),
+        "empty coinbase must be accepted"
+    );
     // Header fields that do not hash to the claimed pow_preimage.
     for (k, v) in [
         ("prev_id", json!("02".repeat(32))),
