@@ -53,7 +53,7 @@ unless `dag-4096` shows no penalty *and* the VRAM policy changes.
 
 | Card | Arch | VRAM | Backend | Who / where | Status |
 |---|---|---|---|---|---|
-| RTX 2070 Super | Turing | 8 GB | cuda + opencl | owner's main PC | **done 2026-12-06** (gate PASS both backends) |
+| RTX 2070 Super | Turing | 8 GB | cuda + opencl | owner's main PC | **done 2026-12-06** (gate PASS both backends; T6 re-test PASS) |
 | RTX 3060 | Ampere | 12 GB | cuda | rented/volunteer | not scheduled |
 | RTX 40xx | Ada | 8-16 GB | cuda | rented/volunteer | not scheduled |
 | RX 6600 | RDNA2 | 8 GB | opencl | rented/volunteer | not scheduled |
@@ -132,11 +132,71 @@ Findings on this card:
   cache 11 → 12. On CUDA, math does cost (+4.9% at 16, -2.3% at 24): Turing CUDA is partly
   compute-bound at math 20.
 - DAG size 2.5 / 3 / 4 GiB: no hashrate difference on CUDA (TLB is not a factor on 8 GB).
-- **OpenCL dag-4096 cannot run on NVIDIA**: the driver caps a single allocation at 2047 MiB
-  and the miner splits the DAG into two buffers, so a DAG above ~4094 MiB fails with a clear
-  error. The 3 GiB launch DAG reaches that limit after ≈ 256 epochs (~3.6 years) at
-  +4 MiB/epoch; the OpenCL host code should split into more buffers before then (follow-up).
+- **OpenCL dag-4096 could not run on NVIDIA** (at 1cd9aa5): the driver caps a single
+  allocation at 2047 MiB and the miner then split the DAG into only two buffers. Fixed in T6
+  (N-buffer split, up to 16 buffers); re-test below: dag-4096 now runs in 4 buffers.
 - Decision rule on this card: CUDA passes (bbc-proposed within 3% of ref-shape), OpenCL
   misses by about 1.6 points (-4.6%) and CUDA shows some math sensitivity. One card is not
   enough to settle D7; candidates if AMD shows the same: `cnt_cache=11` with `cnt_math=20`.
   D7 stays **proposed** until AMD and another NVIDIA generation are measured.
+
+### RTX 2070 Super re-test after the T6 miner security fixes (c3fe114), 2026-12-06
+
+Same PC, driver 610.88, Rust 1.100.1, `nvidia-cuda-nvrtc-cu12==12.9.86` wheel. Built from a
+`git archive` of `wave2-t6-miner` c3fe114 plus the two fixes below. Raw JSON lines:
+`docs/bench-results/d7-rtx2070s-retest-c3fe114-20261206.jsonl`.
+
+**NVRTC loading.** `BBC_NVRTC_PATH` = absolute path of the wheel's `nvrtc64_120_0.dll`
+(`CUDA_PATH` unset). The wheel's DLLs are not Authenticode-signed (`Get-AuthenticodeSignature`:
+NotSigned), so the loader accepted them through the second path, the **SHA3-256 pin of NVIDIA
+redist 12.9.86** (`nvrtc64_120_0.dll` + `nvrtc-builtins64_129.dll`), and reported NVRTC v12.9.
+No pin mismatch; the check was not changed.
+
+**Gate (`BBC_REQUIRE_GPU=1`, `kernel_vs_verifier`, final run with both fixes):**
+
+| Device | Backend | Random triples | Mismatches | Pinned vectors | Search | Result |
+|---|---|---|---|---|---|---|
+| RTX 2070 Super | CUDA | 10,016 | 0 | pass | 12 of 64 found, all valid | PASS (92 s) |
+| RTX 2070 Super | OpenCL | 10,016 | 0 | pass | 12 of 64, all valid | PASS (81 s) |
+| Ryzen 7 5700G iGPU (gfx90c, `BBC_GPU_DEVICE=1`) | OpenCL | 10,016 | 0 | pass | 12 of 64, all valid | PASS (259 s) |
+| RTX 2070 Super, `BBC_OPENCL_MAX_ALLOC_MIB=512` | OpenCL | 2,016 | 0 | pass | 10 of 52, all valid | PASS (74 s) |
+
+(The search step records at most 4 candidates per launch, so "12 of 64" is expected.)
+
+**DAG split.** `bbc-miner devices --backend opencl`: RTX 2070 Super max alloc 2047 MiB, gfx90c
+10,078 MiB. The test does not print the buffer count; from `dag_layout` for the sizes it
+used: NVIDIA epoch 0 (3,072 MiB) = **3 buffers** of 1 GiB, epoch 1 (heights 15,000-15,001,
+3,076 MiB) = **4 buffers**; with the 512 MiB cap, 6 and 7 buffers; gfx90c 1 buffer. The
+OpenCL `dag-4096` bench, which failed before, now runs (4 buffers): 17.42 MH/s, setup 19.5 s.
+
+**Found and fixed on this run:**
+1. *CUDA DAG build refused every real epoch* (`Invalid("DAG item range out of bounds")` at
+   the first `prepare`). The ethash DAG size is an odd multiple of 128 bytes, so `bytes / 64`
+   items is 2 more than the `4 * entries` items the new entry-sized CUDA buffer holds; the
+   new bounds check in `bbc-gpu-ffi` correctly refused the last launch. The CUDA host now
+   generates `4 * entries` items, like OpenCL (the trailing half entry is never read: the
+   kernel indexes whole entries mod `entries`). CI could not catch this: no GPU on CI.
+2. *Last search launch overshot the range.* The adaptive launch sizer always launched a full
+   ~100 ms batch, so the last launch of each `search` hashed up to ~100 ms of nonces that
+   were dropped and never counted (wasted work in `mine` too). It is now cut to what is left
+   (rounded up to 256), and cut launches no longer feed the sizer.
+
+**Hashrate, `bbc-proposed`, 60 s at height 0, `nvidia-smi` every second (stock, 215 W limit):**
+
+| Backend | Before (1cd9aa5) | c3fe114 + fix 1 | + fix 2 (committed) | Avg power | H/W | Max temp | Period switch (cached) |
+|---|---|---|---|---|---|---|---|
+| CUDA | 17.8-18.2 M | 16.38 M | **17.32 M** (-3 to -5%) | 193 W | ≈ 90 k | 70 °C | 0.02 s |
+| OpenCL | 18.7-18.8 M | 18.27 M | **18.26 M** (-2.5%) | 198 W | ≈ 92 k | 72 °C | 0.007 s |
+
+Setup (DAG + compile): CUDA 16.9 s, OpenCL 14.3-15.0 s (unchanged). SM clock 1785-1935 MHz,
+memory 6801-7000 MHz, ≥ 90% utilization in 58-59 of 62 samples.
+
+- **CUDA's remaining gap is launch length.** T6 made search launches short (target 100 ms,
+  for the Windows display watchdog) where the old bench ran ~0.5-1 s launches; each launch
+  ends with a sync and a results read. An uncommitted experiment with `LAUNCH_TARGET` 250 ms
+  and `LAUNCH_MAX` 2^23 gave **17.95 MH/s CUDA** (back to the old number) and 18.22 MH/s
+  OpenCL (no change). 250 ms is still 8x under the 2 s default TDR limit; raising it is a
+  security/UX tradeoff for review, not changed here.
+- **OpenCL's -2.5%** does not move with launch length, so it is likely the cost of selecting
+  a DAG buffer per load in the N-buffer kernel (the old kernel had a fixed two-buffer path).
+  Within the 1-3% run-to-run spread on one sample; worth a re-check with the full sweep.
