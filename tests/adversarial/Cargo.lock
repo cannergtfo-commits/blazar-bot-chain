@@ -123,6 +123,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbc-gpu-ffi"
+version = "0.0.1"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "bbc-mcp"
 version = "0.0.1"
 dependencies = [
@@ -159,6 +166,7 @@ dependencies = [
 name = "bbc-miner-gpu"
 version = "0.0.1"
 dependencies = [
+ "bbc-gpu-ffi",
  "bbc-pow",
  "bbc-types",
 ]
