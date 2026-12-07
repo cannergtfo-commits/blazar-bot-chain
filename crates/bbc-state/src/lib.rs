@@ -93,6 +93,19 @@ impl MemoryState {
         self.code.iter().map(|(h, c)| (h, c.as_slice()))
     }
 
+    /// Slots of `contract` with key `>= start`, in key order (RPC holdings scans; not
+    /// consensus).
+    pub fn storage_from<'a>(
+        &'a self,
+        contract: &'a Address,
+        start: &[u8],
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + 'a {
+        self.storage
+            .range((*contract, start.to_vec())..)
+            .take_while(move |((c, _), _)| c == contract)
+            .map(|((_, k), v)| (k.as_slice(), v.as_slice()))
+    }
+
     /// All storage slots of `contract`, in key order (invariant tests, tooling).
     pub fn storage_of<'a>(
         &'a self,
@@ -236,6 +249,19 @@ impl<'a, S: StateWrite> Journaled<'a, S> {
             }
         }
     }
+    /// Accounts written after `mark`, each with its value at `mark` (first write wins), in
+    /// first-write order. Used to re-check every debited account after execution.
+    pub fn accounts_since(&self, mark: JournalMark) -> Vec<(Address, Account)> {
+        let mut out: Vec<(Address, Account)> = Vec::new();
+        for u in self.log.get(mark.0..).unwrap_or_default() {
+            if let Undo::Account(a, old) = u
+                && !out.iter().any(|(x, _)| x == a)
+            {
+                out.push((*a, old.clone()));
+            }
+        }
+        out
+    }
     /// Number of recorded writes (tests).
     pub fn len(&self) -> usize {
         self.log.len()
@@ -291,6 +317,29 @@ impl<S: StateWrite> StateWrite for Journaled<'_, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounts_since_reports_first_value_after_the_mark() {
+        let mut base = MemoryState::default();
+        let acct = |b: u128| Account {
+            balance: Amount(b),
+            ..Default::default()
+        };
+        base.set_account(Address([1; 32]), acct(10));
+        let mut j = Journaled::new(&mut base);
+        j.set_account(Address([1; 32]), acct(9));
+        let m = j.checkpoint();
+        j.set_account(Address([1; 32]), acct(5));
+        j.set_account(Address([2; 32]), acct(3));
+        j.set_account(Address([1; 32]), acct(1));
+        let got = j.accounts_since(m);
+        assert_eq!(
+            got,
+            vec![(Address([1; 32]), acct(9)), (Address([2; 32]), acct(0))]
+        );
+        j.rollback(m);
+        assert!(j.accounts_since(m).is_empty());
+    }
 
     #[test]
     fn root_is_insert_order_independent() {

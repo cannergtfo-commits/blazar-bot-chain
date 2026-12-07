@@ -2,7 +2,7 @@
 
 use crate::chain::{BBC, Ctx};
 use crate::net::unix_now;
-use crate::report::{Fail, NotImpl, Outcome, Pass};
+use crate::report::{Fail, Outcome, Pass};
 use crate::wallet::Wallet;
 use crate::{ensure, tri};
 use bbc_consensus::difficulty::{AsertAnchor, next_target};
@@ -477,10 +477,6 @@ pub fn timestamps(c: &mut Ctx) -> Outcome {
     Pass(format!(
         "{h} blocks: every timestamp > median-time-past(11) and ≤ wall clock + 120 s (tip {ahead} s ahead of the clock)"
     ))
-}
-
-pub fn not_impl_native(_c: &mut Ctx) -> Outcome {
-    NotImpl("native modules 1-4 (tokens, NFTs/items, channels, agents registry) and session keys: no runtime implementation (SPEC §5; TRACKS T4/T13). Only module 5 (vault) exists.".into())
 }
 
 impl Ctx {

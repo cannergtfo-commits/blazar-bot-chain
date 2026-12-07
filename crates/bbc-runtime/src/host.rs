@@ -6,13 +6,15 @@
 //!   refuses the miner pool and the vault as source or destination with
 //!   [`VmError::ReservedAddress`]; no contract can ever hold a reserved address
 //!   (contract addresses use their own domain tag and are re-checked at deploy).
-//! * **Native modules:** contracts reach only modules 1-4 (the vault is not callable from
-//!   contracts at all); those are not implemented yet and fail with `NativeFailed`.
+//! * **Native modules:** contracts reach only modules 1-4 ([`crate::native`]) with the
+//!   calling contract as caller and the tx sender paying storage deposits; the vault (5)
+//!   and the auth module are not callable from contracts at all (`NativeFailed`).
 //! * **Storage deposits (R-B1-L1, SPEC §7.1, review M-1/M-2):** see [`crate::deposit`].
 //!   Growth is charged to the transaction sender up to its signed
 //!   `max_storage_deposit`; freed bytes are refunded to the slot's recorded payer.
 //!   The deposit meter is rolled back with its frame (the cap-exceeded flag is not).
 
+use crate::BlockEnv;
 use crate::deposit::{self, DepositMeter};
 use bbc_consensus::miner_pool::is_reserved_address;
 use bbc_crypto::sig::{SigScheme, verify_signature};
@@ -40,18 +42,25 @@ pub struct StateHost<'j, 'a, S: StateWrite> {
     pub events: Vec<Event>,
     /// Storage deposits charged/refunded so far in this transaction.
     pub deposits: DepositMeter,
+    env: BlockEnv,
 }
 
 impl<'j, 'a, S: StateWrite> StateHost<'j, 'a, S> {
     /// Host for a transaction whose sender (`payer`) pays storage deposits, continuing
     /// the transaction's deposit meter.
-    pub fn new(state: &'j mut Journaled<'a, S>, payer: Address, deposits: DepositMeter) -> Self {
+    pub fn new(
+        state: &'j mut Journaled<'a, S>,
+        payer: Address,
+        deposits: DepositMeter,
+        env: BlockEnv,
+    ) -> Self {
         StateHost {
             state,
             payer,
             marks: Vec::new(),
             events: Vec::new(),
             deposits,
+            env,
         }
     }
 }
@@ -157,15 +166,25 @@ impl<S: StateWrite> HostApi for StateHost<'_, '_, S> {
 
     fn native_call(
         &mut self,
-        _gas: &mut GasMeter,
-        _caller: &Address,
-        _module: u32,
-        _method: u32,
-        _args: &[u8],
+        gas: &mut GasMeter,
+        caller: &Address,
+        module: u32,
+        method: u32,
+        args: &[u8],
     ) -> Result<Vec<u8>, VmError> {
-        // Native modules 1-4 (tokens, NFTs, channels, agents) are not implemented yet;
-        // the vault (5) is deliberately unreachable from contracts.
-        Err(VmError::NativeFailed)
+        // Modules 1-4 only; the vault (5) is deliberately unreachable from contracts.
+        // The VM charged `NATIVE + 8/byte` and opened a revert scope around this call.
+        let op =
+            crate::native::Op::parse(module, method, args).map_err(|_| VmError::NativeFailed)?;
+        gas.charge(op.gas())?;
+        let mut ctx = crate::native::Ctx {
+            state: &mut *self.state,
+            deposits: &mut self.deposits,
+            payer: self.payer,
+            caller: *caller,
+            env: &self.env,
+        };
+        op.exec(&mut ctx).map_err(|e| e.to_vm())
     }
 
     fn contract_code(

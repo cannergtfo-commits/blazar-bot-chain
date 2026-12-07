@@ -1,0 +1,174 @@
+# Design decisions (where the spec is silent or ambiguous)
+
+Each entry: what the spec says, what was chosen, why, and whether it is consensus-critical.
+Default rule: when the spec is silent, take the **more conservative** option (refuse,
+bound, charge, or authenticate) and record it here. The owner or head of security may
+overturn any of these before launch.
+
+## Wave 3 (`wave3-features`)
+
+### W3-1 Receipt events are committed in the receipts root (consensus-critical)
+* Spec: SPEC §6 says `bbc_simulate` returns events; nothing says how receipts commit them.
+  Before wave 3 the receipt leaf committed only the event **count**.
+* Chosen: the receipt leaf also commits `events_root = merkle_root(event_leaf…)` with
+  `event_leaf = H("BBC/v1/event", contract ‖ topic ‖ len u32 LE ‖ data)` in emission
+  order (`bbc_runtime::block::{event_leaf, events_root, receipt_leaf}`).
+* Why: without it a node could serve arbitrary logs and nobody could prove otherwise;
+  agents and indexers act on logs. With it, a node authenticates its own stored logs
+  against `receipts_root`, and light clients can verify a single event by Merkle proof.
+* Cost: nothing new for contracts; `emit` already charges `1500 + 8/byte` gas with data
+  ≤ 4 KiB and ≤ 256 events per top-level call, before any work.
+
+### W3-2 Node event storage: per-block files, authenticated on read
+* Not consensus. One file per block that has events (`events/<id>.evt`); blocks with no
+  events have no file, and the reader then checks "all empty" against `receipts_root`.
+* A missing, corrupt or tampered file is reported, never papered over: `bbc_getReceipt`
+  returns `events: []` with `events_available: false`, and `bbc_getLogs` fails with
+  `UNAVAILABLE` rather than returning a partial range.
+* Logs are served for the **active chain only**. Bounds: ≤ 1000 blocks per call, ≤ 256
+  logs per page, opaque cursor `<height>-<tx>-<log>` that must lie inside the range.
+  Residual (like HoS N11), fixed by review W3-A: the scan no longer reads files under
+  the chain lock and stops at a 64 MiB / 100 ms per-call budget with a resume cursor.
+
+### W3-3 Sub-call gas: the 63/64 rule (consensus-critical)
+* Spec: SPEC §5.3/§5.5 fix call depth (64), deny-by-default reentrancy and a revert scope
+  per frame; nothing says how much gas a sub-call may take. Before wave 3 a callee could
+  take **all** remaining gas, so a looping or hostile callee left the caller unable to
+  even record the failure (it died OUT_OF_GAS after the call returned).
+* Chosen: after charging `CALL`, the callee's allowance is
+  `min(requested, remaining − ⌊remaining/64⌋)`; `gas ≤ 0` means that maximum
+  (`bbc_vm::exec::sub_call`). The callee's unused gas returns to the caller; its
+  out-of-gas reverts only its own frame (status `OUT_OF_GAS`).
+* Why: the conservative, well-understood bound (EIP-150). It also bounds how much a
+  64-deep chain can make the outermost frame lose. Tests: `bbc-vm/tests/cross_contract.rs`.
+* Already in place and only re-tested in wave 3: depth limit 64 (`max_call_depth`),
+  deny-by-default reentrancy (custom section `bbc.reentrancy = allow` to opt in), and a
+  per-frame checkpoint covering storage, events, storage deposits and **value**. Value
+  moves `caller contract → callee` inside the callee's checkpoint, so a reverting callee
+  returns it; reserved (keyless) addresses can never send or receive it; the callee sees
+  `value()` and `caller() = calling contract`.
+
+### W3-4 `bbc_call` on the node: a rolled-back execution, caller = zero address
+* Spec: SPEC §6 lists contract views among MCP read tools; the method table says
+  "writes are discarded". The caller identity and storage-deposit handling are silent.
+* Chosen: `bbc_runtime::view_call` runs the **same** `call_contract` path as a
+  transaction (next block's env on the active tip) inside a journal that is always
+  rolled back. Caller is the zero address, `value = 0`. Storage growth is charged to the
+  caller as in a transaction, so a view that grows storage fails (the zero address holds
+  nothing) instead of getting free scratch space; views should not write.
+* Gas is capped at the block gas limit by the API and the call shares the
+  `max_concurrent_simulations` limiter and cost weight with `bbc_simulate`.
+  Residual (like `bbc_simulate`): execution holds the chain lock, so a max-gas view
+  delays block processing by up to the worst-case block execution time (< 1 s target).
+
+### W3-5 Native modules: storage, reserved accounts, error classes (consensus-critical)
+* Spec: SPEC §5.2 lists the modules and their features; it does not fix byte layouts,
+  storage, gas or error handling. The vault (module 5, T4) is the precedent.
+* Chosen (docs/NATIVE-MODULES.md):
+  * Records are slots of a keyless account per module, `H("BBC/v1/native-module", m)`,
+    written through `deposit::set_slot`: the **tx sender pays** storage deposits (also when
+    a contract calls the module) within the signed `max_storage_deposit`, and freed bytes
+    refund the recorded payer. No new storage mechanism, no unpaid growth.
+  * The module accounts (1, 2, 3, 4 and 6 for session keys) are added to
+    `bbc_consensus::is_reserved_address`, so no tx, coinbase, contract transfer, call
+    value or genesis allocation can touch them; only module code moves the channel escrow.
+    Address `0` and reserved addresses are refused as recipients / roles.
+  * Arguments are parsed completely and strictly (exact length, flags, printable-ASCII
+    names, bounded lengths) **before** gas is charged or state is read. Parse failures make
+    a tx invalid; state-dependent failures are included and pay the fee; malformed stored
+    records (`BadState`) fail closed (tx invalid / contract call aborts).
+  * Gas is a fixed function of the parsed call (no state-dependent gas).
+  * Native modules emit **no receipt events** in this wave (deferred; holders and
+    indexers use the reads and `bbc_getTokenBalances`).
+* Tokens: roles (mint / freeze) can only be the creator and never move; caps are
+  protocol-enforced; per-period mint windows are aligned to `height / period_blocks`;
+  allowances are exact (APPROVE overwrites) and expire after `expires_at`; a frozen
+  account can neither send, receive, burn nor be spent from.
+
+### W3-6 NFT method 1 `MINT(to ‖ id)` and the default collection
+* Spec: silent; the game example (and `MemoryHost`) already call module 2 method 1 with
+  `to[32] ‖ id u64`, "collection = calling contract".
+* Chosen: method 1 mints a **unique** item into the caller's default collection
+  `H("BBC/v1/collection-id", caller ‖ 0^32)`, auto-created on first use with the
+  conservative defaults (unique, transferable, royalty 0, no metadata, empty name). A
+  minted unique id can never be minted again, even after a burn. Locks: the locker can
+  unlock any time, the holder only after its `until` height (a locker cannot trap an item
+  forever). Swaps are escrow-free and re-check everything at acceptance.
+
+### W3-7 Channels: who may participate, signatures, dispute window
+* Spec: SPEC §7.2 (co-signed states, context `BBC/v1/channel-state`, strictly increasing
+  seq, rules hash, dispute window "for example 240 blocks", optional WASM re-execution).
+* Chosen: 2-8 participants, each a **key-holding non-contract account**; each joins and
+  pays its own deposit; the participant's key is committed (`H("BBC/v1/channel-key",
+  scheme ‖ pk)`) at OPEN/JOIN so a later rotation neither invalidates nor forges states.
+  The signed message binds chain id, genesis, channel id, seq, rules, the final flag and
+  every balance; balances must sum to the deposits. Dispute window 20-20,160 blocks
+  (chosen per channel); each higher state restarts it; anyone may settle after it.
+  **Deferred:** on-chain WASM re-execution of a disputed move.
+
+### W3-8 Agents registry: one profile per owner, revocation one-way
+* Spec: SPEC §6.1 item 3 (owner, name, manifest hash, endpoint URL, revocation flag;
+  untrusted).
+* Chosen: the profile key is the owner (caller); endpoint is empty or `https://` printable
+  ASCII ≤ 256 bytes; name 1-64 printable ASCII; revocation is terminal (a revoked profile
+  stays visible as revoked and cannot be updated), so a stolen-key revocation cannot be
+  silently undone and clients never see a revoked identity "come back".
+
+### W3-9 Session keys: carried as a native auth-module action, invalid on any auth failure
+* Spec: SPEC §6 / §6.1 item 4 (scoped, expiring, spend-limited, revocable delegated
+  ML-DSA keys; replay-protected; no scope escalation). Wire format and failure semantics
+  are not specified.
+* Chosen (**consensus-critical**): module 6 (`AUTH`), transactions only. GRANT/REVOKE are
+  signed by the account key; EXECUTE is `Action::Native{6, 3, session_id ‖ inner Action}`
+  signed by the session key with its own FIPS 204 context `BBC/v1/session-tx`, witness
+  with no public key. The `Witness` format is unchanged and the txid commits to the
+  session id. Replay protection is the account nonce (shared). Every session check
+  (record exists, scheme, signature, expiry, uses, scope, worst-case spend
+  `value + gas_limit·max_fee_per_gas + max_storage_deposit` within the period cap) runs
+  before any write: a failure makes the tx **invalid** (not included, no fee), and it is
+  never cached as a permanent reject. An included EXECUTE consumes one use and its
+  worst-case spend even if the inner action fails (the record is updated before the
+  execution checkpoint) — conservative: a key can never spend more than its cap.
+  **No escalation:** rotate, deploy, the vault, module 6 itself (so no nested EXECUTE or
+  self-REVOKE/GRANT), channel OPEN/JOIN, NFT ACCEPT_OFFER and NFT OFFER giving BBC are
+  never in scope and can't be granted. A grant using the account's own key, an already
+  expired grant, or a reused id is an included failed tx. Max 16 scopes; uses ≥ 1;
+  period ≥ 1 block; cap ≥ 1. Contracts can't reach module 6.
+* Residual: the cap is in base units of BBC only. Token amounts moved by an in-scope
+  token method aren't capped beyond the use count; restrict with `Module(1, method)`
+  scopes and short expiries.
+
+### W3-10 MCP on a live node: off, loopback, read-only by default
+* Spec: SPEC §8 (MCP mirrors the agent API, local transport). It doesn't say whether a
+  node embeds it.
+* Chosen: an optional `mcp_bind` (default off), which config validation and
+  `bbc_mcp::http::serve` both require to be loopback. Writes need `mcp_allow_writes` and
+  `rpc_allow_writes`, and only relay already-signed txs. Admin and subscribe methods are
+  never exposed. No signing or wallet tool exists in any crate. A bind failure is fatal
+  at start-up, the same as RPC.
+
+### W3-9a Session scopes cover native assets; revoked ids are tombstoned (review 03e28a6 W3-B, W3-E)
+* **Consensus-critical** amendment to W3-9. A `Module` scope alone no longer lets a session
+  move native assets anywhere. Every counterparty of the inner native call (token `to`,
+  `spender`, frozen account; item `to`, `locker`, offer `taker`) must be the account
+  itself or a `Recipient` scope, and an open offer (taker 0) is never allowed. New scope
+  tag 4, `TokenCap(token, cap)`, caps per period the token amount the call transfers,
+  approves (the full allowance), burns, offers, or pulls by TRANSFER_FROM from the
+  account; a token with no `TokenCap` is untouchable. Per-token usage is stored with
+  the record and resets with the BBC period. Violations make the tx invalid (no fee).
+* REVOKE writes a one-byte tombstone instead of deleting the record. GRANT on a
+  tombstoned id is an included failed tx (`already exists`), so a reused salt can't revive
+  EXECUTEs signed for the revoked key. Cost: one byte of deposit per revoked session.
+
+### W3-11 bbc_call gas cap (review W3-C)
+* `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,
+  below the block gas limit that the API allows. The call still runs under the chain lock
+  and shares the simulation concurrency limit. Running it against a lock-free state
+  snapshot comes with the JMT store.
+
+### W3M-1 Coinbase maturity covers native BBC moves (review 03e28a6, post-merge)
+* **Consensus-critical.** `native::Ctx::move_bbc` (NFT swap BBC legs, channel escrow)
+  refuses to take `from` below `maturity::locked_at(from, height)`. This is a
+  state-dependent `InsufficientFunds`, so the tx is included as failed. The post-execution
+  backstop in `apply_tx` now re-checks **every account whose balance fell** during
+  execution (`Journaled::accounts_since(exec_mark)`), not only the sender.

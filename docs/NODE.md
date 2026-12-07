@@ -28,6 +28,9 @@ genesis_timestamp = 1767225600
 genesis_alloc = [["rbbc1...", "1000000000000000000000"]]   # regtest only (rbbc1 = regtest HRP)
 recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
 rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)
+# mcp_bind = "127.0.0.1:8650" # MCP `POST /mcp` (off when absent; loopback only; read tools)
+mcp_allow_writes = false    # true (also needs rpc_allow_writes): relay already-signed txs
+rpc_call_gas_cap = 5000000  # bbc_call gas cap (100000..=30000000; runs under the chain lock)
 
 [limits]
 max_outbound = 10
@@ -417,6 +420,34 @@ data directory (recovers its 100 blocks before any peer, then catches up), a par
 {A,B} | {C,D} with both sides mining, and the heal: all four converge on the heavier
 side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
 
+## Contract events and logs (wave 3)
+
+Receipts commit their events (`events_root` in the receipt leaf, docs/DECISIONS.md W3-1),
+so the node keeps events out of memory: one file per block that emitted any
+(`events/<block id>.evt`, `bbc_node::events`), written when the block connects. Every
+read re-derives all receipt leaves of the block from the tx index plus the file and
+requires the header's `receipts_root`; a block without a file must have had no events.
+`bbc_getReceipt` returns `events` (with `index`) and `events_available`; `bbc_getLogs`
+(`GET /v1/logs`) scans at most 1000 active blocks per call with optional `contract` /
+`topic` filters, ≤ 256 logs per page and a cursor. A missing or tampered file fails the
+call (`UNAVAILABLE`) instead of returning partial results.
+
+## MCP (wave 3)
+
+`mcp_bind` serves the `bbc-mcp` tools over this node's state at `POST /mcp`. It is off by
+default and the bind must be loopback (checked by config validation and again by the
+transport). Read tools mirror the RPC read methods. The only write tool relays an
+already-signed transaction, and it is offered only when both `mcp_allow_writes` and
+`rpc_allow_writes` are set. There are no signing, key, wallet or admin tools.
+
+**Never put a reverse proxy in front of `/mcp`** (review W3-H, same reason as N3 under "RPC rate limits"):
+MCP trusts that its callers are local. A same-host proxy that rewrites `Host` to
+`localhost` would expose every MCP tool to the proxy's clients.
+
+`bbc_getLogs` scans at most 64 MiB of events files or 100 ms per call (plus one block)
+and returns `next_cursor` to resume. The chain lock is held only while it copies block ids
+and receipts (review W3-A).
+
 ## Deferred (not in this change)
 
 * Prometheus metrics; a multi-process devnet script (the in-process test covers the
@@ -436,5 +467,5 @@ side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
   reconnect churn.
 * Side-branch *bodies* stay on disk after their headers are evicted (bounded by what
   passed the PoW gate; pruning comes with the JMT store).
-* Contract calls in the node RPC backend (returns Unavailable) and holdings.
+* Native modules emit no events yet; channel WASM re-execution (DECISIONS W3-5, W3-7).
 * The testnet `min_chain_work` and checkpoint values (set at release).

@@ -2,6 +2,7 @@ pub mod adversarial;
 pub mod api;
 pub mod basic;
 pub mod contracts;
+pub mod native;
 pub mod network;
 pub mod tx;
 

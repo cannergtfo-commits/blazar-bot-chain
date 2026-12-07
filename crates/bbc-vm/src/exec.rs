@@ -918,9 +918,15 @@ impl WasmiVm {
         let Ok(entry) = core::str::from_utf8(entry) else {
             return Ok((status::INVALID, Vec::new()));
         };
+        // 63/64 rule (wave 3, docs/DECISIONS.md W3-3): a callee never gets the caller's
+        // last 1/64 of remaining gas, so the caller can always observe and handle a
+        // failed sub-call, and nested calls shrink geometrically. `gas <= 0` asks for the
+        // maximum forwardable amount.
+        let remaining = gas.remaining();
+        let forwardable = remaining.saturating_sub(remaining / 64);
         let allowance = match u64::try_from(requested_gas) {
-            Ok(g) if g > 0 => g.min(gas.remaining()),
-            _ => gas.remaining(),
+            Ok(g) if g > 0 => g.min(forwardable),
+            _ => forwardable,
         };
         let mut sub = GasMeter::new(allowance);
         let events_before = run.events;

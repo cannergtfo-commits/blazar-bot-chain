@@ -337,7 +337,13 @@ fn native_modules_one_to_four_fail_closed() {
             },
             true,
         );
-        assert_eq!(apply_tx(&mut s, &env(), &t), Err(TxError::Unsupported));
+        let want = if module == 99 {
+            TxError::Unsupported
+        } else {
+            // Implemented in wave 3: an unknown method is a stateless, invalid tx.
+            TxError::Native(native::NativeError::UnknownMethod)
+        };
+        assert_eq!(apply_tx(&mut s, &env(), &t), Err(want));
     }
 }
 
@@ -1121,6 +1127,49 @@ fn receipts_root_commits_to_receipts() {
 }
 
 #[test]
+fn receipt_leaf_commits_every_event_byte() {
+    let ev = |c: u8, t: u8, d: &[u8]| Event {
+        contract: Address([c; 32]),
+        topic: Hash32([t; 32]),
+        data: d.to_vec(),
+    };
+    let base = Receipt {
+        txid: Hash32([1; 32]),
+        status: TxStatus::Success,
+        gas_used: 1,
+        base_fee: 0,
+        base_fee_to_miner_pool: 0,
+        base_fee_to_vault: 0,
+        tip: 0,
+        storage_deposit_charged: 0,
+        storage_deposit_refunded: 0,
+        contract_address: None,
+        events: vec![ev(1, 2, b"ab"), ev(3, 4, b"")],
+    };
+    let leaf = block::receipt_leaf(&base);
+    let variants = [
+        vec![ev(1, 2, b"ac"), ev(3, 4, b"")], // data byte
+        vec![ev(1, 2, b"ab"), ev(3, 5, b"")], // topic
+        vec![ev(9, 2, b"ab"), ev(3, 4, b"")], // contract
+        vec![ev(3, 4, b""), ev(1, 2, b"ab")], // order
+        vec![ev(1, 2, b"a"), ev(3, 4, b"b")], // data boundary
+        vec![ev(1, 2, b"ab")],                // dropped event
+    ];
+    for v in variants {
+        let mut r = base.clone();
+        r.events = v;
+        assert_ne!(block::receipt_leaf(&r), leaf);
+    }
+    assert_eq!(
+        block::events_root(&base.events),
+        bbc_crypto::hash::merkle_root(&[
+            block::event_leaf(&base.events[0]),
+            block::event_leaf(&base.events[1])
+        ])
+    );
+}
+
+#[test]
 fn tx_gas_limit_must_fit_the_remaining_block_gas() {
     let p = params();
     let a = user(1);
@@ -1632,6 +1681,693 @@ fn storage_deposit_needed_reports_uncapped_charge_without_mutating() {
         crate::storage_deposit_needed(&mut s, &env(), &bad),
         Err(TxError::BadNonce { .. })
     ));
+}
+
+// ------------------------------------------------------------------ native modules (wave 3)
+
+const GAME: &[u8] = include_bytes!("../../bbc-vm/tests/fixtures/game.wasm");
+
+fn native_tx(
+    u: &User,
+    nonce: u64,
+    module: u32,
+    method: u32,
+    args: Vec<u8>,
+    with_pk: bool,
+) -> SignedTx {
+    tx(
+        u,
+        nonce,
+        Action::Native {
+            module,
+            method,
+            args,
+        },
+        with_pk,
+    )
+}
+
+#[test]
+fn native_token_transactions_success_failure_and_invalid() {
+    let a = user(1);
+    let mut s = funded(&[&a]);
+    let total = s.total_native().unwrap();
+    let mut args = vec![4; 32];
+    args.push(0);
+    args.extend(1_000u128.to_le_bytes());
+    args.extend(1_000u128.to_le_bytes());
+    args.push(0);
+    args.extend(0u64.to_le_bytes());
+    args.extend(0u128.to_le_bytes());
+    args.extend([3, b'B', b'o', b't']);
+    args.extend([3, b'B', b'O', b'T']);
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 0, modules::TOKENS, 1, args.clone(), true),
+    )
+    .unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
+    assert!(r.storage_deposit_charged > 0);
+    let id = native::tokens::token_id(&a.addr, &[4; 32]);
+    assert_eq!(native::tokens::balance(&s, &id, &a.addr).unwrap(), 1_000);
+    // Same salt again: state-dependent ⇒ included, failed, fee paid, nonce advanced.
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 1, modules::TOKENS, 1, args, false),
+    )
+    .unwrap();
+    assert!(
+        matches!(&r.status, TxStatus::Failed(ExecFailure::Failed(m)) if m.contains("already exists")),
+        "{r:?}"
+    );
+    assert_eq!(s.account(&a.addr).nonce, 2);
+    // Malformed args ⇒ invalid, nothing changes.
+    let root = s.state_root();
+    assert_eq!(
+        apply_tx(
+            &mut s,
+            &env(),
+            &native_tx(&a, 2, modules::TOKENS, 4, vec![1, 2, 3], false)
+        ),
+        Err(TxError::Native(native::NativeError::BadArgs))
+    );
+    assert_eq!(s.state_root(), root);
+    // Only the tips left the state (they go to the coinbase); deposits stay counted.
+    assert!(s.total_native().unwrap() <= total);
+}
+
+#[test]
+fn native_storage_deposit_above_signed_cap_fails_the_tx() {
+    let a = user(1);
+    let mut s = funded(&[&a]);
+    let mut args = Vec::new();
+    args.push(4u8);
+    args.extend(b"name");
+    args.extend([0x11; 32]);
+    args.extend(0u16.to_le_bytes());
+    let mut b = body(
+        a.addr,
+        0,
+        Action::Native {
+            module: modules::AGENTS,
+            method: 1,
+            args,
+        },
+        300_000,
+    );
+    b.max_storage_deposit = 1;
+    let r = apply_tx(&mut s, &env(), &signed(&a, b, true)).unwrap();
+    assert_eq!(r.status, TxStatus::Failed(ExecFailure::StorageDepositLimit));
+    assert!(native::agents::load(&s, &a.addr).unwrap().is_none());
+}
+
+#[test]
+fn game_kill_mints_trophy_through_native_nft_module() {
+    // e2e C3: the defeating attack now mints the trophy instead of reverting.
+    let (a, b) = (user(1), user(2));
+    let mut s = funded(&[&a, &b]);
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &deploy_tx(&a, 0, GAME.to_vec(), vec![], true),
+    )
+    .unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
+    let game = r.contract_address.unwrap();
+    let r = apply_tx(&mut s, &env(), &call_tx(&a, 1, game, 0, "join", vec![])).unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
+    let jb = big_tx(
+        &b,
+        0,
+        Action::CallContract {
+            contract: game,
+            value: Amount::ZERO,
+            entry: b"join".to_vec(),
+            args: vec![],
+        },
+        true,
+    );
+    assert_eq!(
+        apply_tx(&mut s, &env(), &jb).unwrap().status,
+        TxStatus::Success
+    );
+    for (i, want_event) in [false, false, false, true].into_iter().enumerate() {
+        let r = apply_tx(
+            &mut s,
+            &env(),
+            &call_tx(&a, 2 + i as u64, game, 0, "attack", b.addr.0.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(r.status, TxStatus::Success, "attack {i}: {r:?}");
+        assert_eq!(!r.events.is_empty(), want_event);
+    }
+    let coll = native::nfts::collection_id(&game, &[0; 32]);
+    let c = native::nfts::load_collection(&s, &coll).unwrap();
+    assert_eq!(c.creator, game);
+    let h = s
+        .storage(
+            &native::module_address(modules::NFTS),
+            &native::nfts::holding_key(&a.addr, &coll, 1),
+        )
+        .unwrap();
+    assert_eq!(native::nfts::Holding::decode(&h).unwrap().amount, 1);
+    // A dead target cannot be attacked again (no second trophy).
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &call_tx(&a, 6, game, 0, "attack", b.addr.0.to_vec()),
+    )
+    .unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)));
+    assert!(
+        s.storage(
+            &native::module_address(modules::NFTS),
+            &native::nfts::holding_key(&a.addr, &coll, 2),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn contracts_cannot_reach_the_vault_or_unknown_modules() {
+    use bbc_vm::HostApi;
+    let a = user(1);
+    let mut s = funded(&[&a]);
+    let mut j = Journaled::new(&mut s);
+    let mut h = host::StateHost::new(&mut j, a.addr, deposit::DepositMeter::new(u128::MAX), env());
+    let mut g = GasMeter::new(1_000_000);
+    for m in [0, modules::VAULT, 6, 99] {
+        assert_eq!(
+            h.native_call(&mut g, &Address([5; 32]), m, 0, &[]),
+            Err(VmError::NativeFailed)
+        );
+    }
+}
+
+// ------------------------------------------------------------------ session keys (wave 3)
+
+fn scope_recipient(a: &Address) -> Vec<u8> {
+    let mut v = vec![3];
+    v.extend(a.0);
+    v
+}
+fn scope_module(m: u32, f: u32) -> Vec<u8> {
+    let mut v = vec![2];
+    v.extend(m.to_le_bytes());
+    v.extend(f.to_le_bytes());
+    v
+}
+
+fn grant_args(
+    salt: u8,
+    pk: &[u8],
+    expires_at: u64,
+    uses: u32,
+    period: u64,
+    cap: u128,
+    scopes: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut v = vec![salt; 32];
+    v.push(1);
+    v.extend(u16::try_from(pk.len()).unwrap().to_le_bytes());
+    v.extend(pk);
+    v.extend(expires_at.to_le_bytes());
+    v.extend(uses.to_le_bytes());
+    v.extend(period.to_le_bytes());
+    v.extend(cap.to_le_bytes());
+    v.push(u8::try_from(scopes.len()).unwrap());
+    for s in scopes {
+        v.extend(s);
+    }
+    v
+}
+
+fn session_tx(
+    owner: &User,
+    key: &MlDsa65Keypair,
+    nonce: u64,
+    sid: &[u8; 32],
+    inner: &Action,
+    ctx: &[u8],
+) -> SignedTx {
+    let mut args = sid.to_vec();
+    args.extend(inner.to_canonical_bytes());
+    let body = body(
+        owner.addr,
+        nonce,
+        Action::Native {
+            module: modules::AUTH,
+            method: session::methods::EXECUTE,
+            args,
+        },
+        300_000,
+    );
+    let sig = key
+        .sign_deterministic(body.signing_message(&env().genesis_id).as_bytes(), ctx)
+        .unwrap();
+    SignedTx {
+        body,
+        witness: Witness {
+            scheme: 1,
+            public_key: None,
+            signature: sig,
+        },
+    }
+}
+
+/// Worst-case spend of one 300k-gas session tx at the fixture prices.
+const SESSION_TX_SPEND: u128 = 300_000 * 150 + 10u128.pow(21);
+
+fn granted(
+    cap: u128,
+    uses: u32,
+    scopes: &[Vec<u8>],
+) -> (User, MlDsa65Keypair, MemoryState, [u8; 32]) {
+    let a = user(1);
+    let key = MlDsa65Keypair::from_seed(&[0x5e; 32]);
+    let mut s = funded(&[&a]);
+    let g = grant_args(1, &key.public_key(), 100, uses, 50, cap, scopes);
+    let r = apply_tx(&mut s, &env(), &native_tx(&a, 0, modules::AUTH, 1, g, true)).unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
+    (a, key, s, session::session_id(&user(1).addr, &[1; 32]))
+}
+
+#[test]
+fn session_key_spends_within_scope_and_shares_the_nonce() {
+    let bob = Address([0xb0; 32]);
+    let (a, key, mut s, sid) = granted(10 * SESSION_TX_SPEND, 5, &[scope_recipient(&bob)]);
+    let t = session_tx(&a, &key, 1, &sid, &transfer(bob, 7), contexts::SESSION_TX);
+    let r = apply_tx(&mut s, &env(), &t).unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
+    assert_eq!(bal(&s, &bob), 7);
+    assert_eq!(s.account(&a.addr).nonce, 2);
+    let rec = session::load(&s, &a.addr, &sid).unwrap().unwrap();
+    assert_eq!(rec.uses_left, 4);
+    assert_eq!(rec.spent, 7 + SESSION_TX_SPEND);
+    // Replay: the shared nonce has moved on.
+    assert!(matches!(
+        apply_tx(&mut s, &env(), &t),
+        Err(TxError::BadNonce { .. })
+    ));
+}
+
+#[test]
+fn session_key_cannot_escape_its_scope_or_signing_domain() {
+    let bob = Address([0xb0; 32]);
+    let (a, key, mut s, sid) = granted(10 * SESSION_TX_SPEND, 5, &[scope_recipient(&bob)]);
+    let root = s.state_root();
+    let err = |s: &mut MemoryState, t: &SignedTx| apply_tx(s, &env(), t).unwrap_err();
+    // Another recipient.
+    let t = session_tx(
+        &a,
+        &key,
+        1,
+        &sid,
+        &transfer(Address([0xcc; 32]), 1),
+        contexts::SESSION_TX,
+    );
+    assert_eq!(
+        err(&mut s, &t),
+        TxError::Session(session::SessionError::OutOfScope)
+    );
+    // Signed with the account-tx context: refused (domain separation).
+    let t = session_tx(&a, &key, 1, &sid, &transfer(bob, 1), contexts::TX);
+    assert_eq!(
+        err(&mut s, &t),
+        TxError::Session(session::SessionError::BadSignature)
+    );
+    // The account key cannot sign a session EXECUTE either (wrong key for the record).
+    let t = session_tx(&a, &a.kp, 1, &sid, &transfer(bob, 1), contexts::SESSION_TX);
+    assert_eq!(
+        err(&mut s, &t),
+        TxError::Session(session::SessionError::BadSignature)
+    );
+    // A session signature never authorizes a normal tx.
+    let mut plain = tx(&a, 1, transfer(bob, 1), false);
+    plain.witness.signature = key
+        .sign_deterministic(
+            plain.body.signing_message(&env().genesis_id).as_bytes(),
+            contexts::SESSION_TX,
+        )
+        .unwrap();
+    assert!(matches!(err(&mut s, &plain), TxError::Auth(_)));
+    // Never in scope, whatever the allowlist: rotate, deploy, vault, auth, nested, BBC-moving
+    // native methods.
+    let never = [
+        rotate(&MlDsa65Keypair::from_seed(&[9; 32]), vec![1]),
+        Action::DeployContract {
+            code: vec![0],
+            init_args: vec![],
+            salt: [0; 32],
+        },
+        Action::Native {
+            module: modules::VAULT,
+            method: 3,
+            args: vec![],
+        },
+        Action::Native {
+            module: modules::AUTH,
+            method: session::methods::REVOKE,
+            args: sid.to_vec(),
+        },
+        Action::Native {
+            module: modules::CHANNELS,
+            method: native::channels::methods::JOIN,
+            args: vec![0; 32],
+        },
+    ];
+    for inner in never {
+        let t = session_tx(&a, &key, 1, &sid, &inner, contexts::SESSION_TX);
+        assert_eq!(
+            err(&mut s, &t),
+            TxError::Session(session::SessionError::OutOfScope),
+            "{inner:?}"
+        );
+    }
+    assert_eq!(s.state_root(), root, "rejected session txs leave no trace");
+    // Nor can such scopes be granted.
+    for bad in [
+        scope_module(modules::CHANNELS, 1),
+        scope_module(modules::VAULT, 0),
+        scope_module(modules::AUTH, 1),
+    ] {
+        let g = grant_args(2, &key.public_key(), 100, 1, 50, 1, &[bad]);
+        assert_eq!(
+            apply_tx(
+                &mut s,
+                &env(),
+                &native_tx(&a, 1, modules::AUTH, 1, g, false)
+            ),
+            Err(TxError::Session(session::SessionError::BadArgs))
+        );
+    }
+}
+
+#[test]
+fn session_key_caps_uses_expiry_and_revocation() {
+    let bob = Address([0xb0; 32]);
+    // Cap fits exactly one tx per 50-block period.
+    let (a, key, mut s, sid) = granted(SESSION_TX_SPEND + 10, 3, &[scope_recipient(&bob)]);
+    let send = |s: &mut MemoryState, n: u64, h: u64, v: u128| {
+        let mut e = env();
+        e.height = h;
+        apply_tx(
+            s,
+            &e,
+            &session_tx(&a, &key, n, &sid, &transfer(bob, v), contexts::SESSION_TX),
+        )
+    };
+    assert_eq!(send(&mut s, 1, 10, 10).unwrap().status, TxStatus::Success);
+    assert_eq!(
+        send(&mut s, 2, 10, 1),
+        Err(TxError::Session(session::SessionError::CapExceeded))
+    );
+    // Next period (height 50..99): the cap resets.
+    assert_eq!(send(&mut s, 2, 50, 10).unwrap().status, TxStatus::Success);
+    assert_eq!(
+        send(&mut s, 3, 101, 1),
+        Err(TxError::Session(session::SessionError::Expired))
+    );
+    assert_eq!(
+        send(&mut s, 3, 99, 10).unwrap_err(),
+        TxError::Session(session::SessionError::CapExceeded)
+    );
+    // Uses: one left; spend it in a fresh period... the session expires at 100, so the
+    // count is checked with a dedicated, uncapped session below.
+    let (a2, key2, mut s2, sid2) = granted(u128::MAX, 1, &[scope_recipient(&bob)]);
+    let t = session_tx(
+        &a2,
+        &key2,
+        1,
+        &sid2,
+        &transfer(bob, 1),
+        contexts::SESSION_TX,
+    );
+    assert_eq!(
+        apply_tx(&mut s2, &env(), &t).unwrap().status,
+        TxStatus::Success
+    );
+    let t = session_tx(
+        &a2,
+        &key2,
+        2,
+        &sid2,
+        &transfer(bob, 1),
+        contexts::SESSION_TX,
+    );
+    assert_eq!(
+        apply_tx(&mut s2, &env(), &t),
+        Err(TxError::Session(session::SessionError::NoUsesLeft))
+    );
+    // Revocation (account key, one tx) is immediate and refunds the record deposit.
+    let before = bal(&s, &a.addr);
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 3, modules::AUTH, 2, sid.to_vec(), false),
+    )
+    .unwrap();
+    assert_eq!(r.status, TxStatus::Success);
+    assert!(r.storage_deposit_refunded > 0);
+    assert!(bal(&s, &a.addr) + r.base_fee + r.tip > before);
+    assert_eq!(
+        send(&mut s, 4, 50, 1),
+        Err(TxError::Session(session::SessionError::NotFound))
+    );
+}
+
+#[test]
+fn session_failed_inner_action_still_consumes_use_and_spend() {
+    let mut cap = vec![4];
+    cap.extend([7u8; 32]);
+    cap.extend(u128::MAX.to_le_bytes());
+    let (a, key, mut s, sid) = granted(
+        u128::MAX,
+        5,
+        &[
+            scope_module(modules::TOKENS, 4),
+            scope_recipient(&Address([0xb0; 32])),
+            cap,
+        ],
+    );
+    let mut args = [7u8; 32].to_vec(); // unknown token
+    args.extend(Address([0xb0; 32]).0);
+    args.extend(1u128.to_le_bytes());
+    let inner = Action::Native {
+        module: modules::TOKENS,
+        method: 4,
+        args,
+    };
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &session_tx(&a, &key, 1, &sid, &inner, contexts::SESSION_TX),
+    )
+    .unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)), "{r:?}");
+    assert_eq!(
+        session::load(&s, &a.addr, &sid).unwrap().unwrap().uses_left,
+        4
+    );
+}
+
+#[test]
+fn session_grant_rules() {
+    let a = user(1);
+    let mut s = funded(&[&a]);
+    // The account's own key cannot be a session key: included as failed.
+    let g = grant_args(
+        1,
+        &a.kp.public_key(),
+        100,
+        1,
+        50,
+        1,
+        &[scope_recipient(&Address([1; 32]))],
+    );
+    let r = apply_tx(&mut s, &env(), &native_tx(&a, 0, modules::AUTH, 1, g, true)).unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)));
+    // Already expired: failed.
+    let key = MlDsa65Keypair::from_seed(&[0x5e; 32]);
+    let g = grant_args(
+        1,
+        &key.public_key(),
+        9,
+        1,
+        50,
+        1,
+        &[scope_recipient(&Address([1; 32]))],
+    );
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 1, modules::AUTH, 1, g, false),
+    )
+    .unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)));
+    // Malformed: zero uses / zero cap / no scopes / duplicate scope / garbage key.
+    for g in [
+        grant_args(
+            1,
+            &key.public_key(),
+            100,
+            0,
+            50,
+            1,
+            &[scope_recipient(&Address([1; 32]))],
+        ),
+        grant_args(
+            1,
+            &key.public_key(),
+            100,
+            1,
+            50,
+            0,
+            &[scope_recipient(&Address([1; 32]))],
+        ),
+        grant_args(1, &key.public_key(), 100, 1, 50, 1, &[]),
+        grant_args(
+            1,
+            &key.public_key(),
+            100,
+            1,
+            50,
+            1,
+            &[
+                scope_recipient(&Address([1; 32])),
+                scope_recipient(&Address([1; 32])),
+            ],
+        ),
+        grant_args(
+            1,
+            &[1, 2, 3],
+            100,
+            1,
+            50,
+            1,
+            &[scope_recipient(&Address([1; 32]))],
+        ),
+    ] {
+        assert!(matches!(
+            apply_tx(
+                &mut s,
+                &env(),
+                &native_tx(&a, 2, modules::AUTH, 1, g, false)
+            ),
+            Err(TxError::Session(_))
+        ));
+    }
+    // Contracts cannot reach the auth module (see contracts_cannot_reach_the_vault_...).
+}
+
+#[test]
+fn session_nft_counterparties_must_be_allowlisted_and_revoked_ids_stay_dead() {
+    use native::nfts::methods as nm;
+    let bob = Address([0xb0; 32]);
+    let (a, key, mut s, sid) = granted(
+        u128::MAX,
+        10,
+        &[
+            scope_module(modules::NFTS, nm::TRANSFER),
+            scope_module(modules::NFTS, nm::OFFER),
+            scope_recipient(&bob),
+        ],
+    );
+    let xfer = |to: Address| {
+        let mut v = [3u8; 32].to_vec();
+        v.extend(1u64.to_le_bytes());
+        v.extend(to.0);
+        v.extend(1u128.to_le_bytes());
+        Action::Native {
+            module: modules::NFTS,
+            method: nm::TRANSFER,
+            args: v,
+        }
+    };
+    let root = s.state_root();
+    let t = session_tx(
+        &a,
+        &key,
+        1,
+        &sid,
+        &xfer(Address([0xcc; 32])),
+        contexts::SESSION_TX,
+    );
+    assert_eq!(
+        apply_tx(&mut s, &env(), &t),
+        Err(TxError::Session(session::SessionError::OutOfScope))
+    );
+    // An open offer (taker 0 = anyone) is never allowlisted.
+    let mut offer = [1u8; 32].to_vec();
+    offer.push(2);
+    offer.extend([3u8; 32]);
+    offer.extend(1u64.to_le_bytes());
+    offer.extend(1u128.to_le_bytes());
+    offer.push(3);
+    offer.extend(5u128.to_le_bytes());
+    offer.extend([0u8; 32]);
+    offer.extend(100u64.to_le_bytes());
+    let open = Action::Native {
+        module: modules::NFTS,
+        method: nm::OFFER,
+        args: offer,
+    };
+    let Action::Native { args, .. } = &open else {
+        unreachable!()
+    };
+    native::Op::parse(modules::NFTS, nm::OFFER, args).unwrap();
+    let t = session_tx(&a, &key, 1, &sid, &open, contexts::SESSION_TX);
+    assert_eq!(
+        apply_tx(&mut s, &env(), &t),
+        Err(TxError::Session(session::SessionError::OutOfScope))
+    );
+    assert_eq!(s.state_root(), root);
+    // To BOB: in scope (fails as a state-dependent native error: no such item).
+    let t = session_tx(&a, &key, 1, &sid, &xfer(bob), contexts::SESSION_TX);
+    assert!(matches!(
+        apply_tx(&mut s, &env(), &t).unwrap().status,
+        TxStatus::Failed(_)
+    ));
+    // Revoke, then re-grant with the same salt: the id is tombstoned.
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 2, modules::AUTH, 2, sid.to_vec(), false),
+    )
+    .unwrap();
+    assert_eq!(r.status, TxStatus::Success);
+    assert!(session::is_revoked(&s, &a.addr, &sid));
+    let g = grant_args(
+        1,
+        &key.public_key(),
+        100,
+        5,
+        50,
+        1,
+        &[scope_recipient(&bob)],
+    );
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 3, modules::AUTH, 1, g, false),
+    )
+    .unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)), "{r:?}");
+    let t = session_tx(&a, &key, 4, &sid, &transfer(bob, 1), contexts::SESSION_TX);
+    assert_eq!(
+        apply_tx(&mut s, &env(), &t),
+        Err(TxError::Session(session::SessionError::NotFound))
+    );
+    // Revoking twice: not found (failed, included).
+    let r = apply_tx(
+        &mut s,
+        &env(),
+        &native_tx(&a, 4, modules::AUTH, 2, sid.to_vec(), false),
+    )
+    .unwrap();
+    assert!(matches!(r.status, TxStatus::Failed(_)));
 }
 
 // ------------------------------------------------------------------ coinbase maturity

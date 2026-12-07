@@ -25,10 +25,14 @@ impl St {
 pub enum Outcome {
     Pass(String),
     Fail(String),
+    /// A feature the check needs is missing (none at the moment).
+    #[allow(dead_code)]
     NotImpl(String),
     Skip(String),
 }
 
+/// `NotImpl` stays available for checks whose feature is still missing.
+#[allow(unused_imports)]
 pub use Outcome::{Fail, NotImpl, Pass, Skip};
 
 impl From<Result<String, String>> for Outcome {

@@ -223,3 +223,23 @@ path = "fuzz_targets/log_category.rs"
 test = false
 doc = false
 bench = false
+
+# Added by wave3-features.
+[[bin]]
+name = "events_file"
+path = "fuzz_targets/events_file.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "native_ops"
+path = "fuzz_targets/native_ops.rs"
+test = false
+doc = false
+
+# Security review 03e28a6 (security/wave3).
+[[bin]]
+name = "session_args"
+path = "fuzz_targets/session_args.rs"
+test = false
+doc = false

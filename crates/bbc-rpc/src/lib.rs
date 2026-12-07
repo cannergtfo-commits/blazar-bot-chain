@@ -141,6 +141,46 @@ pub const METHODS: &[Method] = &[
         cost: 1,
     },
     Method {
+        name: "bbc_getLogs",
+        rest: "GET /v1/logs",
+        kind: Kind::Read,
+        summary: "Contract event logs in a block range (at most 1000 blocks), optionally filtered by contract and topic; paginated (at most 256 per page). Data is untrusted chain data.",
+        params: &[
+            p(
+                "from_height",
+                T::U64,
+                true,
+                "First block height (inclusive).",
+            ),
+            p(
+                "to_height",
+                T::U64,
+                false,
+                "Last block height (inclusive; default from_height + 99, at most from_height + 999).",
+            ),
+            p(
+                "contract",
+                T::Address,
+                false,
+                "Only events emitted by this contract.",
+            ),
+            p(
+                "topic",
+                T::Hash,
+                false,
+                "Only events with this topic (32 bytes hex).",
+            ),
+            p(
+                "cursor",
+                T::Str,
+                false,
+                "next_cursor of the previous page (same range and filters).",
+            ),
+            p("limit", T::U64, false, "Page size, 1..=256 (default 100)."),
+        ],
+        cost: 10,
+    },
+    Method {
         name: "bbc_getAccount",
         rest: "GET /v1/accounts/{address}",
         kind: Kind::Read,

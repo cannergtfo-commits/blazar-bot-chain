@@ -237,6 +237,30 @@ fn tx_error_is_permanent(e: &TxError) -> bool {
     )
 }
 
+/// Authenticate a block's events file against its header: decode `raw` (absent = no
+/// events), attach each transaction's events to its stored receipt and recompute the
+/// receipts root. Pure (no chain state), so callers can run it without the chain lock.
+pub fn verify_block_events(
+    b: &bbc_types::Block,
+    receipts: Vec<bbc_runtime::Receipt>,
+    raw: Option<&[u8]>,
+) -> Option<Vec<Vec<bbc_runtime::Event>>> {
+    let mut per_tx = match raw {
+        Some(raw) => crate::events::decode(raw)?,
+        None => vec![Vec::new(); b.txs.len()],
+    };
+    if per_tx.len() != b.txs.len() || receipts.len() != b.txs.len() {
+        return None;
+    }
+    let mut leaves = Vec::with_capacity(b.txs.len());
+    for (mut r, evs) in receipts.into_iter().zip(per_tx.iter_mut()) {
+        r.events = core::mem::take(evs);
+        leaves.push(bbc_runtime::block::receipt_leaf(&r));
+        *evs = r.events;
+    }
+    (bbc_crypto::hash::merkle_root(&leaves) == b.header.receipts_root).then_some(per_tx)
+}
+
 impl ChainManager {
     /// New chain at genesis (allocations regtest-only, enforced by config).
     #[allow(clippy::too_many_arguments)]
@@ -331,6 +355,40 @@ impl ChainManager {
     pub fn tx(&self, txid: &Hash32) -> Option<&TxLoc> {
         self.txs.get(txid)
     }
+    /// Contract events of the **active** block `id`, per transaction in block order.
+    ///
+    /// Authenticated, never trusted from disk: each receipt leaf is recomputed from the
+    /// transaction index plus the stored events and the Merkle root must equal the
+    /// header's `receipts_root` (consensus data). `None` if the block is not on the active
+    /// chain or its events are missing, corrupt or do not match.
+    pub fn block_events(&self, id: &Hash32) -> Option<Vec<Vec<bbc_runtime::Event>>> {
+        let b = self.store.get_block(id)?;
+        let txids: Vec<Hash32> = b.txs.iter().map(|t| t.body.txid()).collect();
+        let receipts = self.block_receipts(id, b.header.height, &txids)?;
+        verify_block_events(&b, receipts, self.store.get_events(id).as_deref())
+    }
+
+    /// The stored receipts (without events) of the active block `id` at `height`, in the
+    /// order of `txids`. `None` if the block is not active or the index disagrees. Cheap
+    /// (in-memory); used to authenticate events outside the chain lock.
+    pub fn block_receipts(
+        &self,
+        id: &Hash32,
+        height: u64,
+        txids: &[Hash32],
+    ) -> Option<Vec<bbc_runtime::Receipt>> {
+        if self.active_at(height) != Some(*id) {
+            return None;
+        }
+        txids
+            .iter()
+            .map(|txid| {
+                let loc = self.txs.get(txid)?;
+                (loc.block == *id).then(|| loc.receipt.to_receipt(*txid))
+            })
+            .collect()
+    }
+
     /// Best header tip height.
     pub fn header_tip_height(&self) -> u64 {
         self.index.best_tip().map(|t| t.height).unwrap_or(0)
@@ -688,9 +746,20 @@ impl ChainManager {
         self.snapshots.retain(|h, _| *h <= height);
     }
 
-    fn after_connect(&mut self, b: &Block, receipts: Vec<Receipt>) {
+    fn after_connect(&mut self, b: &Block, mut receipts: Vec<Receipt>) {
         let id = b.id();
         let h = b.header.height;
+        // Contract events go to a per-block file (not the in-memory index); blocks
+        // without any event need no file (the reader verifies "all empty" instead).
+        let per_tx: Vec<Vec<bbc_runtime::Event>> = receipts
+            .iter_mut()
+            .map(|r| core::mem::take(&mut r.events))
+            .collect();
+        if per_tx.iter().any(|e| !e.is_empty())
+            && let Err(e) = self.store.put_events(&id, &crate::events::encode(&per_tx))
+        {
+            tracing::warn!(height = h, error = %e, "could not store block events");
+        }
         for (i, (t, r)) in b.txs.iter().zip(receipts).enumerate() {
             let txid = t.body.txid();
             self.mempool.remove(&txid);
@@ -1034,11 +1103,30 @@ impl ChainManager {
         Ok(ins.wtxid)
     }
 
-    /// Dry-run `tx` on the active state (never mutates).
-    pub fn simulate(&mut self, tx: &SignedTx) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+    /// Read-only contract call (`bbc_call`) against the active tip in the next block's
+    /// environment; every write is rolled back. Caller is the zero address.
+    pub fn view_call(
+        &mut self,
+        contract: &Address,
+        entry: &str,
+        args: &[u8],
+        gas_limit: u64,
+    ) -> Result<bbc_runtime::ViewOutcome, TxError> {
+        let env = self.sim_env();
+        bbc_runtime::view_call(
+            &mut self.state,
+            &env,
+            &Address([0; 32]),
+            contract,
+            entry,
+            args,
+            gas_limit,
+        )
+    }
+
+    fn sim_env(&self) -> BlockEnv {
         let ts = self.tip_header().timestamp.saturating_add(1);
-        let env = self
-            .next_env(ts, Address([0; 32]))
+        self.next_env(ts, Address([0; 32]))
             .unwrap_or_else(|| BlockEnv {
                 chain_id: self.params.chain_id,
                 genesis_id: self.genesis_id,
@@ -1048,7 +1136,12 @@ impl ChainManager {
                 miner: Address([0; 32]),
                 vault_warmup_blocks: self.params.vault_warmup_blocks,
                 vault_unbonding_blocks: self.params.vault_unbonding_blocks,
-            });
+            })
+    }
+
+    /// Dry-run `tx` on the active state (never mutates).
+    pub fn simulate(&mut self, tx: &SignedTx) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        let env = self.sim_env();
         let needed = bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0);
         let mut j = Journaled::new(&mut self.state);
         let mark = j.checkpoint();

@@ -213,6 +213,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbc-mcp"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "bbc-rpc",
+ "bbc-types",
+ "serde_json",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "bbc-mempool"
 version = "0.0.1"
 dependencies = [
@@ -248,6 +260,7 @@ version = "0.0.1"
 dependencies = [
  "bbc-consensus",
  "bbc-crypto",
+ "bbc-mcp",
  "bbc-mempool",
  "bbc-p2p",
  "bbc-pow",
@@ -255,6 +268,7 @@ dependencies = [
  "bbc-runtime",
  "bbc-state",
  "bbc-types",
+ "bbc-vm",
  "getrandom 0.4.3",
  "hex",
  "quinn",

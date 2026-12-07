@@ -24,6 +24,8 @@ bbc-runtime.workspace = true
 bbc-mempool.workspace = true
 bbc-p2p.workspace = true
 bbc-rpc.workspace = true
+bbc-vm.workspace = true
+bbc-mcp.workspace = true
 quinn.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -43,6 +45,8 @@ quinn.workspace = true
 tokio.workspace = true
 bbc-rpc.workspace = true
 bbc-pow.workspace = true
+bbc-vm.workspace = true
+bbc-mcp.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 

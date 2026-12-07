@@ -23,6 +23,14 @@ pub fn pool_addr() -> String {
 pub fn vault_addr() -> String {
     bbc_consensus::vault::vault_address().encode(Net::Regtest)
 }
+/// Keyless accounts of the native modules (tokens, items, channels, agents, auth): they
+/// hold the storage deposits of module records and channel escrow.
+pub fn module_addrs() -> Vec<String> {
+    [1u32, 2, 3, 4, 6]
+        .iter()
+        .map(|m| bbc_consensus::miner_pool::native_module_address(*m).encode(Net::Regtest))
+        .collect()
+}
 
 pub fn hash_of(s: &str) -> Result<Hash32, String> {
     let b = hex::decode(s.trim_start_matches("0x")).map_err(|e| format!("hex: {e}"))?;
@@ -105,7 +113,8 @@ pub struct Ctx {
     pub long: bool,
     /// Nodes currently expected to agree on the tip.
     pub active: Vec<usize>,
-    /// Every address that can hold funds (wallets, payouts, contracts); pool + vault added.
+    /// Every address that can hold funds (wallets, payouts, contracts); pool, vault and the
+    /// native module accounts are added.
     pub tracked: BTreeSet<String>,
     pub wallets: Vec<Wallet>,
     /// Blocks the harness mined and fully checked.
@@ -145,11 +154,11 @@ impl Ctx {
         for _ in 0..5 {
             let (h0, id0) = c.tip()?;
             let mut sum: u128 = 0;
-            for a in self
-                .tracked
-                .iter()
-                .chain([pool_addr(), vault_addr()].iter())
-            {
+            let fixed: Vec<String> = [pool_addr(), vault_addr()]
+                .into_iter()
+                .chain(module_addrs())
+                .collect();
+            for a in self.tracked.iter().chain(fixed.iter()) {
                 sum = sum
                     .checked_add(c.holdings_total(a)?)
                     .ok_or("supply overflow")?;

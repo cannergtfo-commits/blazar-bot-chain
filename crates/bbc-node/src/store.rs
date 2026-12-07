@@ -89,6 +89,12 @@ pub trait ChainStore: Send + Sync {
     fn open_snapshot(&self, height: u64, id: &Hash32) -> Option<Box<dyn BufRead + Send>>;
     /// Delete a stored snapshot.
     fn remove_snapshot(&self, height: u64, id: &Hash32) -> Result<(), StoreError>;
+    /// Store the encoded contract events of block `id` ([`crate::events`]). Idempotent:
+    /// a block's events are deterministic, so an existing file is kept.
+    fn put_events(&self, id: &Hash32, bytes: &[u8]) -> Result<(), StoreError>;
+    /// Encoded events of block `id` (size-capped; authenticated by the caller against the
+    /// header's receipts root, see [`crate::events`]).
+    fn get_events(&self, id: &Hash32) -> Option<Vec<u8>>;
 }
 
 /// One header-log record: `u16 len | header bytes | first 8 bytes of
@@ -156,6 +162,7 @@ pub struct MemStore {
     tip: Mutex<Option<Hash32>>,
     headers: Mutex<Vec<u8>>,
     snapshots: Mutex<BTreeMap<(u64, Hash32), Vec<u8>>>,
+    events: Mutex<BTreeMap<Hash32, Vec<u8>>>,
 }
 
 impl MemStore {
@@ -182,6 +189,7 @@ impl ChainStore for MemStore {
     }
     fn remove_block(&self, id: &Hash32) -> Result<(), StoreError> {
         lock(&self.blocks).remove(id);
+        lock(&self.events).remove(id);
         Ok(())
     }
     fn put_tip(&self, id: &Hash32) -> Result<(), StoreError> {
@@ -239,6 +247,23 @@ impl ChainStore for MemStore {
     fn remove_snapshot(&self, height: u64, id: &Hash32) -> Result<(), StoreError> {
         lock(&self.snapshots).remove(&(height, *id));
         Ok(())
+    }
+    fn put_events(&self, id: &Hash32, bytes: &[u8]) -> Result<(), StoreError> {
+        lock(&self.events).insert(*id, bytes.to_vec());
+        Ok(())
+    }
+    fn get_events(&self, id: &Hash32) -> Option<Vec<u8>> {
+        lock(&self.events)
+            .get(id)
+            .filter(|b| b.len() <= crate::events::MAX_FILE_BYTES)
+            .cloned()
+    }
+}
+
+impl MemStore {
+    /// Replace a block's stored events with arbitrary bytes (tests: tampering).
+    pub fn set_raw_events(&self, id: &Hash32, bytes: Vec<u8>) {
+        lock(&self.events).insert(*id, bytes);
     }
 }
 
@@ -333,6 +358,7 @@ impl FileStore {
     pub fn open(dir: &Path) -> Result<FileStore, StoreError> {
         std::fs::create_dir_all(dir.join("blocks")).map_err(io)?;
         std::fs::create_dir_all(dir.join("snapshots")).map_err(io)?;
+        std::fs::create_dir_all(dir.join("events")).map_err(io)?;
         // A crash mid-write leaves `<name>.tmp`; it was never renamed into place.
         if let Ok(rd) = std::fs::read_dir(dir.join("snapshots")) {
             for e in rd.flatten() {
@@ -350,6 +376,11 @@ impl FileStore {
 
     fn block_path(&self, id: &Hash32) -> PathBuf {
         self.dir.join("blocks").join(format!("{}.blk", id.to_hex()))
+    }
+
+    /// Path of block `id`'s events file.
+    pub fn events_path(&self, id: &Hash32) -> PathBuf {
+        self.dir.join("events").join(format!("{}.evt", id.to_hex()))
     }
 
     fn header_log(&self) -> PathBuf {
@@ -401,6 +432,7 @@ impl ChainStore for FileStore {
 
     fn remove_block(&self, id: &Hash32) -> Result<(), StoreError> {
         let _g = lock(&self.write);
+        let _ = std::fs::remove_file(self.events_path(id));
         match std::fs::remove_file(self.block_path(id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -510,6 +542,22 @@ impl ChainStore for FileStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io(e)),
         }
+    }
+
+    fn put_events(&self, id: &Hash32, bytes: &[u8]) -> Result<(), StoreError> {
+        let path = self.events_path(id);
+        let _g = lock(&self.write);
+        // Deterministic per block: keep an existing file unless it is unreadable. A
+        // damaged one is caught by the reader's receipts-root check and rewritten here
+        // the next time the block is connected.
+        if read_capped(&path, crate::events::MAX_FILE_BYTES).as_deref() == Some(bytes) {
+            return Ok(());
+        }
+        atomic_write(&path, bytes)
+    }
+
+    fn get_events(&self, id: &Hash32) -> Option<Vec<u8>> {
+        read_capped(&self.events_path(id), crate::events::MAX_FILE_BYTES)
     }
 }
 

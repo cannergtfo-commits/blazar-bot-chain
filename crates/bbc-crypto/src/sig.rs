@@ -76,6 +76,10 @@ pub mod contexts {
     pub const CHANNEL_STATE: &[u8] = b"BBC/v1/channel-state";
     /// Key-rotation proof of possession (signature by the new key).
     pub const KEY_ROTATION: &[u8] = b"BBC/v1/key-rotation";
+    /// Transactions signed by a delegated **session key** (native auth module 6, wave 3).
+    /// Distinct from [`TX`], so a session signature can never authorize as the account
+    /// key and vice versa.
+    pub const SESSION_TX: &[u8] = b"BBC/v1/session-tx";
 }
 
 /// Verify `sig` over `msg` with public key `pk` under `scheme` and FIPS 204 context `ctx`.

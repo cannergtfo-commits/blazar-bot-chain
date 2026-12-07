@@ -5,7 +5,7 @@
 //! * [`apply_tx`]: authorization, replay protection, fees, and the action: native
 //!   `Transfer`, `RotateKey` (with the new key's proof of possession), contract
 //!   `DeployContract`/`CallContract` on the wasmi VM with storage deposits, and the
-//!   holder-vault native module ([`vault`]). Native modules 1-4 return `Unsupported`.
+//!   holder-vault native module ([`vault`]) and native modules 1-4 ([`native`]).
 //! * [`block::apply_block`]: executes a block's transactions, settles the coinbase through
 //!   `MinerPool::settle` (the only settlement entry point), runs the vault `on_block`
 //!   exactly once, and keeps the miner-pool record equal to the pool account.
@@ -34,6 +34,8 @@ pub mod deposit;
 pub mod genesis;
 pub mod host;
 pub mod maturity;
+pub mod native;
+pub mod session;
 pub mod vault;
 
 use bbc_consensus::fees::{effective_tip, split_base_fee};
@@ -53,17 +55,20 @@ pub use host::Event;
 
 /// Native module ids (consensus-critical).
 pub mod modules {
-    /// Fungible tokens (BBC-20 equivalent, protocol-native). Not implemented yet.
+    /// Fungible tokens ([`crate::native::tokens`]).
     pub const TOKENS: u32 = 1;
-    /// NFTs / multi-tokens (BBC-721 / BBC-1155 equivalent). Not implemented yet.
+    /// NFTs / multi-tokens / game items ([`crate::native::nfts`]).
     pub const NFTS: u32 = 2;
-    /// Game/session payment channels. Not implemented yet.
+    /// Session channels ([`crate::native::channels`]).
     pub const CHANNELS: u32 = 3;
-    /// Agents registry (self-asserted agent profiles; untrusted metadata). Not yet.
+    /// Agents registry ([`crate::native::agents`]; self-asserted, untrusted metadata).
     pub const AGENTS: u32 = 4;
     /// Holder-staking vault ([`crate::vault`]). Transactions only; not callable from
     /// contracts.
     pub const VAULT: u32 = 5;
+    /// Native auth / session keys ([`crate::session`]). Transactions only; not callable
+    /// from contracts.
+    pub const AUTH: u32 = 6;
 }
 
 /// Gas schedule (Phase-1 proposal; tuned by benchmarks on the real backend).
@@ -219,7 +224,7 @@ pub enum TxError {
     /// Arithmetic overflow (should be unreachable with capped supply; fail closed).
     #[error("overflow")]
     Overflow,
-    /// Action not supported yet (native modules 1-4).
+    /// Action not supported (a native module id with no transaction entry point).
     #[error("unsupported action")]
     Unsupported,
     /// Sender, recipient, call target or block miner is a protocol-reserved keyless
@@ -235,6 +240,13 @@ pub enum TxError {
     /// Vault module rejected the operation.
     #[error("vault: {0}")]
     Vault(#[from] vault::VaultError),
+    /// A native module (1-4) rejected the call statelessly (malformed arguments, unknown
+    /// method) or found its records inconsistent (fail closed).
+    #[error("native module: {0}")]
+    Native(native::NativeError),
+    /// A session-key transaction is not authorized (or a GRANT/REVOKE is malformed).
+    #[error("session key: {0}")]
+    Session(session::SessionError),
     /// The state is inconsistent (a protocol invariant failed); fail closed.
     #[error("internal state error")]
     Internal,
@@ -336,7 +348,20 @@ fn apply_tx_inner<S: StateWrite>(
     if is_reserved_address(&body.sender) || is_reserved_address(&env.miner) {
         return Err(TxError::ReservedAddress);
     }
-    match &body.action {
+    // Auth module (session keys): an EXECUTE runs its inner action under the session key.
+    let session_call = match &body.action {
+        Action::Native {
+            module: modules::AUTH,
+            method,
+            args,
+        } => Some(session::parse(*method, args).map_err(TxError::Session)?),
+        _ => None,
+    };
+    let action: &Action = match &session_call {
+        Some(session::Call::Execute(_, inner)) => inner,
+        _ => &body.action,
+    };
+    match action {
         Action::Transfer { to, .. } | Action::CallContract { contract: to, .. }
             if is_reserved_address(to) =>
         {
@@ -348,9 +373,17 @@ fn apply_tx_inner<S: StateWrite>(
         module: modules::VAULT,
         method,
         args,
-    } = &body.action
+    } = action
     {
         vault::check_static(*method, args)?;
+    }
+    if let Action::Native {
+        module: module @ (modules::TOKENS | modules::NFTS | modules::CHANNELS | modules::AGENTS),
+        method,
+        args,
+    } = action
+    {
+        native::Op::parse(*module, *method, args).map_err(TxError::Native)?;
     }
     if body.chain_id != env.chain_id {
         return Err(TxError::WrongChain);
@@ -367,21 +400,34 @@ fn apply_tx_inner<S: StateWrite>(
     }
 
     // --- authorization ---
+    // Session txs: the record is loaded here and checked (signature, expiry, uses, scope,
+    // worst-case spend) once the fee is known, before any write.
+    let mut session_rec = None;
     let scheme = SigScheme::from_id(tx.witness.scheme).map_err(AuthError::from)?;
-    match (&sender.auth_key, &tx.witness.public_key) {
-        (Some((s, pk)), None) => {
-            let stored = SigScheme::from_id(*s).map_err(AuthError::from)?;
-            tx.verify_with_key(env.chain_id, &env.genesis_id, stored, pk)?;
+    if let Some(session::Call::Execute(id, _)) = &session_call {
+        if sender.auth_key.is_none() {
+            return Err(TxError::Session(session::SessionError::BadWitness));
         }
-        (Some(_), Some(_)) => return Err(TxError::KeyMismatch),
-        (None, Some(pk)) => {
-            if Address::from_public_key(scheme, pk) != body.sender {
-                return Err(TxError::KeyMismatch);
+        let rec = session::load(j, &body.sender, id)
+            .map_err(TxError::Session)?
+            .ok_or(TxError::Session(session::SessionError::NotFound))?;
+        session_rec = Some((*id, rec));
+    } else {
+        match (&sender.auth_key, &tx.witness.public_key) {
+            (Some((s, pk)), None) => {
+                let stored = SigScheme::from_id(*s).map_err(AuthError::from)?;
+                tx.verify_with_key(env.chain_id, &env.genesis_id, stored, pk)?;
             }
-            tx.verify_with_key(env.chain_id, &env.genesis_id, scheme, pk)?;
-            sender.auth_key = Some((scheme.id(), pk.clone()));
+            (Some(_), Some(_)) => return Err(TxError::KeyMismatch),
+            (None, Some(pk)) => {
+                if Address::from_public_key(scheme, pk) != body.sender {
+                    return Err(TxError::KeyMismatch);
+                }
+                tx.verify_with_key(env.chain_id, &env.genesis_id, scheme, pk)?;
+                sender.auth_key = Some((scheme.id(), pk.clone()));
+            }
+            (None, None) => return Err(TxError::MissingKey),
         }
-        (None, None) => return Err(TxError::MissingKey),
     }
 
     // --- fees ---
@@ -402,7 +448,7 @@ fn apply_tx_inner<S: StateWrite>(
     let max_fee = u128::from(body.gas_limit)
         .checked_mul(body.max_fee_per_gas)
         .ok_or(TxError::Overflow)?;
-    let value = match &body.action {
+    let value = match action {
         Action::Transfer { amount, .. } | Action::CallContract { value: amount, .. } => *amount,
         _ => Amount::ZERO,
     };
@@ -417,13 +463,32 @@ fn apply_tx_inner<S: StateWrite>(
             spendable_from: maturity::spendable_from(j, &body.sender, sender.balance.0, needed),
         });
     }
+    let session_update = match &session_rec {
+        None => None,
+        Some((id, rec)) => {
+            let spend = needed
+                .checked_add(body.max_storage_deposit)
+                .ok_or(TxError::Overflow)?;
+            let updated = session::authorize(
+                rec,
+                tx,
+                env.chain_id,
+                &env.genesis_id,
+                env.height,
+                action,
+                spend,
+            )
+            .map_err(TxError::Session)?;
+            Some((*id, updated))
+        }
+    };
 
     // --- key rotation (authorized by the current key above + the new key's PoP) ---
     if let Action::RotateKey {
         scheme: new_s,
         public_key,
         pop,
-    } = &body.action
+    } = action
     {
         let (cur_s, cur_pk) = sender.auth_key.clone().ok_or(TxError::MissingKey)?;
         let current = PublicKey::from_wire(cur_s, cur_pk).map_err(AuthError::from)?;
@@ -446,15 +511,45 @@ fn apply_tx_inner<S: StateWrite>(
         .checked_sub(Amount(prepay))
         .ok_or(TxError::InsufficientFunds)?;
     j.set_account(body.sender, sender);
+    // An included session tx consumes its use and spend even if the action fails.
+    if let Some((id, rec)) = &session_update {
+        session::store_same_size(j, &body.sender, id, rec).map_err(|_| TxError::Internal)?;
+    }
 
     // --- execute the action ---
     let exec_limit = body.gas_limit.saturating_sub(intrinsic);
     let mut meter = GasMeter::new(exec_limit);
+    if session_update.is_some() {
+        meter
+            .charge(native::gas::writes(1))
+            .map_err(|_| TxError::GasLimitTooLow)?;
+    }
     let exec_mark = j.checkpoint();
     let mut deposits = deposit::DepositMeter::new(deposit_cap);
     let mut contract_address_out = None;
     let mut events = Vec::new();
-    let status = match &body.action {
+    let status = match action {
+        Action::Native {
+            module: modules::AUTH,
+            ..
+        } => {
+            let call = session_call.as_ref().ok_or(TxError::Internal)?;
+            meter
+                .charge(native::gas::writes(1))
+                .map_err(|_| TxError::GasLimitTooLow)?;
+            match session::exec(j, &mut deposits, &body.sender, env.height, call) {
+                Ok(_) => TxStatus::Success,
+                Err(_) if deposits.exceeded => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(ExecFailure::StorageDepositLimit)
+                }
+                Err(e) if e.is_state_dependent() => {
+                    j.rollback(exec_mark);
+                    TxStatus::Failed(ExecFailure::Failed(format!("native 6: {e}")))
+                }
+                Err(e) => return Err(TxError::Native(e)),
+            }
+        }
         Action::Transfer { to, amount } => {
             debit(j, body.sender, amount.0)?;
             credit(j, *to, amount.0)?;
@@ -466,28 +561,58 @@ fn apply_tx_inner<S: StateWrite>(
             method,
             args,
         } => {
-            if *module != modules::VAULT {
-                return Err(TxError::Unsupported);
-            }
-            meter
-                .charge(gas::VAULT_OP)
-                .map_err(|_| TxError::GasLimitTooLow)?;
-            match vault::call(
-                j,
-                &body.sender,
-                *method,
-                args,
-                env.height,
-                env.vault_warmup_blocks,
-                env.vault_unbonding_blocks,
+            if matches!(
+                *module,
+                modules::TOKENS | modules::NFTS | modules::CHANNELS | modules::AGENTS
             ) {
-                Ok(()) => TxStatus::Success,
-                // L-1: state-dependent failures are included and pay the fee.
-                Err(e) if e.is_state_dependent() => {
-                    j.rollback(exec_mark);
-                    TxStatus::Failed(ExecFailure::Vault(e))
+                let op = native::Op::parse(*module, *method, args).map_err(TxError::Native)?;
+                meter
+                    .charge(op.gas())
+                    .map_err(|_| TxError::GasLimitTooLow)?;
+                let mut ctx = native::Ctx {
+                    state: &mut *j,
+                    deposits: &mut deposits,
+                    payer: body.sender,
+                    caller: body.sender,
+                    env,
+                };
+                let r = op.exec(&mut ctx);
+                match r {
+                    Ok(_) => TxStatus::Success,
+                    Err(_) if deposits.exceeded => {
+                        j.rollback(exec_mark);
+                        TxStatus::Failed(ExecFailure::StorageDepositLimit)
+                    }
+                    Err(e) if e.is_state_dependent() => {
+                        j.rollback(exec_mark);
+                        TxStatus::Failed(ExecFailure::Failed(format!("native {module}: {e}")))
+                    }
+                    Err(e) => return Err(TxError::Native(e)),
                 }
-                Err(e) => return Err(TxError::Vault(e)),
+            } else {
+                if *module != modules::VAULT {
+                    return Err(TxError::Unsupported);
+                }
+                meter
+                    .charge(gas::VAULT_OP)
+                    .map_err(|_| TxError::GasLimitTooLow)?;
+                match vault::call(
+                    j,
+                    &body.sender,
+                    *method,
+                    args,
+                    env.height,
+                    env.vault_warmup_blocks,
+                    env.vault_unbonding_blocks,
+                ) {
+                    Ok(()) => TxStatus::Success,
+                    // L-1: state-dependent failures are included and pay the fee.
+                    Err(e) if e.is_state_dependent() => {
+                        j.rollback(exec_mark);
+                        TxStatus::Failed(ExecFailure::Vault(e))
+                    }
+                    Err(e) => return Err(TxError::Vault(e)),
+                }
             }
         }
         Action::DeployContract {
@@ -547,7 +672,7 @@ fn apply_tx_inner<S: StateWrite>(
                     j.rollback(exec_mark);
                     TxStatus::Failed(ExecFailure::StorageDepositLimit)
                 }
-                Ok(ev) => {
+                Ok((ev, _)) => {
                     events = ev;
                     TxStatus::Success
                 }
@@ -559,11 +684,15 @@ fn apply_tx_inner<S: StateWrite>(
         }
     };
 
-    // Defence in depth: whatever path moved the sender's funds, it may not dip into
-    // immature coinbase outputs (every debit site checks this already).
+    // Defence in depth: whatever path moved funds, no account debited by this tx (the
+    // sender, an offer maker, a contract) may end below its immature coinbase outputs
+    // (every debit site checks this already; review W3M-1).
     let status = if matches!(status, TxStatus::Success)
-        && j.account(&body.sender).balance.0 < maturity::locked_at(j, &body.sender, env.height)
-    {
+        && (j.account(&body.sender).balance.0 < maturity::locked_at(j, &body.sender, env.height)
+            || j.accounts_since(exec_mark).iter().any(|(a, before)| {
+                let now = j.account(a).balance;
+                now < before.balance && now.0 < maturity::locked_at(j, a, env.height)
+            })) {
         j.rollback(exec_mark);
         events = Vec::new();
         contract_address_out = None;
@@ -676,11 +805,66 @@ fn deploy<S: StateWrite>(
             init_args,
             meter,
             deposits,
-        )?;
+        )?
+        .0;
     } else if !init_args.is_empty() {
         return Err(VmError::BadEntry);
     }
     Ok((addr, events))
+}
+
+/// Result of a read-only [`view_call`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewOutcome {
+    /// `Ok(return data)` or the VM error (`VmError::Revert` carries its revert data).
+    pub result: Result<Vec<u8>, VmError>,
+    /// Gas used (all of `gas_limit` on out-of-gas).
+    pub gas_used: u64,
+}
+
+/// Read-only contract call for `bbc_call` (e2e C5): run `entry` of `contract` as
+/// `caller` with no value on the **same code path** as a transaction's contract call,
+/// then roll back every write. **`state` is always left unchanged.**
+///
+/// Writes are allowed but discarded. Storage growth is charged to `caller` like in a
+/// transaction (cap: unlimited), so a view that grows storage from an unfunded caller
+/// fails with insufficient funds; views should not write. Native-module calls behave as
+/// in a transaction and are rolled back too.
+pub fn view_call<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    caller: &Address,
+    contract: &Address,
+    entry: &str,
+    args: &[u8],
+    gas_limit: u64,
+) -> Result<ViewOutcome, TxError> {
+    let mut j = Journaled::new(state);
+    let mark = j.checkpoint();
+    let r = (|| {
+        let code_hash = j.account(contract).code_hash.ok_or(TxError::NoContract)?;
+        let code = j.code(&code_hash).ok_or(TxError::Internal)?;
+        let mut meter = GasMeter::new(gas_limit);
+        let mut deposits = deposit::DepositMeter::new(u128::MAX);
+        let out = call_contract(
+            &mut j,
+            env,
+            caller,
+            contract,
+            Amount::ZERO,
+            &code,
+            entry,
+            args,
+            &mut meter,
+            &mut deposits,
+        );
+        Ok(ViewOutcome {
+            result: out.map(|(_, o)| o),
+            gas_used: meter.used(),
+        })
+    })();
+    j.rollback(mark);
+    r
 }
 
 /// Top-level contract call: move `value` from the caller, then run `entry`.
@@ -696,14 +880,14 @@ fn call_contract<S: StateWrite>(
     args: &[u8],
     meter: &mut GasMeter,
     deposits: &mut deposit::DepositMeter,
-) -> Result<Vec<Event>, VmError> {
+) -> Result<(Vec<Event>, Vec<u8>), VmError> {
     let vm = new_vm()?;
     if value != Amount::ZERO {
         meter.charge(bbc_vm::gas::TRANSFER)?;
         // Reserved source/target are refused here too (T4-3: `CallContract.value`).
         host::move_balance(j, caller, contract, value.0)?;
     }
-    let mut host = host::StateHost::new(j, *caller, *deposits);
+    let mut host = host::StateHost::new(j, *caller, *deposits, env.clone());
     let ctx = CallContext {
         caller: *caller,
         contract: *contract,
@@ -715,8 +899,8 @@ fn call_contract<S: StateWrite>(
     let req = CallRequest { code, entry, args };
     let r = vm.call(&req, &ctx, &mut host, meter, &VmLimits::default());
     *deposits = host.deposits;
-    r?;
-    Ok(host.events)
+    let out = r?;
+    Ok((host.events, out.output))
 }
 
 #[cfg(test)]

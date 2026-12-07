@@ -126,3 +126,34 @@ pub fn transfer(n: &Node, from: &User, nonce: u64, to: Address, amount: u128) ->
         },
     }
 }
+
+/// Sign any action from `from` (generous gas and storage-deposit cap).
+pub fn signed(n: &Node, from: &User, nonce: u64, action: Action) -> SignedTx {
+    let (p, g) = {
+        let c = n.chain.lock().unwrap();
+        (c.params().clone(), c.genesis_id())
+    };
+    let body = TxBody {
+        chain_id: p.chain_id,
+        sender: from.addr,
+        nonce,
+        valid_until: 1_000_000,
+        gas_limit: 5_000_000,
+        max_fee_per_gas: p.min_base_fee * 4 + 2_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        action,
+        max_storage_deposit: 10_000_000_000_000_000_000,
+    };
+    let sig = from
+        .kp
+        .sign_deterministic(body.signing_message(&g).as_bytes(), contexts::TX)
+        .unwrap();
+    SignedTx {
+        body,
+        witness: Witness {
+            scheme: 1,
+            public_key: (nonce == 0).then(|| from.kp.public_key()),
+            signature: sig,
+        },
+    }
+}

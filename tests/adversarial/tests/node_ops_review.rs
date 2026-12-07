@@ -85,7 +85,10 @@ fn bad_pow_sibling(a: &Node, h: u64) -> BlockHeader {
     let mut x = c.index().header(&id).unwrap().clone();
     x.timestamp += 1;
     x.mix_hash = Hash32([0xEE; 32]);
-    assert!(a.verifier.pow().verify(&x).is_err(), "sibling must fail PoW");
+    assert!(
+        a.verifier.pow().verify(&x).is_err(),
+        "sibling must fail PoW"
+    );
     x
 }
 
@@ -95,7 +98,12 @@ fn build(name: &str) -> (PathBuf, u64, Arc<Node>) {
     let a = Node::new(conf(&dir, g, false)).unwrap();
     grow(&a, g, N);
     assert_eq!(a.tip().0, N);
-    let s: Vec<u64> = FileStore::open(&dir).unwrap().snapshots().iter().map(|x| x.0).collect();
+    let s: Vec<u64> = FileStore::open(&dir)
+        .unwrap()
+        .snapshots()
+        .iter()
+        .map(|x| x.0)
+        .collect();
     assert_eq!(s, vec![64, 48]);
     (dir, g, a)
 }
@@ -126,7 +134,10 @@ async fn finding_recovery_pow_skip_is_height_scoped_not_ancestry_scoped() {
         let c = b.chain.lock().unwrap();
         assert_eq!(c.tip_height(), N);
         // GAP: the bad-PoW side header at height 10 is in the header tree.
-        assert!(c.index().contains(&low_id), "side header <= snapshot skipped PoW");
+        assert!(
+            c.index().contains(&low_id),
+            "side header <= snapshot skipped PoW"
+        );
         // Above the snapshot the PoW is checked.
         assert!(!c.index().contains(&high_id));
     }
@@ -174,7 +185,11 @@ async fn finding_snapshot_tx_index_receipt_not_cross_checked() {
     let (dir, g, a) = build("txidx");
     let (blk10, genesis_id, chain_id) = {
         let c = a.chain.lock().unwrap();
-        (c.active_at(10).unwrap(), c.genesis_id(), c.params().chain_id)
+        (
+            c.active_at(10).unwrap(),
+            c.genesis_id(),
+            c.params().chain_id,
+        )
     };
     a.shutdown();
     drop(a);
@@ -207,12 +222,15 @@ async fn finding_snapshot_tx_index_receipt_not_cross_checked() {
         },
     );
     let mut buf = Vec::new();
-    bbc_node::snapshot::write(&mut buf, chain_id, &genesis_id, h, &id, &l.state, &l.txs)
-        .unwrap();
+    bbc_node::snapshot::write(&mut buf, chain_id, &genesis_id, h, &id, &l.state, &l.txs).unwrap();
     std::fs::write(st.snapshot_path(h, &id), &buf).unwrap();
 
     let b = Node::new(conf(&dir, g, false)).unwrap();
-    assert_eq!(b.recovery().unwrap().0.snapshot, Some(64), "tampered snapshot accepted");
+    assert_eq!(
+        b.recovery().unwrap().0.snapshot,
+        Some(64),
+        "tampered snapshot accepted"
+    );
     let be = NodeBackend::new(b.clone());
     // transaction() cross-checks the txid against the block: NotFound.
     assert!(be.transaction(&fake).is_err());
@@ -265,9 +283,15 @@ fn finding_logger_passes_bidi_and_unicode_line_separators() {
     // (with whitespace it is Debug-quoted and escaped).
     let w = "x\u{202E}y";
     let text = capture(Format::Text, || tracing::info!(target: "t", w, "m"));
-    assert!(!text.contains('\u{202E}') && text.contains("\\u{202e}"), "{text:?}");
+    assert!(
+        !text.contains('\u{202E}') && text.contains("\\u{202e}"),
+        "{text:?}"
+    );
     let json = capture(Format::Json, || tracing::info!(target: "t", v, "m"));
-    assert!(!json.contains('\u{202E}') && !json.contains('\u{2028}'), "{json:?}");
+    assert!(
+        !json.contains('\u{202E}') && !json.contains('\u{2028}'),
+        "{json:?}"
+    );
 }
 
 /// Guard: `NodeConfig`'s `Debug` never shows the seed; neither does a range error.
@@ -290,10 +314,13 @@ fn seed_redacted_in_debug_and_validation_errors() {
 #[test]
 fn finding_toml_parse_error_echoes_the_seed_line() {
     let seed = test_seed(0xcd);
-    let e = NodeConfig::from_toml(&format!("node_key_seed = \"{seed}\nlisten = true\n"))
-        .unwrap_err();
+    let e =
+        NodeConfig::from_toml(&format!("node_key_seed = \"{seed}\nlisten = true\n")).unwrap_err();
     let s = format!("{e}");
-    assert!(!format!("{s} {e:?}").contains(&seed[..16]), "parse error echoes the seed");
+    assert!(
+        !format!("{s} {e:?}").contains(&seed[..16]),
+        "parse error echoes the seed"
+    );
     assert!(s.contains("line 1"), "{s}");
 }
 
@@ -334,13 +361,18 @@ async fn finding_loopback_proxy_inherits_loopback_privileges() {
         ..ServerConfig::default()
     };
     let l: SocketAddr = "127.0.0.1:8645".parse().unwrap();
-    let proxy = router(b.clone(), &cfg, l)
-        .layer(MockConnectInfo("127.0.0.1:40123".parse::<SocketAddr>().unwrap()));
+    let proxy = router(b.clone(), &cfg, l).layer(MockConnectInfo(
+        "127.0.0.1:40123".parse::<SocketAddr>().unwrap(),
+    ));
     let r = admin_peers(&proxy, true).await;
-    assert!(r["result"]["peers"].is_array(), "proxied request served: {r}");
+    assert!(
+        r["result"]["peers"].is_array(),
+        "proxied request served: {r}"
+    );
     // Guard: a genuinely remote TCP peer is refused even with spoofed headers.
-    let remote = router(b, &cfg, l)
-        .layer(MockConnectInfo("203.0.113.9:40000".parse::<SocketAddr>().unwrap()));
+    let remote = router(b, &cfg, l).layer(MockConnectInfo(
+        "203.0.113.9:40000".parse::<SocketAddr>().unwrap(),
+    ));
     let r = admin_peers(&remote, true).await;
     assert!(r["result"].is_null() && r["error"].is_object(), "{r}");
 }
@@ -352,8 +384,15 @@ async fn finding_loopback_proxy_inherits_loopback_privileges() {
 #[test]
 fn finding_rate_limited_alone_bans() {
     use bbc_p2p::policy::{BAN_THRESHOLD, Violation, penalty};
-    assert_eq!(penalty(Violation::RateLimited), 0, "RateLimited must not score");
-    assert!(penalty(Violation::InvalidPow) >= BAN_THRESHOLD, "invalid data still bans");
+    assert_eq!(
+        penalty(Violation::RateLimited),
+        0,
+        "RateLimited must not score"
+    );
+    assert!(
+        penalty(Violation::InvalidPow) >= BAN_THRESHOLD,
+        "invalid data still bans"
+    );
     assert!(bbc_node::net::OVERRUN_LIMIT.as_secs() >= 5);
     assert!(bbc_node::net::OVERRUN_COOLDOWN.as_secs() >= 30);
 }
@@ -385,10 +424,19 @@ async fn finding_restart_leaves_one_reorg_base() {
     let b = Node::new(c0).unwrap();
     assert_eq!(b.recovery().unwrap().0.snapshot, Some(64));
     // Persistent snapshot 48 is on disk and is now a reorg base too.
-    assert!(FileStore::open(&dir).unwrap().snapshots().iter().any(|x| x.0 == 48));
+    assert!(
+        FileStore::open(&dir)
+            .unwrap()
+            .snapshots()
+            .iter()
+            .any(|x| x.0 == 48)
+    );
     assert_eq!(b.recovery().unwrap().0.extra_reorg_bases, 1);
     let after = b.chain.lock().unwrap().snapshot_count();
-    assert!(after >= 2, "older on-disk snapshot seeded as a reorg base: {after}");
+    assert!(
+        after >= 2,
+        "older on-disk snapshot seeded as a reorg base: {after}"
+    );
     // Default config does not tie persistent coverage to the reorg cap.
     let l = bbc_node::Limits::default();
     assert!(
