@@ -203,3 +203,159 @@ async fn pending_handshakes_are_bounded_per_ip() {
     let b = run(node(51));
     connect(&b, &a).await;
 }
+
+/// N1 regression (soak run2): an honest peer relaying ~40 blocks/s with DEFAULT limits
+/// (`peer_msgs_per_sec = 200`) is never banned or disconnected, and both nodes converge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fast_block_relay_with_default_limits_bans_nobody() {
+    let a = run(node(52));
+    let b = run(node(53));
+    let c = run(node(54));
+    connect(&a, &b).await;
+    assert!(net::dial(c.node.clone(), &c.ep, a.addr).await);
+    assert!(net::dial(c.node.clone(), &c.ep, b.addr).await);
+    let (x, y, z) = (a.node.clone(), b.node.clone(), c.node.clone());
+    wait_for("mesh", 15, || {
+        peers(&x) == 2 && peers(&y) == 2 && peers(&z) == 2
+    })
+    .await;
+    // ~40 blocks/s for 10 s on A.
+    let start = tokio::time::Instant::now();
+    for i in 0..400u32 {
+        mine(&a.node, 1, 1).await;
+        tokio::time::sleep_until(start + Duration::from_millis(25 * u64::from(i + 1))).await;
+    }
+    let rate = 400.0 / start.elapsed().as_secs_f64();
+    assert!(rate > 30.0, "only {rate:.1} blocks/s");
+    wait_for("convergence", 60, || {
+        x.tip() == y.tip() && x.tip() == z.tip()
+    })
+    .await;
+    for n in [&a.node, &b.node, &c.node] {
+        let s = n.net.lock().unwrap();
+        assert_eq!(s.bans_issued, 0, "honest relay was banned");
+        assert_eq!(s.overrun_disconnects, 0);
+        assert_eq!(s.peers.len(), 2);
+    }
+}
+
+/// N1 regression (soak run2 start): an honest peer relaying a ~1000 blocks/s burst with DEFAULT limits
+/// (`peer_msgs_per_sec = 200`) is never banned or disconnected, and both nodes converge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block_burst_with_default_limits_bans_nobody() {
+    let a = run(node(60));
+    let b = run(node(61));
+    let c = run(node(62));
+    connect(&a, &b).await;
+    assert!(net::dial(c.node.clone(), &c.ep, a.addr).await);
+    assert!(net::dial(c.node.clone(), &c.ep, b.addr).await);
+    let (x, y, z) = (a.node.clone(), b.node.clone(), c.node.clone());
+    wait_for("mesh", 15, || {
+        peers(&x) == 2 && peers(&y) == 2 && peers(&z) == 2
+    })
+    .await;
+    // A GPU-on-regtest start: 500 blocks as fast as A can mine them (~1000/s). Before N1
+    // both peers banned A (RateLimited) within half a second and the chain split.
+    let start = tokio::time::Instant::now();
+    mine(&a.node, 500, 1).await;
+    let rate = 500.0 / start.elapsed().as_secs_f64();
+    assert!(rate > 100.0, "burst only {rate:.1} blocks/s");
+    wait_for("convergence", 60, || {
+        x.tip() == y.tip() && x.tip() == z.tip()
+    })
+    .await;
+    for n in [&a.node, &b.node, &c.node] {
+        let s = n.net.lock().unwrap();
+        assert_eq!(s.bans_issued, 0, "honest relay was banned");
+        assert_eq!(s.overrun_disconnects, 0);
+        assert_eq!(s.peers.len(), 2);
+    }
+}
+
+/// N1: a peer flooding unsolicited messages is throttled (reads paused), then
+/// disconnected after OVERRUN_LIMIT without a ban, and refused while it cools down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sustained_flood_disconnects_without_ban_and_cools_down() {
+    let mut cfg_a = cfg(55);
+    cfg_a.limits.peer_msgs_per_sec = 20.0;
+    let a = run(Node::new(cfg_a).unwrap());
+    let flooder = NodeIdentity::from_seed(&[0x79; 32]);
+    let mut hello = a.node.hello();
+    hello.nonce ^= 0xABCD;
+    hello.best_height = 0;
+    let ep = endpoint("127.0.0.1:0".parse().unwrap(), Duration::from_secs(30)).unwrap();
+    let conn = ep.connect(a.addr, SERVER_NAME).unwrap().await.unwrap();
+    let mut est = handshake(
+        &conn,
+        Role::Dialer,
+        &flooder,
+        &hello,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let x = a.node.clone();
+    wait_for("admitted", 10, || peers(&x) == 1).await;
+    // 80 pings/s against a 20/s budget, until the node hangs up.
+    let t0 = std::time::Instant::now();
+    let mut i = 0u64;
+    while t0.elapsed() < Duration::from_secs(25) && peers(&x) == 1 {
+        let _ =
+            tokio::time::timeout(Duration::from_millis(50), est.send.send(&Message::Ping(i))).await;
+        i += 1;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+    let took = t0.elapsed();
+    wait_for("overrun disconnect", 10, || {
+        x.net.lock().unwrap().overrun_disconnects == 1
+    })
+    .await;
+    assert!(
+        took >= Duration::from_secs(10),
+        "disconnected too early: {took:?}"
+    );
+    assert_eq!(a.node.net.lock().unwrap().bans_issued, 0);
+    // Cooling down: the same identity is refused right after the handshake.
+    let before = a.node.net.lock().unwrap().handshakes_refused;
+    let conn = ep.connect(a.addr, SERVER_NAME).unwrap().await.unwrap();
+    let _ = handshake(
+        &conn,
+        Role::Dialer,
+        &flooder,
+        &hello,
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_for("cool-down refusal", 10, || {
+        x.net.lock().unwrap().handshakes_refused > before
+    })
+    .await;
+    // Not banned: another honest node is fine, and the ban list is empty for it.
+    let b = run(node(56));
+    connect(&b, &a).await;
+}
+
+/// N9: a manual peer that cannot be reached is redialled with exponential backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_peer_redial_backs_off() {
+    // A UDP port with nobody listening (bound and dropped).
+    let dead = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut c = cfg(57);
+    c.connect = vec![dead];
+    let a = run(Node::new(c).unwrap());
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    let m = a
+        .node
+        .net
+        .lock()
+        .unwrap()
+        .manual_state(&dead)
+        .expect("tracked");
+    // 1 s, 2 s, 4 s, 8 s (each with jitter, plus the 10 s handshake timeout per dial):
+    // a handful of attempts, not one per 0.5 s tick (~28).
+    assert!(m.failures >= 1 && m.failures <= 6, "{m:?}");
+    assert!(m.delay >= Duration::from_secs(1), "{m:?}");
+}

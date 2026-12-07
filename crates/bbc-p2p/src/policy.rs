@@ -30,7 +30,7 @@ pub enum Violation {
     /// Invalid transaction (could be an honest race, so a low score). Witness failures are
     /// **not** scored by the node unless provable (R27-M2).
     InvalidTx,
-    /// Exceeded a rate limit (messages, bytes, tx relay, cache misses).
+    /// Exceeded a rate limit (messages, bytes, tx relay, cache misses). Penalty 0.
     RateLimited,
 }
 
@@ -41,7 +41,11 @@ pub fn penalty(violation: Violation) -> u32 {
         Violation::OversizeMessage | Violation::Malformed => 50,
         Violation::NonConnecting => 20,
         Violation::Unrequested => 10,
-        Violation::InvalidTx | Violation::RateLimited => 5,
+        Violation::InvalidTx => 5,
+        // Never scored: an honest peer relaying a burst of blocks exceeds a rate budget.
+        // The node throttles reads instead and disconnects (no ban) after a sustained
+        // overrun (bbc-node `net::OVERRUN_LIMIT`). Bans are for provably invalid data.
+        Violation::RateLimited => 0,
     }
 }
 

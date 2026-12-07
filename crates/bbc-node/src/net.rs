@@ -35,6 +35,24 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TICK: Duration = Duration::from_millis(500);
 /// A requested block not delivered in this time is re-requested elsewhere.
 pub const BLOCK_STALL: Duration = Duration::from_secs(20);
+/// A peer over its message / byte budget is read more slowly (QUIC flow control pushes
+/// back on the sender); after this long continuously over budget it is disconnected,
+/// without a ban.
+pub const OVERRUN_LIMIT: Duration = Duration::from_secs(10);
+/// Reconnect cool-down after an overrun disconnect (per node id; per IP unless loopback).
+pub const OVERRUN_COOLDOWN: Duration = Duration::from_secs(60);
+/// Outstanding `GetHeaders` requests remembered per peer (their replies are solicited).
+const MAX_HEADERS_ASKED: usize = 8;
+/// A `GetHeaders` reservation expires after this long.
+const HEADERS_ASK_TTL: Duration = Duration::from_secs(60);
+/// Manual-peer redial backoff: first delay, cap, and the uptime that resets it.
+pub const MANUAL_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// Cap of the manual-peer backoff.
+pub const MANUAL_BACKOFF_MAX: Duration = Duration::from_secs(120);
+/// A manual connection that stayed up this long resets the backoff.
+pub const MANUAL_STABLE: Duration = Duration::from_secs(30);
+/// Max cool-down entries (oldest dropped).
+const MAX_COOLDOWNS: usize = 4_096;
 
 /// One connected peer as seen by the registry.
 pub struct PeerInfo {
@@ -84,6 +102,29 @@ pub struct NetState {
     pub bans_issued: u64,
     /// Handshakes refused (metrics/tests).
     pub handshakes_refused: u64,
+    /// Peers disconnected for a sustained rate overrun (metrics/tests; never a ban).
+    pub overrun_disconnects: u64,
+    /// Reconnect cool-downs after an overrun disconnect: node ids and (non-loopback) IPs.
+    cooldown_ids: HashMap<NodeId, Instant>,
+    cooldown_ips: HashMap<IpAddr, Instant>,
+    /// Manual (`connect`) peers: redial backoff and the node id last seen there.
+    manual: HashMap<SocketAddr, ManualState>,
+    /// Jitter source (xorshift; not security relevant).
+    jitter: u64,
+}
+
+/// Redial state of one manual peer.
+#[derive(Clone, Copy, Debug)]
+pub struct ManualState {
+    /// Not dialled again before this.
+    pub next: Instant,
+    /// Current backoff delay.
+    pub delay: Duration,
+    /// Node id seen at that address (skip dialling while it is banned or cooling down).
+    pub id: Option<NodeId>,
+    /// Consecutive failures (dial, handshake, refused, or a connection shorter than
+    /// [`MANUAL_STABLE`]).
+    pub failures: u32,
 }
 
 impl NetState {
@@ -105,7 +146,96 @@ impl NetState {
             dialing: HashSet::new(),
             bans_issued: 0,
             handshakes_refused: 0,
+            overrun_disconnects: 0,
+            cooldown_ids: HashMap::new(),
+            cooldown_ips: HashMap::new(),
+            manual: HashMap::new(),
+            jitter: seed | 1,
         }
+    }
+
+    fn next_jitter(&mut self) -> u64 {
+        let mut x = self.jitter;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.jitter = x;
+        x
+    }
+
+    /// Start a cool-down for a peer disconnected for overrunning its budget.
+    pub fn cool_down(&mut self, ip: IpAddr, id: NodeId, now: Instant) {
+        let until = now.checked_add(OVERRUN_COOLDOWN).unwrap_or(now);
+        self.cooldown_ids.retain(|_, t| *t > now);
+        self.cooldown_ips.retain(|_, t| *t > now);
+        if self.cooldown_ids.len() < MAX_COOLDOWNS {
+            self.cooldown_ids.insert(id, until);
+        }
+        if !ip.is_loopback() && self.cooldown_ips.len() < MAX_COOLDOWNS {
+            self.cooldown_ips.insert(ip, until);
+        }
+    }
+
+    /// Node id cooling down?
+    pub fn id_cooling(&self, id: &NodeId, now: Instant) -> bool {
+        self.cooldown_ids.get(id).is_some_and(|t| *t > now)
+    }
+
+    /// IP cooling down (never true for loopback)?
+    pub fn ip_cooling(&self, ip: &IpAddr, now: Instant) -> bool {
+        self.cooldown_ips.get(ip).is_some_and(|t| *t > now)
+    }
+
+    /// Manual peer redial state (tests / metrics).
+    pub fn manual_state(&self, addr: &SocketAddr) -> Option<ManualState> {
+        self.manual.get(addr).copied()
+    }
+
+    /// May the manual peer at `addr` be dialled now?
+    fn manual_due(&self, addr: &SocketAddr, now: Instant) -> bool {
+        match self.manual.get(addr) {
+            None => true,
+            Some(m) => {
+                now >= m.next
+                    && !m.id.is_some_and(|id| {
+                        self.bans.id_banned(&id, now) || self.id_cooling(&id, now)
+                    })
+            }
+        }
+    }
+
+    /// Record the outcome of a manual dial: `uptime` of the connection (`None`: dial or
+    /// handshake failed, or the connection was refused right after the handshake).
+    fn manual_done(&mut self, addr: SocketAddr, id: Option<NodeId>, uptime: Option<Duration>) {
+        let now = Instant::now();
+        let r = self.next_jitter();
+        let m = self.manual.entry(addr).or_insert(ManualState {
+            next: now,
+            delay: MANUAL_BACKOFF_MIN,
+            id: None,
+            failures: 0,
+        });
+        if id.is_some() {
+            m.id = id;
+        }
+        if uptime.is_some_and(|u| u >= MANUAL_STABLE) {
+            m.delay = MANUAL_BACKOFF_MIN;
+            m.failures = 0;
+            m.next = now.checked_add(MANUAL_BACKOFF_MIN).unwrap_or(now);
+            return;
+        }
+        m.failures = m.failures.saturating_add(1);
+        let d = if m.failures <= 1 {
+            MANUAL_BACKOFF_MIN
+        } else {
+            m.delay.saturating_mul(2).min(MANUAL_BACKOFF_MAX)
+        };
+        m.delay = d;
+        // Equal jitter: wait between d/2 and d.
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(2);
+        let half = ms / 2;
+        let wait = half.saturating_add(r.checked_rem(half.max(1)).unwrap_or(0));
+        m.next = now.checked_add(Duration::from_millis(wait)).unwrap_or(now);
     }
 
     fn outbound_groups(&self) -> BTreeSet<NetGroup> {
@@ -185,6 +315,17 @@ pub fn misbehave(node: &Node, key: u64, v: Violation) {
     close.notify_one();
 }
 
+/// Byte-bucket burst: at least a full window of in-flight blocks (and one max message),
+/// so a request-driven sync never trips it.
+fn byte_burst(l: &crate::config::Limits) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let window =
+        (l.blocks_in_flight_per_peer.max(1) as f64) * (bbc_types::block::MAX_BLOCK_BYTES as f64);
+    #[allow(clippy::cast_precision_loss)]
+    let frame = bbc_p2p::codec::MAX_MESSAGE_BYTES as f64;
+    (l.peer_bytes_per_sec * 4.0).max(window).max(frame)
+}
+
 fn send(tx: &mpsc::Sender<Message>, m: Message) -> bool {
     tx.try_send(m).is_ok()
 }
@@ -258,7 +399,10 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
         let now = Instant::now();
         let guard = {
             let mut n = lock(&node.net);
-            if n.bans.ip_banned(&ip, now) || !admit_inbound(&node, &mut n, &ip) {
+            if n.bans.ip_banned(&ip, now)
+                || n.ip_cooling(&ip, now)
+                || !admit_inbound(&node, &mut n, &ip)
+            {
                 None
             } else {
                 PendingGuard::take(&node, &mut n, ip)
@@ -346,11 +490,14 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                 n.bans.expire(Instant::now());
             }
             let connected: HashSet<SocketAddr> = n.peers.values().map(|p| p.addr).collect();
+            let now = Instant::now();
             let mut t: Vec<(SocketAddr, bool)> = node
                 .cfg
                 .connect
                 .iter()
-                .filter(|a| !connected.contains(a) && !n.dialing.contains(a))
+                .filter(|a| {
+                    !connected.contains(a) && !n.dialing.contains(a) && n.manual_due(a, now)
+                })
                 .map(|a| (*a, true))
                 .collect();
             let outbound = n.peers.values().filter(|p| !p.inbound && !p.manual).count();
@@ -359,7 +506,8 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                 if let Some(a) = n.addrman.select(&groups)
                     && !connected.contains(&a)
                     && !n.dialing.contains(&a)
-                    && !n.bans.ip_banned(&a.ip(), Instant::now())
+                    && !n.bans.ip_banned(&a.ip(), now)
+                    && !n.ip_cooling(&a.ip(), now)
                 {
                     t.push((a, false));
                 }
@@ -375,20 +523,34 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                 let conn = match ep.connect(addr, SERVER_NAME) {
                     Ok(c) => tokio::time::timeout(HANDSHAKE_TIMEOUT, c).await,
                     Err(_) => {
-                        lock(&node.net).dialing.remove(&addr);
+                        let mut n = lock(&node.net);
+                        n.dialing.remove(&addr);
+                        if manual {
+                            n.manual_done(addr, None, None);
+                        }
                         return;
                     }
                 };
-                match conn {
+                let outcome = match conn {
                     Ok(Ok(conn)) => {
-                        run_connection(node.clone(), conn, Role::Dialer, addr, manual, None).await;
+                        run_connection(node.clone(), conn, Role::Dialer, addr, manual, None).await
                     }
                     _ => {
                         debug!(%addr, manual, "dial failed");
                         lock(&node.net).addrman.mark_bad(&addr);
+                        Outcome::default()
+                    }
+                };
+                let mut n = lock(&node.net);
+                n.dialing.remove(&addr);
+                if manual {
+                    n.manual_done(addr, outcome.node_id, outcome.uptime);
+                    if let Some(m) = n.manual_state(&addr)
+                        && m.failures > 1
+                    {
+                        debug!(%addr, failures = m.failures, delay_ms = u64::try_from(m.delay.as_millis()).unwrap_or(u64::MAX), "manual peer backoff");
                     }
                 }
-                lock(&node.net).dialing.remove(&addr);
             });
         }
     }
@@ -410,6 +572,15 @@ pub async fn dial(node: Arc<Node>, ep: &quinn::Endpoint, addr: SocketAddr) -> bo
     }
 }
 
+/// How a connection ended (manual-peer backoff).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Outcome {
+    /// Remote node id, once the handshake proved it.
+    pub node_id: Option<NodeId>,
+    /// How long it was an admitted peer (`None`: handshake failed or refused).
+    pub uptime: Option<Duration>,
+}
+
 async fn run_connection(
     node: Arc<Node>,
     conn: quinn::Connection,
@@ -417,7 +588,7 @@ async fn run_connection(
     addr: SocketAddr,
     manual: bool,
     pending: Option<PendingGuard>,
-) {
+) -> Outcome {
     let hello = node.hello();
     let hs = transport::handshake(&conn, role, &node.identity, &hello, HANDSHAKE_TIMEOUT).await;
     drop(pending); // the handshake slot is free either way
@@ -432,7 +603,7 @@ async fn run_connection(
                 info!(%addr, dir = dir(role == Role::Listener), error = %e, suppressed, "handshake failed");
             }
             conn.close(1u32.into(), b"handshake");
-            return;
+            return Outcome::default();
         }
     };
     let Established {
@@ -448,11 +619,14 @@ async fn run_connection(
         let now = Instant::now();
         let dup = n.peers.values().any(|p| p.node_id == node_id);
         let banned = n.bans.id_banned(&node_id, now);
-        if dup || banned || node_id == node.identity.id() {
+        let cooling = n.id_cooling(&node_id, now);
+        if dup || banned || cooling || node_id == node.identity.id() {
             n.handshakes_refused = n.handshakes_refused.saturating_add(1);
             drop(n);
             let reason = if banned {
                 "banned"
+            } else if cooling {
+                "cooling down after a rate overrun"
             } else if dup {
                 "duplicate"
             } else {
@@ -462,7 +636,10 @@ async fn run_connection(
                 info!(%addr, node_id = %short_id(&node_id), reason, suppressed, "peer refused after handshake");
             }
             conn.close(2u32.into(), b"refused");
-            return;
+            return Outcome {
+                node_id: Some(node_id),
+                uptime: None,
+            };
         }
         let key = n.next_key;
         n.next_key = n.next_key.saturating_add(1);
@@ -514,12 +691,17 @@ async fn run_connection(
         _ = close.notified() => "closed locally (eviction)",
         _ = stop.wait_for(|v| *v) => "shutdown",
     };
+    let overrun = peer.overrun;
     writer.abort();
     relay.abort();
     conn.close(0u32.into(), b"bye");
     let mut n = lock(&node.net);
     if n.bans.id_banned(&node_id, Instant::now()) {
         reason = "banned";
+    } else if overrun {
+        reason = "sustained rate overrun (no ban; cool-down)";
+        n.overrun_disconnects = n.overrun_disconnects.saturating_add(1);
+        n.cool_down(addr.ip(), node_id, Instant::now());
     }
     n.peers.remove(&key);
     n.blocks_in_flight.retain(|_, (p, _)| *p != key);
@@ -539,6 +721,10 @@ async fn run_connection(
         );
     }
     node.release_sync_peer(key, None);
+    Outcome {
+        node_id: Some(node_id),
+        uptime: Some(since.elapsed()),
+    }
 }
 
 async fn writer_task(mut s: FramedSend, mut rx: mpsc::Receiver<Message>) {
@@ -594,6 +780,13 @@ struct PeerLoop {
     outbound: bool,
     got_addr: bool,
     last_getheaders: Instant,
+    /// Outstanding `GetHeaders` (send times): a `Headers` reply consumes one and is not
+    /// charged to the message bucket.
+    headers_asked: VecDeque<Instant>,
+    /// Continuously over the message / byte budget since.
+    overrun_since: Option<Instant>,
+    /// Disconnected for a sustained overrun (cool-down, no ban).
+    overrun: bool,
 }
 
 impl PeerLoop {
@@ -613,7 +806,7 @@ impl PeerLoop {
             addr,
             tx,
             msgs: TokenBucket::new(l.peer_msgs_per_sec * 4.0, l.peer_msgs_per_sec, now),
-            bytes: TokenBucket::new(l.peer_bytes_per_sec * 4.0, l.peer_bytes_per_sec, now),
+            bytes: TokenBucket::new(byte_burst(l), l.peer_bytes_per_sec, now),
             txs: TokenBucket::new(l.peer_txs_per_sec * 4.0, l.peer_txs_per_sec, now),
             addr_bucket: TokenBucket::new(2.0, 1.0 / 60.0, now),
             known_txs: VecDeque::new(),
@@ -623,7 +816,58 @@ impl PeerLoop {
             outbound,
             got_addr: false,
             last_getheaders: now,
+            headers_asked: VecDeque::new(),
+            overrun_since: None,
+            overrun: false,
         }
+    }
+
+    /// Is `m` a reply we asked for (credited to the request ledger, not the message
+    /// bucket)? A `Headers` reply consumes one outstanding `GetHeaders`.
+    fn solicited(&mut self, m: &Message, now: Instant) -> bool {
+        match m {
+            Message::Block(b) => {
+                let id = b.id();
+                lock(&self.node.net)
+                    .blocks_in_flight
+                    .get(&id)
+                    .is_some_and(|(p, _)| *p == self.key)
+                    || self.asked_blocks.contains(&id)
+            }
+            Message::Tx(t) => lock(&self.node.net)
+                .txs_in_flight
+                .get(&t.wtxid())
+                .is_some_and(|(p, _)| *p == self.key),
+            Message::Headers(_) => {
+                while self
+                    .headers_asked
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) > HEADERS_ASK_TTL)
+                {
+                    self.headers_asked.pop_front();
+                }
+                self.headers_asked.pop_front().is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Charge a received message: `false` when the budget is short now.
+    fn charge(&mut self, msg: f64, bytes: f64, now: Instant) -> bool {
+        let need_bytes = bytes.min(byte_burst(&self.node.cfg.limits));
+        if self.msgs.available(now) < msg || self.bytes.available(now) < need_bytes {
+            return false;
+        }
+        self.msgs.try_take(msg, now) && self.bytes.try_take(need_bytes, now)
+    }
+
+    /// How long until `msg` / `bytes` tokens are available (capped at 1 s).
+    fn refill_wait(&mut self, msg: f64, bytes: f64, now: Instant) -> Duration {
+        let l = &self.node.cfg.limits;
+        let need_bytes = bytes.min(byte_burst(l));
+        let m = (msg - self.msgs.available(now)).max(0.0) / l.peer_msgs_per_sec.max(1e-3);
+        let b = (need_bytes - self.bytes.available(now)).max(0.0) / l.peer_bytes_per_sec.max(1.0);
+        Duration::from_secs_f64(m.max(b).clamp(0.005, 1.0))
     }
 
     fn bad(&self, v: Violation) {
@@ -680,7 +924,8 @@ impl PeerLoop {
     }
 
     fn get_headers(&mut self) {
-        self.last_getheaders = Instant::now();
+        let now = Instant::now();
+        self.last_getheaders = now;
         let locator = if self.node.in_ibd() {
             match self.node.sync_peer() {
                 Some((p, Phase::Presync)) if p == self.key => {
@@ -697,13 +942,18 @@ impl PeerLoop {
         } else {
             lock(&self.node.chain).index().locator()
         };
-        send(
+        if send(
             &self.tx,
             Message::GetHeaders {
                 locator,
                 max: u32::try_from(MAX_HEADERS_PER_MSG).unwrap_or(u32::MAX),
             },
-        );
+        ) {
+            self.headers_asked.push_back(now);
+            while self.headers_asked.len() > MAX_HEADERS_ASKED {
+                self.headers_asked.pop_front();
+            }
+        }
     }
 
     /// Request missing bodies from this peer (bounded in flight).
@@ -902,9 +1152,35 @@ impl PeerLoop {
                     match r {
                         Ok((m, n)) => {
                             let now = Instant::now();
-                            if !self.msgs.try_take(1.0, now) || !self.bytes.try_take(n as f64, now) {
-                                self.bad(Violation::RateLimited);
-                                continue;
+                            // Replies we asked for are bounded by our own request window
+                            // (blocks / headers in flight): no message token. Bytes are
+                            // always charged (the byte burst covers a full block window).
+                            let msg = if self.solicited(&m, now) { 0.0 } else { 1.0 };
+                            #[allow(clippy::cast_precision_loss)]
+                            let bytes = n as f64;
+                            if self.charge(msg, bytes, now) {
+                                self.overrun_since = None;
+                            } else {
+                                // Over budget: stop reading until it refills (QUIC flow
+                                // control pushes back on the sender). Never scored; a peer
+                                // that stays over for OVERRUN_LIMIT is disconnected
+                                // without a ban and cools down.
+                                let since = *self.overrun_since.get_or_insert(now);
+                                loop {
+                                    let t = Instant::now();
+                                    if t.duration_since(since) > OVERRUN_LIMIT {
+                                        if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
+                                            info!(peer = self.key, addr = %self.addr, secs = OVERRUN_LIMIT.as_secs(), suppressed, "peer over its rate budget too long; disconnecting (no ban)");
+                                        }
+                                        self.overrun = true;
+                                        return;
+                                    }
+                                    let w = self.refill_wait(msg, bytes, t);
+                                    tokio::time::sleep(w).await;
+                                    if self.charge(msg, bytes, Instant::now()) {
+                                        break;
+                                    }
+                                }
                             }
                             if !self.handle(m).await {
                                 return;
@@ -1123,7 +1399,7 @@ impl PeerLoop {
             }
             Message::Addr(list) => {
                 if !self.addr_bucket.try_take(1.0, Instant::now()) {
-                    self.bad(Violation::RateLimited);
+                    // Dropped, not scored (an honest peer may re-announce).
                     return true;
                 }
                 let list: Vec<PeerAddr> = list
