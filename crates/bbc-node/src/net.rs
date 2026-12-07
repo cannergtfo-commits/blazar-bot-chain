@@ -163,6 +163,27 @@ impl NetState {
         x
     }
 
+    /// Cool-down key: an IPv4 address as is; an IPv6 address by its /64 (a host can take
+    /// any address inside its /64, so the exact address is no key at all) (R2).
+    fn cool_key(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v) => {
+                let mut o = v.octets();
+                for b in o.iter_mut().skip(8) {
+                    *b = 0;
+                }
+                IpAddr::V6(std::net::Ipv6Addr::from(o))
+            }
+            v4 => v4,
+        }
+    }
+
+    /// May the dial loop pick `a` from addrman? Manual (`connect`) addresses never go
+    /// through this path: they use the manual backoff, ban and cool-down checks (R5).
+    pub fn auto_dial_ok(&self, a: &SocketAddr, connect: &[SocketAddr], now: Instant) -> bool {
+        !connect.contains(a) && !self.bans.ip_banned(&a.ip(), now) && !self.ip_cooling(&a.ip(), now)
+    }
+
     /// Start a cool-down for a peer disconnected for overrunning its budget.
     pub fn cool_down(&mut self, ip: IpAddr, id: NodeId, now: Instant) {
         let until = now.checked_add(OVERRUN_COOLDOWN).unwrap_or(now);
@@ -172,7 +193,7 @@ impl NetState {
             self.cooldown_ids.insert(id, until);
         }
         if !ip.is_loopback() && self.cooldown_ips.len() < MAX_COOLDOWNS {
-            self.cooldown_ips.insert(ip, until);
+            self.cooldown_ips.insert(Self::cool_key(ip), until);
         }
     }
 
@@ -183,7 +204,9 @@ impl NetState {
 
     /// IP cooling down (never true for loopback)?
     pub fn ip_cooling(&self, ip: &IpAddr, now: Instant) -> bool {
-        self.cooldown_ips.get(ip).is_some_and(|t| *t > now)
+        self.cooldown_ips
+            .get(&Self::cool_key(*ip))
+            .is_some_and(|t| *t > now)
     }
 
     /// Manual peer redial state (tests / metrics).
@@ -506,8 +529,7 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                 if let Some(a) = n.addrman.select(&groups)
                     && !connected.contains(&a)
                     && !n.dialing.contains(&a)
-                    && !n.bans.ip_banned(&a.ip(), now)
-                    && !n.ip_cooling(&a.ip(), now)
+                    && n.auto_dial_ok(&a, &node.cfg.connect, now)
                 {
                     t.push((a, false));
                 }
@@ -1153,11 +1175,14 @@ impl PeerLoop {
                         Ok((m, n)) => {
                             let now = Instant::now();
                             // Replies we asked for are bounded by our own request window
-                            // (blocks / headers in flight): no message token. Bytes are
-                            // always charged (the byte burst covers a full block window).
-                            let msg = if self.solicited(&m, now) { 0.0 } else { 1.0 };
+                            // (blocks, txs and `GetHeaders` in flight, each credit usable
+                            // once): they cost no message token and no bytes, so an honest
+                            // peer serving a long sync is never throttled or timed out
+                            // (R1). Everything else is charged in full.
+                            let free = self.solicited(&m, now);
+                            let msg = if free { 0.0 } else { 1.0 };
                             #[allow(clippy::cast_precision_loss)]
-                            let bytes = n as f64;
+                            let bytes = if free { 0.0 } else { n as f64 };
                             if self.charge(msg, bytes, now) {
                                 self.overrun_since = None;
                             } else {
@@ -1299,6 +1324,10 @@ impl PeerLoop {
                         _ => false,
                     }
                 };
+                if requested {
+                    // The credit is single-use (R3): a second copy is `Unrequested`.
+                    self.asked_blocks.retain(|x| *x != id);
+                }
                 // Late delivery of a request that timed out (and may have moved to
                 // another peer): solicited, so processed and not scored.
                 let late = !requested && self.asked_blocks.contains(&id);

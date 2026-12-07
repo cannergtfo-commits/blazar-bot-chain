@@ -18,7 +18,7 @@ network = "regtest"          # regtest | testnet
 data_dir = "/var/lib/bbc"    # omit = in-memory store
 p2p_bind = "0.0.0.0:18645"
 rpc_bind = "127.0.0.1:8645"  # loopback only: a non-loopback address is a config error
-                             # (no public RPC in this release; see "Public RPC" below)
+                             # (public RPC: only via a header-setting proxy, see "Public RPC")
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds
@@ -94,13 +94,19 @@ to a default.
   an outstanding-request ledger and costs no message tokens: a block in this peer's
   `blocks_in_flight` (or one we asked for that moved elsewhere), a tx in `txs_in_flight`,
   and one `Headers` reply per `GetHeaders` we sent (at most 8 outstanding, 60 s TTL).
-  Everything else (announcements, pings, requests from the peer) is charged to
-  `peer_msgs_per_sec`; bytes are always charged, and the byte bucket's burst is at least
+  Each credit is single-use (a second copy of a requested block is `Unrequested`, R3).
+  Such replies cost **no message tokens and no bytes** (R1): they are bounded by our own
+  request window, so an honest peer serving a long sync faster than
+  `peer_bytes_per_sec` is neither throttled nor timed out (test `tests/net.rs`
+  `bandwidth_bound_sync_is_never_throttled`: 12,000 blocks with the byte budget at its
+  minimum). Everything else (announcements, pings, requests from the peer) is charged to
+  `peer_msgs_per_sec` and `peer_bytes_per_sec`; the byte bucket's burst is at least
   `blocks_in_flight_per_peer × MAX_BLOCK_BYTES`. A peer over budget is throttled: the
   node stops reading its stream (QUIC flow control pushes back on the sender) until
   tokens refill. If it stays over budget for more than `OVERRUN_LIMIT` (10 s) it is
   disconnected **without a ban** (`sustained rate overrun (no ban; cool-down)`) and its
-  node id (and non-loopback IP) is refused for `OVERRUN_COOLDOWN` (60 s).
+  node id (and non-loopback IP: IPv4 exact, IPv6 by /64, R2) is refused for
+  `OVERRUN_COOLDOWN` (60 s).
   `penalty(RateLimited) = 0`; an Addr flood is dropped, not scored. Regression tests
   (`tests/net.rs`): a 500-block burst at ~1000 blocks/s (which got the miner banned by
   both peers before this fix) and 40 blocks/s for 10 s, both with default limits,
@@ -110,7 +116,8 @@ to a default.
   at least 30 s resets the backoff; a handshake failure, a refusal after the handshake
   (e.g. that peer banned us, or is cooling down) and a short-lived connection all count
   as failures. A manual peer whose last node id we banned or are cooling down is not
-  dialed until that expires.
+  dialed until that expires. An address listed in `connect` is never picked from addrman
+  as an ordinary outbound target, so it always goes through this backoff (R5).
 * **Peer policy.** Token buckets per peer for messages, bytes and txs (throttling, above);
   scoring per `Violation` with ban at 100. Provable misbehaviour only: invalid PoW, an invalid block
   body, a consensus-invalid or checkpoint-violating header, malformed or oversize
@@ -329,9 +336,13 @@ the binary or the config, so local disk is in the same trust domain as the node;
 checks above defend against corruption and accidents, not against a local root user.
 `recovery_full_pow = true` removes even that assumption (every header's PoW is
 re-verified; restart is then O(chain) PoW again). The tx index inside the snapshot is
-covered only by the integrity trailer (it is not part of the state root); it serves
-`bbc_getTransaction` / receipts, which re-read the transaction from its block file by
-index and check its txid.
+covered only by the integrity trailer (it is not part of the state root). It serves
+`bbc_getTransaction` and receipts. `getTransaction` re-reads the transaction from its
+block file by index and checks its txid; **the receipt (status, gas, fees) is served
+from the index as stored and is not cross-checked against the block** (N6, open: it
+would cost a block-file read under the chain lock per call, see N11). A tampered
+snapshot file that still passes its integrity trailer can therefore report a wrong
+receipt, which is the same local-disk trust as the PoW skip above.
 
 **JMT.** The snapshot is a flat, ordered dump of the state that the T4 JMT store can
 import or replace: the chain manager only uses "state at block X" + "install snapshot",
@@ -357,19 +368,20 @@ mid-stream), `snapshot::tests` (every truncation and bit flip rejected).
 
 ## RPC rate limits
 
-**Do not put a reverse proxy (nginx, Caddy, a tunnel agent, …) on the same host in front
-of the RPC listener (N3).** Loopback privileges (admin with the token, `rpc_peer_list`,
-the mining budget for `bbc_getWork` / `bbc_submitWork`, and per-client rate-limit keys)
-are keyed on the TCP peer address; a same-host proxy makes every remote client look like
-`127.0.0.1`. Forwarding headers are never trusted as a client address (they can be
-spoofed), but since HoS F2 a request carrying any `Forwarded`, `X-Forwarded-For` or
-`X-Real-IP` header (any value) is never treated as local: no admin (even with the token),
-no `rpc_peer_list`, no mining methods, no mining budget. This only protects against
-proxies that add such a header; a transparent proxy that adds none still makes callers
-local, so the rule above stands. There is no supported public RPC topology in this release (see "Public RPC"
-below). Tests: `tests/adversarial/tests/node_ops_review.rs`
-`finding_loopback_proxy_inherits_loopback_privileges` (header-less proxy, pins N3);
-`bbc-rpc/tests/api.rs` `forwarded_requests_lose_loopback_privileges`; e2e A7.
+**A same-host proxy never gets loopback privileges, and only a proxy that sets a
+forwarding header is allowed (N3 + HoS F2).** Loopback privileges (admin with the
+token, `rpc_peer_list`, the mining budget for `bbc_getWork` / `bbc_submitWork`, and
+per-client rate-limit keys) are keyed on the TCP peer address, so through a same-host
+proxy every remote client is `127.0.0.1`. Forwarding headers are never trusted as a
+client address (they can be spoofed), but a request carrying any `Forwarded`,
+`X-Forwarded-For` or `X-Real-IP` header (any value) is never treated as local: no admin
+(even with the token), no `rpc_peer_list`, no mining methods, no mining budget. A
+transparent proxy that adds none of these headers (a TCP/stream proxy, some tunnel
+agents) still makes every caller local: **never run one in front of the RPC listener**.
+See "Public RPC" below. Tests: `tests/adversarial/tests/node_ops_review.rs`
+`finding_loopback_proxy_inherits_loopback_privileges` (header case refused; header-less
+case pinned); `bbc-rpc/tests/api.rs` `forwarded_requests_lose_loopback_privileges`;
+e2e A7.
 
 `[rpc_limits]` configures the per-IP token bucket (bounded; `per_sec <= burst`). When
 mining is enabled (`rpc_allow_writes`), requests made up **only** of `bbc_getWork` /
@@ -382,25 +394,28 @@ Tests: `bbc-rpc/tests/api.rs` `loopback_mining_budget_is_separate_and_remote_sta
 
 ## Public RPC
 
-Not supported in this release. Two rules together leave no safe public topology:
+Only behind an HTTP reverse proxy on the node's host that sets a forwarding header on
+**every** request (F2 rule above). Nothing else is supported:
 
 * `rpc_bind` must be loopback: a non-loopback address is a config error at start-up
   (exit 2, BUG-7). The node does not expose `bbc-rpc`'s `allow_public_bind` /
-  `allowed_hosts`, which a public listener would need. So a proxy on **another host**
-  cannot reach the listener.
-* **No same-host reverse proxy (N3, above).** Through a transparent same-host proxy,
-  every remote caller is `127.0.0.1`. Remote callers then get the loopback-only methods
-  (`bbc_getWork` / `bbc_submitWork` with the mining budget, `admin_peers` with
-  `rpc_peer_list`), and they all share one rate-limit bucket. The `Host` check
-  (DNS-rebinding guard) does not help: a non-browser client sets any `Host` it likes.
-  (e2e A7 / BUG-6, `tests/adversarial/tests/node_ops_review.rs`
-  `finding_loopback_proxy_inherits_loopback_privileges`.)
+  `allowed_hosts`, so a public listener or a proxy on another host cannot reach it.
+* The proxy must add `X-Forwarded-For` (or `Forwarded` / `X-Real-IP`) to every request,
+  e.g. nginx `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` or Caddy's
+  `reverse_proxy` default. Proxied callers then get no loopback privileges: no admin,
+  no `rpc_peer_list`, no `bbc_getWork` / `bbc_submitWork`, no mining budget.
+* **No header-less proxy** (TCP/stream proxy, a tunnel agent that does not add the
+  header): through it every remote caller is local and gets the privileges above
+  (e2e A7 / BUG-6, still open for that topology). The `Host` check (DNS-rebinding
+  guard) does not help: a non-browser client sets any `Host` it likes.
+* Rate limits: all proxied callers share the proxy's address, so they share one
+  general bucket (`[rpc_limits]`). Do per-client rate limiting in the proxy.
+* Keep `rpc_allow_writes` off on a public node unless `bbc_sendRawTransaction` should
+  be public; mining is refused to proxied callers either way.
 
-Operators reach their own node over loopback, or over an SSH tunnel (`ssh -L`). A
-standard proxy that sets `X-Forwarded-For` / `Forwarded` / `X-Real-IP` no longer gets
-loopback privileges (F2, above), but per-client rate limiting behind it still sees one
-client, so a public read-only mode (own listener, trusted-proxy config) remains future
-work.
+Operators reach their own node (admin, mining) over loopback without the proxy, or over
+an SSH tunnel (`ssh -L`). A dedicated public listener with a trusted-proxy setting
+remains future work.
 
 ## Logging
 
@@ -422,7 +437,9 @@ text or JSON lines on stderr (stdout keeps the one JSON status line). `[log] fil
 Remote-triggerable lines (handshake failures, refused connections, evictions) go through
 a token bucket and report how many were suppressed. Values are length-capped and
 control characters, bidi controls / isolates, zero-width and invisible format
-characters and U+2028 / U+2029 are escaped as `\u{..}` (N7); peer-supplied text is never
+characters and U+2028 / U+2029 are escaped as `\u{..}` (N7). Beyond ASCII only
+alphanumeric characters pass (the std Unicode tables), minus the Hangul and Khmer filler
+letters; symbols, marks, format characters and everything else are escaped (R4); peer-supplied text is never
 logged. A TOML parse error reports only line, column and the parser's message (no source
 snippet); a `node_key_seed` line is reported as "value redacted" (N4). The node key seed and
 admin token are never logged (`NodeConfig`'s `Debug` redacts the seed; tests
@@ -447,8 +464,9 @@ side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
   against the block), N10 (logger writes stderr synchronously), N11
   (`bbc_getTransaction` reads the block file under the chain lock). Fixed in
   node-ops-r2: N1 (RateLimited bans; soak run2), N2, N3 (documented), N4, N7, N8
-  (docs/DEPENDENCIES.md corrected), N9
-  (manual-peer re-dial without backoff).
+  (docs/DEPENDENCIES.md corrected), N9 (manual-peer re-dial without backoff). Fixed in
+  node-ops-r3 (HoS review of 8c1ab00): R1 (bandwidth-bound honest sync), R2, R3, R4, R5,
+  R6 (docs; the receipt itself is still not cross-checked, N6).
 * ASN-based netgroups, anchors and feeler connections; compact blocks.
 * Per-identity (rather than per-connection) build budgets; the global budget bounds
   reconnect churn.

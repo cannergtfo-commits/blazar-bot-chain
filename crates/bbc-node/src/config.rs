@@ -470,12 +470,13 @@ impl NodeConfig {
         {
             return Err(ConfigError::Range("connect / seeds / genesis_alloc length"));
         }
-        // The RPC server refuses a non-loopback bind (front a public node with a proxy);
+        // The RPC server refuses a non-loopback bind; public RPC goes only through a
+        // same-host proxy that sets a forwarding header (docs/NODE.md, "Public RPC");
         // refuse it here so the node fails at start-up with a config error instead of
         // printing its status line and then exiting when the listener is refused (e2e A5).
         if self.rpc && !self.rpc_bind.ip().is_loopback() {
             return Err(ConfigError::Range(
-                "rpc_bind must be a loopback address (front a public node with a reverse proxy)",
+                "rpc_bind must be a loopback address (public RPC: same-host proxy that sets X-Forwarded-For; see docs/NODE.md)",
             ));
         }
         if self.network != "regtest" && !self.genesis_alloc.is_empty() {

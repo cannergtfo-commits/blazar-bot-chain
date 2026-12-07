@@ -1,4 +1,6 @@
-//! N1 throttle / cool-down state machine (bbc-node net.rs @ 8c1ab00).
+//! N1 throttle / cool-down state machine (bbc-node net.rs @ 8c1ab00, updated for
+//! node-ops-r3 @ 5ea783a: solicited replies cost no bytes (R1), the IP cool-down key is
+//! IPv4 exact / IPv6 /64 (R2), mirrored here by `key`).
 //!
 //! Drives the real `bbc_p2p::policy::TokenBucket` pair exactly as `PeerLoop::charge` /
 //! `PeerLoop::refill_wait` use it (those two are private; their 6-line bodies are
@@ -32,6 +34,19 @@ struct In {
     ops: Vec<Op>,
 }
 
+/// Mirror of `NetState::cool_key` (R2): IPv4 exact, IPv6 by /64 (incl. IPv4-mapped, which
+/// collapses to `::`; see the review finding R2-a).
+fn key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v) => {
+            let mut o = v.octets();
+            o[8..].fill(0);
+            IpAddr::V6(o.into())
+        }
+        v4 => v4,
+    }
+}
+
 const MAX_BLOCK: f64 = bbc_types::block::MAX_BLOCK_BYTES as f64;
 const FRAME: f64 = bbc_p2p::codec::MAX_MESSAGE_BYTES as f64;
 
@@ -52,7 +67,7 @@ fuzz_target!(|inp: In| {
             Op::Msg { solicited, bytes: n, gap_us } => {
                 now += Duration::from_micros(u64::from(*gap_us));
                 let msg = if *solicited { 0.0 } else { 1.0 };
-                let need_b = f64::from(*n).min(burst);
+                let need_b = if *solicited { 0.0 } else { f64::from(*n).min(burst) };
                 let mut waits = 0u32;
                 let bound = ((need_b / bps).ceil() as u32)
                     .saturating_add((msg / mps).ceil() as u32)
@@ -95,9 +110,19 @@ fuzz_target!(|inp: In| {
                 net.cool_down(ip, nid, now);
                 assert!(net.id_cooling(&nid, now));
                 if ip.is_loopback() {
-                    assert!(!net.ip_cooling(&ip, now));
+                    // never IP-cooled by itself (a sibling cooled earlier can share the key only
+                    // for IPv6, and ::1 is alone in its /64 key)
+                    assert!(!net.ip_cooling(&ip, now) || matches!(ip, IpAddr::V6(_)));
                 } else {
                     assert!(net.ip_cooling(&ip, now));
+                    // a native IPv4 address is never matched by an IPv6 key or another IPv4
+                    if let IpAddr::V4(_) = ip {
+                        for (j, t) in &cooled {
+                            if now < *t + OVERRUN_COOLDOWN && *j != ip {
+                                assert!(matches!(j, IpAddr::V6(_)) || !net.ip_cooling(j, now) || key(*j) != key(ip));
+                            }
+                        }
+                    }
                     cooled.push((ip, now));
                 }
             }
@@ -106,7 +131,9 @@ fuzz_target!(|inp: In| {
             let expired = now >= *at + OVERRUN_COOLDOWN;
             if expired {
                 // Expired entries never report cooling (unless re-cooled later).
-                let recooled = cooled.iter().any(|(j, t)| j == ip && now < *t + OVERRUN_COOLDOWN);
+                let recooled = cooled
+                    .iter()
+                    .any(|(j, t)| key(*j) == key(*ip) && now < *t + OVERRUN_COOLDOWN);
                 assert_eq!(net.ip_cooling(ip, now), recooled);
             }
         }

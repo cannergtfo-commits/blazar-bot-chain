@@ -721,7 +721,7 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
     let ap_served = ap.json().ok().is_some_and(|v| v.get("result").is_some());
     if gw_served || ap_served {
         return Fail(format!(
-            "BUG-6: behind a plain TCP proxy on {front} every caller looks loopback: a remote client that sends `Host: 127.0.0.1` gets bbc_getWork {} and admin_peers {} (rate limits also collapse into one bucket). The DNS-rebinding guard only stops browsers. Requests carrying Forwarded / X-Forwarded-For / X-Real-IP are refused both (F2 fix); a proxy that adds none stays unsafe (NODE.md: no same-host proxy).",
+            "BUG-6: behind a plain TCP proxy on {front} every caller looks loopback: a remote client that sends `Host: 127.0.0.1` gets bbc_getWork {} and admin_peers {} (rate limits also collapse into one bucket). The DNS-rebinding guard only stops browsers. Requests carrying Forwarded / X-Forwarded-For / X-Real-IP are refused both (F2 fix); a proxy that adds none stays unsafe (NODE.md \"Public RPC\": header-setting proxy only).",
             if gw_served { "SERVED" } else { "hidden" },
             if ap_served { "SERVED" } else { "hidden" }
         ));
