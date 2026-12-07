@@ -67,7 +67,10 @@ dependencies = [
  "arbitrary",
  "bbc-consensus",
  "bbc-crypto",
+ "bbc-gpu-ffi",
  "bbc-mempool",
+ "bbc-miner",
+ "bbc-miner-gpu",
  "bbc-pow",
  "bbc-runtime",
  "bbc-state",
@@ -75,7 +78,15 @@ dependencies = [
  "bbc-vm",
  "libcrux-ml-dsa",
  "libfuzzer-sys",
+ "serde_json",
  "wat",
+]
+
+[[package]]
+name = "bbc-gpu-ffi"
+version = "0.0.1"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]
@@ -85,6 +96,27 @@ dependencies = [
  "bbc-crypto",
  "bbc-types",
  "thiserror",
+]
+
+[[package]]
+name = "bbc-miner"
+version = "0.0.1"
+dependencies = [
+ "bbc-crypto",
+ "bbc-miner-gpu",
+ "bbc-pow",
+ "bbc-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bbc-miner-gpu"
+version = "0.0.1"
+dependencies = [
+ "bbc-gpu-ffi",
+ "bbc-pow",
+ "bbc-types",
 ]
 
 [[package]]
@@ -1239,6 +1271,15 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
+]
 
 [[package]]
 name = "zeroize"

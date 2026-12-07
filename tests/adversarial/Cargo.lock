@@ -77,8 +77,11 @@ dependencies = [
  "axum",
  "bbc-consensus",
  "bbc-crypto",
+ "bbc-gpu-ffi",
  "bbc-mcp",
  "bbc-mempool",
+ "bbc-miner",
+ "bbc-miner-gpu",
  "bbc-pow",
  "bbc-rpc",
  "bbc-runtime",
@@ -121,6 +124,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbc-gpu-ffi"
+version = "0.0.1"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "bbc-mcp"
 version = "0.0.1"
 dependencies = [
@@ -139,6 +149,27 @@ dependencies = [
  "bbc-crypto",
  "bbc-types",
  "thiserror",
+]
+
+[[package]]
+name = "bbc-miner"
+version = "0.0.1"
+dependencies = [
+ "bbc-crypto",
+ "bbc-miner-gpu",
+ "bbc-pow",
+ "bbc-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "bbc-miner-gpu"
+version = "0.0.1"
+dependencies = [
+ "bbc-gpu-ffi",
+ "bbc-pow",
+ "bbc-types",
 ]
 
 [[package]]

@@ -82,6 +82,12 @@ overflow-checks = true
 # so the test suite (ProgPoW vectors, KATs) runs in seconds.
 [profile.dev.package.bbc-pow]
 opt-level = 3
+[profile.dev.package.bbc-gpu-ffi]
+opt-level = 3
+[profile.dev.package.bbc-miner-gpu]
+opt-level = 3
+[profile.dev.package.bbc-miner]
+opt-level = 3
 [profile.dev.package.sha3]
 opt-level = 3
 [profile.dev.package.keccak]

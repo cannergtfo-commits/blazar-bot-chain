@@ -275,6 +275,22 @@ other constants; a miner built from either produces blocks every node rejects. A
 kernel-vs-verifier differential test on the pinned BBC vectors (and random headers) is a
 required acceptance gate for every miner release (docs/TRACKS.md T6).
 
+*Published vectors for third-party miners* (`PROGPOW_BBC_PROPOSED`, BBC epoch seed;
+header `ffeeddccbbaa9988776655443322110000112233445566778899aabbccddeeff`, hex as the
+verifier encodes `mix_hash` / `final_hash`; source of truth
+`crates/bbc-pow/tests/progpow_vectors.rs`):
+
+| block | nonce | mix_hash | final_hash |
+|---|---|---|---|
+| 0 | 0 | `ddaa3c193a4f81da09aa623873d0ba429d974c89c0f6134aad15092e5209581c` | `83f711585fd3c53f4e49acc06fc8a68806ce4ca687da6be5a4b941be8948cd6d` |
+| 3 | 1 | `4b6bfe4fbc71de49f30889b7567f327fbf5f8d7b47b8666fe73f3afc1b50c943` | `4743aa79ba509af174ee586080a7500004eb533585dd77ecebd6e79dda71a600` |
+| 4 | 1 | `fb215e5b34b711befa97a64ebdc388a5240002bc5a79587e339dbe6b3d8216df` | `a1b40b65ec2fd39e873290733a41638518b309272c205bd73e12d2ea1de08480` |
+| 14999 | 0x123456789abcdef0 | `464d9ddc68356f0f2952fd1704b7ce8d47cccbeb178d84320edbe16f9e0f3466` | `5840243e22ca710153022088d81631fe0378ba1c6087a313add6323c8cda7801` |
+| 15000 | 0x123456789abcdef0 | `92b4c8eba75dca759636b553d51e8e9fa19fac6c19367482b1c2b27df12fe3b7` | `2c9f68cf57b9a3fbda4d5d02b52a8d8db081c8181aaa98750450bf8660cd9835` |
+
+`bbc-miner kernel --backend cuda|opencl --height H` prints the exact per-period kernel
+source; `bbc-miner selftest` checks the first vector.
+
 **Verifier DoS controls (R-FE-M1):** the claimed mix is checked against the target before
 any cache work; epoch-cache builds are single-flight and serialised; the cache is a real
 LRU of 4 slots with the tip window (`tip-1..tip+1`) pinned (≈200 MiB at launch). Node-side

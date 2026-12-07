@@ -251,6 +251,27 @@ impl EpochContext {
         self.num_entries
     }
 
+    /// The epoch's light cache (uploaded to a GPU to generate the full DAG).
+    pub fn light_cache(&self) -> &LightCache {
+        &self.cache
+    }
+
+    /// Dataset parents this context was built with.
+    pub fn parents(&self) -> u32 {
+        self.parents
+    }
+
+    /// The cached DAG prefix (`CACHE_WORDS` words; the GPU kernels' shared-memory copy).
+    pub fn l1_words(&self) -> &[u32] {
+        &self.l1
+    }
+
+    /// The 64 words of 256-byte DAG entry `entry` (light evaluation), as a GPU kernel
+    /// reads them from the full DAG. For miner tests.
+    pub fn dag_entry_words(&self, entry: u32) -> [u32; LANES * DAG_LOADS] {
+        self.entry(entry)
+    }
+
     fn l1_word(&self, offset: u32) -> u32 {
         let i = usize::try_from(offset).unwrap_or(0) % CACHE_WORDS;
         self.l1.get(i).copied().unwrap_or(0)
@@ -409,27 +430,53 @@ fn swap(a: &mut [usize; REGS], i: u32, j: u32) {
     a.swap(i, j);
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Op {
+/// One operation of a period program, in execution order. Public (read-only view) so
+/// GPU kernel generators (track T6, `bbc-miner`) emit exactly the op sequence the verifier
+/// runs; the verifier itself is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// `mix[dst] = merge(mix[dst], l1[mix[src] % CACHE_WORDS], sel)`.
     Cache {
+        /// Source register (cache offset).
         src: usize,
+        /// Destination register.
         dst: usize,
+        /// Merge selector.
         sel: u32,
     },
+    /// `mix[dst] = merge(mix[dst], math(mix[src1], mix[src2], sel1), sel2)`.
     Math {
+        /// First source register.
         src1: usize,
+        /// Second source register (never equal to `src1`).
         src2: usize,
+        /// Math selector.
         sel1: u32,
+        /// Destination register.
         dst: usize,
+        /// Merge selector.
         sel2: u32,
     },
 }
 
 /// The random program of one period, "compiled" once (identical for all loops).
-#[derive(Clone, Debug)]
-struct Program {
-    ops: Vec<Op>,
-    dag_merges: [(usize, u32); DAG_LOADS],
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// Cache and math ops in execution order.
+    pub ops: Vec<Op>,
+    /// `(dst, sel)` of the `DAG_LOADS` merges at the end of each loop; word `i` of the
+    /// lane's DAG load merges into `dst` (the first one always into register 0).
+    pub dag_merges: [(usize, u32); DAG_LOADS],
+}
+
+/// The program of period `prog_seed` (= `height / period_length`) under `params`: the
+/// exact op sequence [`hash`] runs. For kernel generators and their tests.
+pub fn period_program(params: &ProgPowParams, prog_seed: u64) -> Program {
+    compile(
+        prog_seed,
+        usize::try_from(params.cnt_cache).unwrap_or(0),
+        usize::try_from(params.cnt_math).unwrap_or(0),
+    )
 }
 
 /// Reject parameter sets the verifier must never run (zero counts, absurd sizes).
@@ -923,6 +970,32 @@ mod cache_tests {
             assert_eq!(h.join().ok(), Some(true));
         }
         assert_eq!(c.builds(), 1 + 4);
+    }
+
+    #[test]
+    fn period_program_is_the_verifiers_program() {
+        let p = PROGPOW_BBC_PROPOSED;
+        for seed in [0u64, 1, 3, 4, 3749, u64::from(u32::MAX) + 7] {
+            let prog = period_program(&p, seed);
+            let n = usize::try_from(p.cnt_cache + p.cnt_math).unwrap();
+            assert_eq!(prog.ops.len(), n);
+            assert_eq!(prog.dag_merges[0].0, 0);
+            for op in &prog.ops {
+                if let Op::Math { src1, src2, .. } = op {
+                    assert_ne!(src1, src2);
+                }
+            }
+            assert_eq!(prog, compile(seed, 12, 20));
+        }
+        assert_ne!(period_program(&p, 0), period_program(&p, 1));
+        // The DAG view matches the light evaluation's L1 prefix.
+        let ctx =
+            EpochContext::build_with(SeedKind::Bbc, 0, DATASET_PARENTS, tiny().params).unwrap();
+        let e0 = ctx.dag_entry_words(0);
+        assert_eq!(&e0[..], &ctx.l1_words()[..64]);
+        assert_eq!(ctx.l1_words().len(), CACHE_WORDS);
+        let n = ctx.light_cache().items().len() * 64;
+        assert!(n <= 1 << 20 && n > (1 << 20) - 4096);
     }
 
     #[test]

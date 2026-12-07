@@ -9,6 +9,7 @@
 #![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
 pub mod amount;
+pub mod coinbase;
 pub mod encode;
 pub mod header;
 pub mod params;
@@ -16,6 +17,7 @@ pub mod tx;
 
 pub use amount::Amount;
 pub use bbc_crypto::{Address, Hash32, Network};
+pub use coinbase::coinbase_id;
 pub use header::BlockHeader;
 pub use params::ChainParams;
 pub use tx::{Action, SignedTx, TxBody, Witness};

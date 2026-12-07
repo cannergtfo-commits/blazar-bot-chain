@@ -15,12 +15,52 @@ commits to — is:
    VM host imports (`unsafe extern` with `safe fn` items) and the `export!` macro emits
    `#[unsafe(no_mangle)]`. That code runs only inside the VM sandbox; `scripts/check-unsafe.sh`
    fails on any other `unsafe` under `contracts/`.
+   The second, off-by-default exception is **GPU driver FFI** (see below).
 4. Require independent review (head-of-security agent) per track before merge, then a
    professional external audit before any mainnet with real value.
 5. Run fuzzing, property tests and an adversarial testnet continuously.
 6. Ship a bug bounty sized to TVL once mainnet exists, and an incident runbook.
 
 Until those gates are green, treat every binary as experimental and keep funds at zero.
+
+## GPU driver FFI (`crates/bbc-gpu-ffi`, features `cuda` / `opencl`)
+
+Talking to a GPU means calling the vendor driver (CUDA driver API + NVRTC, or an OpenCL
+ICD) through `cudarc` / `opencl3` / `libloading`. Kernel launches, OpenCL argument binding
+and Windows DLL loading are inherently `unsafe`: the compiler cannot check that host
+arguments match the kernel signature. Policy:
+
+* **All** of it lives in one small crate, `crates/bbc-gpu-ffi`, the only workspace crate
+  allowed to use `unsafe`. Its `[lints]` tables equal the workspace tables except
+  `unsafe_code = "allow"`, `unsafe_op_in_unsafe_fn = "deny"` and clippy
+  `undocumented_unsafe_blocks = "deny"` (every `unsafe` block carries a `// SAFETY:`
+  comment). The driver code is behind the `cuda` / `opencl` features (off by default;
+  node builds never enable them). Kernel source can only be assembled inside the crate
+  from fixed templates, numeric shape parameters and an identifier-allowlisted loop body,
+  so the entry signatures the `unsafe` launch code relies on cannot be changed from outside.
+* Every other crate, including `bbc-miner-gpu` (DAG layout, launch sizing, kernel
+  generation) and `bbc-miner`, keeps `unsafe_code = "forbid"`, which no in-source
+  attribute can lower. `scripts/check-unsafe.sh` closes the remaining escape hatches and
+  fails CI on: any crate not inheriting the workspace lints (other than the FFI crate's
+  pinned tables); any mention of `unsafe_code` in another crate's sources; build scripts
+  (`build.rs` / `build =`); `#[path = …]` (also via `cfg_attr`) and `include!`;
+  `.cargo/config(.toml)` rustflags or rustc wrappers, `rustflags` in a manifest, and
+  lint-lowering flags (`--cap-lints`, `-A`, `-W`) or extra `RUSTFLAGS` in CI scripts and
+  workflows; and any attribute in the FFI crate that lowers the unsafe-documentation lints.
+  Each bypass has a test (`tests/adversarial/tests/t6_miner.rs`).
+* **DLL planting (Windows):** the miner calls `SetDefaultDllDirectories(System32)` first
+  thing, so the driver (`nvcuda.dll`) and `OpenCL.dll` load only from `System32`. NVRTC
+  (not a system DLL) is loaded only by absolute path (`--nvrtc`, `BBC_NVRTC_PATH`,
+  `CUDA_PATH`), after checking the open, share-locked file is Authenticode-signed by NVIDIA
+  or matches a pinned SHA3-256 of an NVIDIA CUDA 12 release (NVIDIA ships NVRTC unsigned)
+  or a user-supplied hash, and must report version 12.x. Details: docs/MINING.md.
+  Static imports of a release `.exe` must additionally be linked with
+  `/DEPENDENTLOADFLAG:0x800` (release pipeline item; not yet built).
+* The miner is **not consensus code** and holds **no keys**. Every GPU result is
+  re-verified on the CPU by `bbc-pow` before it is submitted, so a kernel or FFI bug can
+  lose hashrate or crash the miner but cannot produce an invalid block or move funds.
+* Driver libraries are loaded at runtime from the system; nothing is downloaded. Kernel
+  source is generated locally from the verifier's own parameters.
 
 ## Scope
 

@@ -215,17 +215,150 @@ pub struct CallResult {
     pub error: Option<String>,
 }
 
-/// Mining template.
+/// getwork protocol version served by [`Work`].
+pub const WORK_VERSION: u32 = 2;
+
+/// Mining template (getwork v2, docs/MINING-RPC.md). Everything a miner needs to rebuild
+/// and check the header it mines (R-T6-M3): chain identity, the full header minus
+/// nonce/mix, and the coinbase outputs with their Merkle branch into `tx_root`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Work {
+    /// Protocol version ([`WORK_VERSION`]).
+    pub version: u32,
+    /// `testnet` / `regtest` / `mainnet`.
+    pub network: String,
+    /// Chain id (also in the header).
+    pub chain_id: u32,
+    /// Genesis block id (hex).
+    pub genesis_hash: String,
+    /// PoW algorithm label (`progpow-0.9.4-bbc`, `dev-sha3`).
+    pub algo: String,
+    /// ProgPoW epoch of `height` (`height / epoch_length`).
+    pub epoch: u64,
     /// Template id (hex).
     pub template: String,
-    /// PoW pre-image hash (hex).
+    /// PoW pre-image hash (hex): `BlockHeader::pow_preimage_hash` of `header`.
     pub pow_preimage: String,
     /// Height.
     pub height: u64,
     /// Target (hex, big-endian 32 bytes).
     pub target: String,
+    /// Header fields except nonce and mix.
+    pub header: WorkHeader,
+    /// Coinbase outputs (leaf 0 of `tx_root`, see `bbc_types::coinbase`).
+    pub coinbase: WorkCoinbase,
+    /// Merkle siblings proving the coinbase leaf (hex, bottom-up).
+    pub coinbase_branch: Vec<String>,
+    /// Leaves in `tx_root` (coinbase plus transactions).
+    pub tx_count: u64,
+}
+
+/// Header fields of a template (big numbers as strings).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkHeader {
+    /// Header version.
+    pub version: u32,
+    /// Chain id.
+    pub chain_id: u32,
+    /// Height.
+    pub height: u64,
+    /// Parent id (hex).
+    pub prev_id: String,
+    /// Timestamp (seconds).
+    pub timestamp: u64,
+    /// Transactions root (hex).
+    pub tx_root: String,
+    /// State root (hex).
+    pub state_root: String,
+    /// Receipts root (hex).
+    pub receipts_root: String,
+    /// Target (hex, big-endian 32 bytes).
+    pub target: String,
+    /// Base fee (decimal string; u128).
+    pub base_fee: String,
+    /// Gas used.
+    pub gas_used: u64,
+    /// Gas limit.
+    pub gas_limit: u64,
+}
+
+/// Coinbase of a template.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkCoinbase {
+    /// Outputs, in order.
+    pub outputs: Vec<WorkOutput>,
+}
+
+/// One coinbase output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkOutput {
+    /// bech32m address.
+    pub address: String,
+    /// Amount in base units (decimal string; u128).
+    pub amount: String,
+}
+
+impl Work {
+    /// Build a v2 template: sets `header.tx_root` to the Merkle root of
+    /// `[coinbase_id(outputs), tx_ids...]` and derives `pow_preimage` from the result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        params: &bbc_types::ChainParams,
+        genesis: &Hash32,
+        template: &Hash32,
+        mut header: bbc_types::BlockHeader,
+        outputs: &[(bbc_types::Address, u128)],
+        tx_ids: &[Hash32],
+    ) -> Work {
+        use bbc_crypto::hash::{merkle_branch_first, merkle_root};
+        let cb = bbc_types::coinbase_id(header.chain_id, header.height, outputs);
+        let mut leaves = Vec::with_capacity(tx_ids.len().saturating_add(1));
+        leaves.push(cb);
+        leaves.extend_from_slice(tx_ids);
+        header.tx_root = merkle_root(&leaves);
+        let hex32 = |h: &Hash32| h.to_hex();
+        let target = hex::encode(header.target.to_be_bytes::<32>());
+        Work {
+            version: WORK_VERSION,
+            network: crate::mock::network_name(params.network).to_string(),
+            chain_id: params.chain_id,
+            genesis_hash: genesis.to_hex(),
+            algo: params.pow.algo_name().to_string(),
+            epoch: header
+                .height
+                .checked_div(params.progpow.epoch_length)
+                .unwrap_or(0),
+            template: template.to_hex(),
+            pow_preimage: header.pow_preimage_hash().to_hex(),
+            height: header.height,
+            target: target.clone(),
+            coinbase: WorkCoinbase {
+                outputs: outputs
+                    .iter()
+                    .map(|(a, v)| WorkOutput {
+                        address: a.encode(params.network),
+                        amount: v.to_string(),
+                    })
+                    .collect(),
+            },
+            coinbase_branch: merkle_branch_first(&leaves).iter().map(hex32).collect(),
+            tx_count: u64::try_from(leaves.len()).unwrap_or(u64::MAX),
+            header: WorkHeader {
+                version: header.version,
+                chain_id: header.chain_id,
+                height: header.height,
+                prev_id: header.prev_id.to_hex(),
+                timestamp: header.timestamp,
+                tx_root: header.tx_root.to_hex(),
+                state_root: header.state_root.to_hex(),
+                receipts_root: header.receipts_root.to_hex(),
+                target,
+                base_fee: header.base_fee.to_string(),
+                gas_used: header.gas_used,
+                gas_limit: header.gas_limit,
+            },
+        }
+    }
 }
 
 /// `bbc_submitWork` outcome.

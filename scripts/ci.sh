@@ -20,6 +20,12 @@ need_version() { # tool, expected, actual-version-line
 
 step "fmt";     cargo fmt --all -- --check
 step "clippy";  cargo clippy --workspace --all-targets --all-features -- -D warnings
+# The Windows-only FFI paths (DLL search hardening, Authenticode, LoadLibraryExW) do not
+# compile on Linux; lint them for the MSVC target when it is installed (no linker needed).
+if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-msvc; then
+  step "clippy (Windows target: GPU FFI)"
+  cargo clippy --locked --target x86_64-pc-windows-msvc -p bbc-gpu-ffi -p bbc-miner-gpu --all-features -- -D warnings
+else echo "note: rustup target x86_64-pc-windows-msvc not installed; Windows FFI clippy skipped"; fi
 step "build";   cargo build --workspace --all-features
 step "test";    cargo test --workspace --all-features
 step "no unsafe outside allow-list"; scripts/check-unsafe.sh

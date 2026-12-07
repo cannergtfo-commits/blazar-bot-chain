@@ -156,6 +156,12 @@ impl core::fmt::Debug for LightCache {
 }
 
 impl LightCache {
+    /// The cache items (16 little-endian words each), as uploaded to a GPU for DAG
+    /// generation (track T6). Read-only.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
     /// Build the light cache of `size_bytes` from `seed` (Ethash `mkcache`).
     /// `None` if the size is not a positive multiple of 64 bytes.
     pub fn build(seed: &[u8; 32], size_bytes: u64) -> Option<LightCache> {

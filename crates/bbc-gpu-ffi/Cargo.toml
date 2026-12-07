@@ -1,0 +1,55 @@
+[package]
+name = "bbc-gpu-ffi"
+description = "Blazar Bot Chain GPU driver FFI: the ONLY workspace crate allowed to use unsafe (CUDA driver + NVRTC, OpenCL, Windows DLL loading), plus kernel-source assembly with fixed entry signatures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Off by default: without features this crate is only safe code (kernel-source assembly,
+# NVRTC path discovery) and the Windows DLL-search hardening call.
+cuda = ["dep:cudarc", "dep:libloading", "dep:sha3"]
+opencl = ["dep:opencl3"]
+
+[dependencies]
+# Driver API loaded at runtime (no CUDA toolkit needed to build). The `nvrtc` feature is
+# needed only for the `Ptx` type that `load_module` takes: NVRTC itself is loaded and
+# called by src/nvrtc.rs from an absolute, verified path, never through cudarc.
+cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
+# OpenCL ICD loader opened at runtime (`dynamic`): no OpenCL SDK needed to build.
+opencl3 = { version = "=0.12.4", optional = true, default-features = false, features = ["dynamic"] }
+# Loads NVRTC by absolute path (already in the tree via cudarc).
+libloading = { version = "=0.9.1", optional = true }
+# Hash pins for NVRTC DLLs that NVIDIA ships without an Authenticode signature.
+sha3 = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# SetDefaultDllDirectories, LoadLibraryExW flags, WinVerifyTrust (already in the tree via tokio).
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Storage_FileSystem"] }
+
+# Own lint table. scripts/check-unsafe.sh requires it to equal [workspace.lints] except:
+# unsafe_code = "allow" (this crate is the audited FFI boundary), unsafe_op_in_unsafe_fn =
+# "deny", and clippy undocumented_unsafe_blocks = "deny" (every unsafe block needs a
+# `// SAFETY:` comment). Every other crate keeps unsafe_code = "forbid".
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "deny"

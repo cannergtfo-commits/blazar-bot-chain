@@ -265,6 +265,21 @@ thresholds:
   benchmarks must cover NVIDIA and AMD across 2-3 generations before the ProgPoW
   parameters are finalised (SPEC §4.1.1).
 
+**Status (Wave 2, branch `wave2-t6-miner`, not yet reviewed):**
+* ✅ Multithreaded CPU backend (`bbc-miner`, `unsafe` forbidden); mined headers verified by
+  `bbc-pow` in tests; regtest dev-PoW mode for fast tests.
+* ✅ getwork client + mock node end-to-end (spec: docs/MINING-RPC.md); bech32m payout
+  address only, mainnet refused; `--json` telemetry validated against
+  `telemetry.schema.json`; no-private-key scan test.
+* ✅ Per-period CUDA/OpenCL kernel generation from the verifier's `period_program`;
+  CPU proof: C-text emulator (10^4 random triples, 0 mismatches), host-compiled C
+  helpers, libclang syntax check of both backends.
+* 🟡 CUDA / OpenCL host backends compile (features off by default) but are **untested on
+  hardware**; `tests/kernel_vs_verifier.rs` is written and skips without a GPU.
+* 🟡 D7 benchmark tool + plan (docs/BENCHMARKS-D7.md); RTX 2070 Super run pending owner
+  approval; AMD runs not scheduled.
+* ❌ stratum-TLS client, localhost control API with token: not started.
+
 ## T7 Agent API (`bbc-rpc`, `bbc-mcp`)
 **Interfaces:** ✅ `METHODS` table, `errors`, ✅ `bbc_mcp::tools`.
 
