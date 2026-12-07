@@ -37,6 +37,8 @@ pub struct NodeProc {
     pub dir: PathBuf,
     pub p2p: SocketAddr,
     pub rpc_addr: SocketAddr,
+    /// Loopback MCP listener (`mcp_bind`, read tools only).
+    pub mcp_addr: SocketAddr,
     pub opts: NodeOpts,
     pub seed_hex: String,
     pub child: Option<Child>,
@@ -125,6 +127,13 @@ impl Network {
                 .parse()
                 .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0))),
             rpc_addr: SocketAddr::new(ip, rpc_port),
+            mcp_addr: SocketAddr::from((
+                [127, 0, 0, 1],
+                TcpListener::bind("127.0.0.1:0")
+                    .and_then(|l| l.local_addr())
+                    .map(|a| a.port())
+                    .unwrap_or(0),
+            )),
             dir,
             opts,
             seed_hex: random_hex32(),
@@ -144,7 +153,8 @@ impl Network {
         let mut s = format!(
             "network = \"regtest\"\ndata_dir = \"{}\"\np2p_bind = \"{}\"\nrpc_bind = \"{}\"\n\
              rpc_allow_writes = {}\nrpc_peer_list = true\nconnect = [{}]\nseeds = []\n\
-             genesis_timestamp = {}\nnode_key_seed = \"{}\"\nrecovery_full_pow = {}\n\n\
+             genesis_timestamp = {}\nnode_key_seed = \"{}\"\nrecovery_full_pow = {}\n\
+             mcp_bind = \"{}\"\n\n\
              [limits]\nmax_reorg_depth = {}\nstate_snapshot_interval = 16\nstate_snapshots_kept = 2\n\
              peer_msgs_per_sec = 5000.0\npeer_bytes_per_sec = 200000000.0\npeer_txs_per_sec = 5000.0\n",
             n.dir.join("data").display(),
@@ -155,6 +165,7 @@ impl Network {
             self.genesis_ts,
             n.seed_hex,
             n.opts.recovery_full_pow,
+            n.mcp_addr,
             n.opts.max_reorg_depth,
         );
         if let Some((burst, per_sec)) = n.opts.rpc_limits {

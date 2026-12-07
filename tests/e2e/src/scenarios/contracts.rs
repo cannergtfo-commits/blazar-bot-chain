@@ -1,7 +1,7 @@
 //! Contracts: the repo's example wasm (token, NFT, game) deployed and driven by signed
 //! transactions, plus gas limits, out-of-gas, reentrancy and malicious modules.
-//! State is observed only through receipts, balances and storage deposits (the node RPC
-//! has no contract read call and no receipt events yet: reported as NOT IMPLEMENTED).
+//! State is observed through receipts, balances, storage deposits, `bbc_call` and
+//! receipt events.
 
 use crate::chain::{BBC, Ctx, GWEI};
 use crate::client::{codes, u128_of};

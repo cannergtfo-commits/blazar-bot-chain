@@ -3,7 +3,7 @@
 
 use crate::chain::{BBC, Ctx};
 use crate::client::u128_of;
-use crate::report::{Fail, NotImpl, Outcome, Pass};
+use crate::report::{Outcome, Pass};
 use crate::{ensure, tri};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -310,15 +310,116 @@ pub fn mcp(c: &mut Ctx) -> Outcome {
     ))
 }
 
-pub fn mcp_node(_c: &mut Ctx) -> Outcome {
-    NotImpl("MCP against a live node: the only MCP binary (bbc-mcp-dev) serves the in-memory mock chain; bbc-node has no MCP listener and there is no node-backed MCP launcher, so MCP answers cannot be compared with a node's JSON-RPC/REST (tracks T7/T13).".into())
+pub fn mcp_node(c: &mut Ctx) -> Outcome {
+    // bbc-node serves MCP on its loopback `mcp_bind` (read tools only).
+    let url = format!("http://{}/mcp", c.net.nodes[0].mcp_addr);
+    let mcp = |id: i64, method: &str, params: Value| -> Result<Value, String> {
+        let r = crate::http::post_json(
+            &url,
+            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )?;
+        r.json()
+    };
+    let init = tri!(mcp(
+        1,
+        "initialize",
+        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bbc-e2e","version":"0"}})
+    ));
+    ensure!(
+        init["result"]["serverInfo"]["name"] == "bbc-mcp",
+        "initialize {init}"
+    );
+    let list = tri!(mcp(2, "tools/list", json!({})));
+    let tools: Vec<String> = list["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    ensure!(
+        tools.iter().any(|t| t == "bbc_get_balance"),
+        "tools {tools:?}"
+    );
+    ensure!(
+        !tools.iter().any(|t| t.starts_with("admin")
+            || t.contains("send_raw")
+            || t.contains("submit_work")
+            || t.contains("sign")
+            || t.contains("wallet")),
+        "write/admin/signing tool exposed: {tools:?}"
+    );
+    let w1 = c.kv_wallet("w1");
+    let tool = |id: i64, name: &str, args: Value| -> Result<Value, String> {
+        let r = mcp(id, "tools/call", json!({"name": name, "arguments": args}))?;
+        if r["result"]["isError"] != false {
+            return Err(format!("{name}: {r}"));
+        }
+        Ok(r["result"]["structuredContent"]["result"].clone())
+    };
+    let bal_mcp = tri!(tool(3, "bbc_get_balance", json!({"address": w1})));
+    let bal_rpc = tri!(c.rpc(0).call("bbc_getBalance", json!([w1])));
+    ensure!(bal_mcp == bal_rpc, "balance MCP {bal_mcp} vs RPC {bal_rpc}");
+    let ci_mcp = tri!(tool(4, "bbc_chain_info", json!({})));
+    ensure!(
+        ci_mcp["genesis_id"] == c.genesis_hex && ci_mcp["chain_id"] == c.chain_id,
+        "chain info {ci_mcp}"
+    );
+    let r = tri!(mcp(
+        5,
+        "tools/call",
+        json!({"name":"bbc_send_raw_transaction","arguments":{"tx":"00"}})
+    ));
+    ensure!(r.get("error").is_some(), "write tool callable: {r}");
+    // A rebound Host header is refused (DNS rebinding guard).
+    let addr = c.net.nodes[0].mcp_addr;
+    let head = "POST /mcp HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+    let r = tri!(crate::http::raw(
+        addr,
+        head,
+        b"{}",
+        std::time::Duration::from_secs(10)
+    ));
+    ensure!(r.status == 403, "rebound Host: {}", r.status);
+    Pass(format!(
+        "live-node MCP on {addr}: {} read tools, balance/chain info equal RPC, no write/admin/signing tools, rebound Host refused",
+        tools.len()
+    ))
 }
 
 pub fn token_balances(c: &mut Ctx) -> Outcome {
+    // C7 left w1 with a native token and an item.
     let w1 = c.kv_wallet("w1");
     let tb = tri!(c.rpc(0).call("bbc_getTokenBalances", json!([w1])));
-    if tb["items"].as_array().is_some_and(|a| a.is_empty()) {
-        return NotImpl("bbc_getTokenBalances returns an empty page on the node: holdings (native token/NFT modules 1-2) are not implemented".into());
+    let items = tb["items"].as_array().cloned().unwrap_or_default();
+    ensure!(items.len() >= 2, "w1 holdings {tb}");
+    if let Some(tok) = c.kv.get("native_token") {
+        ensure!(
+            items
+                .iter()
+                .any(|x| x["module"] == 1 && x["asset"] == tok.as_str()),
+            "native token missing: {tb}"
+        );
     }
-    Fail(format!("unexpected holdings {tb}"))
+    ensure!(items.iter().any(|x| x["module"] == 2), "item missing: {tb}");
+    // Paging: limit 1 returns a cursor, and following it yields the same items.
+    let mut paged = Vec::new();
+    let mut cur: Option<String> = None;
+    for _ in 0..10 {
+        let p = match &cur {
+            None => json!([w1, null, 1]),
+            Some(k) => json!([w1, k, 1]),
+        };
+        let r = tri!(c.rpc(0).call("bbc_getTokenBalances", p));
+        paged.extend(r["items"].as_array().cloned().unwrap_or_default());
+        match r["next_cursor"].as_str() {
+            Some(k) => cur = Some(k.to_string()),
+            None => break,
+        }
+    }
+    ensure!(paged == items, "paged {paged:?} vs {items:?}");
+    Pass(format!(
+        "{} holdings (token + item), cursor paging consistent",
+        items.len()
+    ))
 }

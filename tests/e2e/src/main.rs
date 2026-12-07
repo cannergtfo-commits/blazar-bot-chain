@@ -296,7 +296,7 @@ fn run_local(args: &[String], rep: &mut Report) -> String {
         "C7",
         "contracts",
         "native modules 1-4 and session keys",
-        || basic::not_impl_native(&mut c),
+        || scenarios::native::native_and_sessions(&mut c),
     );
     rep.run(
         "A1",
