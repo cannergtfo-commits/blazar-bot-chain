@@ -36,6 +36,9 @@ fn main() {
     if let Err(e) = cfg.validate() {
         fail(&e.to_string());
     }
+    if let Err(e) = bbc_node::logging::init(&cfg.log) {
+        fail(e);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -52,13 +55,22 @@ fn main() {
             id.to_hex(),
             bbc_p2p::PROTOCOL_VERSION,
         );
+        tracing::info!(
+            target: "bbc_node",
+            version = env!("CARGO_PKG_VERSION"),
+            network = %cfg.network,
+            p2p = %p2p,
+            node_id = %node.identity.id().to_hex(),
+            height = h,
+            rpc = cfg.rpc,
+            rpc_bind = %cfg.rpc_bind,
+            rpc_writes = cfg.rpc_allow_writes,
+            rpc_peer_list = cfg.rpc_peer_list,
+            "node started"
+        );
         if cfg.rpc {
             let backend = Arc::new(bbc_node::rpc::NodeBackend::new(node.clone()));
-            let mut sc = bbc_rpc::server::ServerConfig {
-                bind: cfg.rpc_bind,
-                ..bbc_rpc::server::ServerConfig::default()
-            };
-            sc.api.allow_writes = cfg.rpc_allow_writes;
+            let sc = bbc_node::rpc::server_config(&cfg);
             if let Err(e) = bbc_rpc::server::serve(backend, sc).await {
                 fail(&e.to_string());
             }

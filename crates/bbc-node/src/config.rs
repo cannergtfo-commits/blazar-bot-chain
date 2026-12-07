@@ -63,6 +63,11 @@ pub struct Limits {
     pub max_pending_handshakes_per_ip: usize,
     /// Seconds a `GetTxs` request may stay unanswered before another peer may be asked.
     pub tx_request_secs: u64,
+    /// Blocks between **persistent** state snapshots (start-up replays at most this many
+    /// blocks). Default 500.
+    pub state_snapshot_interval: u64,
+    /// Persistent snapshots kept on the active chain (older ones are deleted). Default 2.
+    pub state_snapshots_kept: usize,
 }
 
 impl Default for Limits {
@@ -94,12 +99,88 @@ impl Default for Limits {
             max_pending_handshakes: 64,
             max_pending_handshakes_per_ip: 8,
             tx_request_secs: 30,
+            state_snapshot_interval: 500,
+            state_snapshots_kept: 2,
+        }
+    }
+}
+
+/// JSON-RPC rate limits (`[rpc_limits]`). Every client is keyed by IP (IPv6 by /64).
+///
+/// * `burst` / `per_sec`: the general budget, for every caller and every method
+///   (per-method cost weights apply; `bbc_getWork` / `bbc_submitWork` cost 2).
+/// * `mining_burst` / `mining_per_sec`: a **separate** budget used only for requests made
+///   up entirely of `bbc_getWork` / `bbc_submitWork` from a loopback peer on a loopback
+///   listener, and only when `rpc_allow_writes` is on (mining enabled). A local miner then
+///   never competes with (or starves) other local clients, and remote callers stay on the
+///   strict general budget (they cannot call the mining methods at all).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RpcLimits {
+    /// General bucket size (tokens). Default 100.
+    pub burst: u32,
+    /// General refill (tokens per second). Default 20.
+    pub per_sec: u32,
+    /// Max tracked clients (fail closed when full). Default 65,536.
+    pub max_clients: usize,
+    /// Local mining bucket size. Default 2,000.
+    pub mining_burst: u32,
+    /// Local mining refill per second. Default 1,000.
+    pub mining_per_sec: u32,
+    /// Max in-flight RPC requests. Default 256.
+    pub max_concurrency: usize,
+}
+
+impl Default for RpcLimits {
+    fn default() -> Self {
+        RpcLimits {
+            burst: 100,
+            per_sec: 20,
+            max_clients: 65_536,
+            mining_burst: 2_000,
+            mining_per_sec: 1_000,
+            max_concurrency: 256,
+        }
+    }
+}
+
+impl RpcLimits {
+    /// Range checks (no limit can be switched off with 0 or a huge value).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        range(self.burst, 1, 10_000, "rpc_limits.burst")?;
+        range(self.per_sec, 1, 10_000, "rpc_limits.per_sec")?;
+        range(self.max_clients, 16, 1_000_000, "rpc_limits.max_clients")?;
+        range(self.mining_burst, 2, 100_000, "rpc_limits.mining_burst")?;
+        range(self.mining_per_sec, 1, 50_000, "rpc_limits.mining_per_sec")?;
+        range(self.max_concurrency, 1, 4_096, "rpc_limits.max_concurrency")?;
+        if self.per_sec > self.burst || self.mining_per_sec > self.mining_burst {
+            return Err(ConfigError::Range("rpc_limits: per_sec above burst"));
+        }
+        Ok(())
+    }
+
+    /// The general limiter config.
+    pub fn general(&self) -> bbc_rpc::ratelimit::RateConfig {
+        bbc_rpc::ratelimit::RateConfig {
+            burst: self.burst,
+            per_sec: self.per_sec,
+            max_clients: self.max_clients,
+        }
+    }
+
+    /// The local-mining limiter config.
+    pub fn mining(&self) -> bbc_rpc::ratelimit::RateConfig {
+        bbc_rpc::ratelimit::RateConfig {
+            burst: self.mining_burst,
+            per_sec: self.mining_per_sec,
+            // Loopback only: a handful of keys (127.0.0.0/8 addresses, ::1).
+            max_clients: 1_024,
         }
     }
 }
 
 /// Node configuration.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodeConfig {
     /// `regtest` or `testnet` (mainnet does not exist and is refused).
@@ -114,6 +195,13 @@ pub struct NodeConfig {
     pub rpc: bool,
     /// Allow write methods (sendRawTransaction, submitWork).
     pub rpc_allow_writes: bool,
+    /// RPC rate limits.
+    pub rpc_limits: RpcLimits,
+    /// Serve the read-only peer list (`admin_peers`, `GET /admin/peers`) to loopback
+    /// callers without an admin token. Never served to remote callers. Default off.
+    pub rpc_peer_list: bool,
+    /// Logging (`[log]`; env `BBC_LOG` / `BBC_LOG_FORMAT` override).
+    pub log: crate::logging::LogConfig,
     /// Peers to always keep connected (exempt from the netgroup rule).
     pub connect: Vec<SocketAddr>,
     /// Seed addresses for the address manager.
@@ -132,8 +220,11 @@ pub struct NodeConfig {
     /// Regtest genesis allocations (bech32m address, decimal base units).
     pub genesis_alloc: Vec<(String, String)>,
     /// Node key seed (hex, 32 bytes) for a stable node id; random if absent.
-    /// Never logged.
+    /// Never logged (the `Debug` impl redacts it).
     pub node_key_seed: Option<String>,
+    /// Re-verify the PoW of every stored header at start-up instead of trusting headers
+    /// at or below a verified persistent snapshot. Default off.
+    pub recovery_full_pow: bool,
     /// Limits.
     pub limits: Limits,
 }
@@ -147,6 +238,9 @@ impl Default for NodeConfig {
             rpc_bind: SocketAddr::from(([127, 0, 0, 1], 8_645)),
             rpc: true,
             rpc_allow_writes: false,
+            rpc_limits: RpcLimits::default(),
+            rpc_peer_list: false,
+            log: crate::logging::LogConfig::default(),
             connect: Vec::new(),
             seeds: Vec::new(),
             listen: true,
@@ -155,8 +249,39 @@ impl Default for NodeConfig {
             genesis_timestamp: 1_767_225_600, // 2026-01-01T00:00:00Z
             genesis_alloc: Vec::new(),
             node_key_seed: None,
+            recovery_full_pow: false,
             limits: Limits::default(),
         }
+    }
+}
+
+impl std::fmt::Debug for NodeConfig {
+    /// Redacts `node_key_seed` (a secret: it is the node's long-term identity key).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("network", &self.network)
+            .field("data_dir", &self.data_dir)
+            .field("p2p_bind", &self.p2p_bind)
+            .field("rpc_bind", &self.rpc_bind)
+            .field("rpc", &self.rpc)
+            .field("rpc_allow_writes", &self.rpc_allow_writes)
+            .field("rpc_limits", &self.rpc_limits)
+            .field("rpc_peer_list", &self.rpc_peer_list)
+            .field("log", &self.log)
+            .field("connect", &self.connect)
+            .field("seeds", &self.seeds)
+            .field("listen", &self.listen)
+            .field("checkpoint", &self.checkpoint)
+            .field("min_chain_work", &self.min_chain_work)
+            .field("genesis_timestamp", &self.genesis_timestamp)
+            .field("genesis_alloc", &self.genesis_alloc.len())
+            .field(
+                "node_key_seed",
+                &self.node_key_seed.as_ref().map(|_| "<redacted>"),
+            )
+            .field("recovery_full_pow", &self.recovery_full_pow)
+            .field("limits", &self.limits)
+            .finish()
     }
 }
 
@@ -277,6 +402,13 @@ impl NodeConfig {
             "limits.max_pending_handshakes_per_ip",
         )?;
         range(l.tx_request_secs, 1, 3_600, "limits.tx_request_secs")?;
+        range(
+            l.state_snapshot_interval,
+            16,
+            1_000_000,
+            "limits.state_snapshot_interval",
+        )?;
+        range(l.state_snapshots_kept, 1, 16, "limits.state_snapshots_kept")?;
         if self.connect.len() > 64 || self.seeds.len() > 1_024 || self.genesis_alloc.len() > 10_000
         {
             return Err(ConfigError::Range("connect / seeds / genesis_alloc length"));
@@ -284,6 +416,8 @@ impl NodeConfig {
         if self.network != "regtest" && !self.genesis_alloc.is_empty() {
             return Err(ConfigError::Range("genesis_alloc is regtest-only"));
         }
+        self.rpc_limits.validate()?;
+        self.log.validate().map_err(ConfigError::Range)?;
         Ok(())
     }
 }
@@ -358,5 +492,46 @@ mod tests {
             NodeConfig::from_toml("network = \"testnet\"\ngenesis_alloc = [[\"x\", \"1\"]]"),
             Err(ConfigError::Range(_))
         ));
+    }
+
+    #[test]
+    fn rpc_limits_log_and_snapshot_settings_are_bounded() {
+        let c = NodeConfig::from_toml(
+            "rpc_peer_list = true\n[rpc_limits]\nburst = 50\nper_sec = 10\nmining_burst = 500\nmining_per_sec = 250\n[log]\nfilter = \"warn,bbc_node::net=debug\"\nformat = \"json\"\n[limits]\nstate_snapshot_interval = 100\nstate_snapshots_kept = 3\n",
+        )
+        .unwrap();
+        assert!(c.rpc_peer_list);
+        assert_eq!(c.rpc_limits.general().burst, 50);
+        assert_eq!(c.rpc_limits.mining().per_sec, 250);
+        assert_eq!(c.log.format, "json");
+        assert_eq!(c.limits.state_snapshot_interval, 100);
+        for bad in [
+            "[rpc_limits]\nper_sec = 0",
+            "[rpc_limits]\nburst = 0",
+            "[rpc_limits]\nburst = 1000000",
+            "[rpc_limits]\nmining_per_sec = 0",
+            "[rpc_limits]\nmining_per_sec = 100000",
+            "[rpc_limits]\nburst = 10\nper_sec = 20",
+            "[rpc_limits]\nmax_clients = 0",
+            "[rpc_limits]\nunknown = 1",
+            "[log]\nfilter = \"loud\"",
+            "[log]\nformat = \"xml\"",
+            "[limits]\nstate_snapshot_interval = 0",
+            "[limits]\nstate_snapshots_kept = 0",
+        ] {
+            assert!(NodeConfig::from_toml(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_the_node_key_seed() {
+        let seed = "ab".repeat(32);
+        let c = NodeConfig {
+            node_key_seed: Some(seed.clone()),
+            ..NodeConfig::default()
+        };
+        let d = format!("{c:?}");
+        assert!(!d.contains(&seed) && !d.contains("abab"), "{d}");
+        assert!(d.contains("<redacted>"));
     }
 }

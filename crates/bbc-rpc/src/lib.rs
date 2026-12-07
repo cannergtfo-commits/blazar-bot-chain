@@ -290,7 +290,7 @@ pub const METHODS: &[Method] = &[
         name: "admin_peers",
         rest: "GET /admin/peers",
         kind: Kind::Admin,
-        summary: "Connected peers (loopback listener + loopback peer + token only).",
+        summary: "Connected peers (loopback listener + loopback peer + token only; or loopback without a token when the node enables rpc_peer_list).",
         params: &[],
         cost: 1,
     },

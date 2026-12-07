@@ -203,7 +203,10 @@ impl Node {
         {
             let mut c = lock(&node.chain);
             c.set_min_chain_work(min_work);
-            c.recover(&node.gate, unix_now());
+            c.set_recovery_full_pow(node.cfg.recovery_full_pow);
+            let t = std::time::Instant::now();
+            let rep = c.recover(&node.gate, unix_now());
+            crate::logging::recovery(&rep, t.elapsed());
         }
         Ok(node)
     }
