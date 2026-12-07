@@ -986,7 +986,11 @@ impl PeerLoop {
                 self.remember_tx(w);
                 match node.submit_tx(*t, Some(self.key)) {
                     Ok(_) => self.useful(),
-                    Err(crate::chain::AdmitError::Invalid(_)) => self.bad(Violation::InvalidTx),
+                    Err(crate::chain::AdmitError::Invalid(e))
+                        if crate::chain::tx_error_is_provable(&e) =>
+                    {
+                        self.bad(Violation::InvalidTx)
+                    }
                     Err(_) => {}
                 }
             }

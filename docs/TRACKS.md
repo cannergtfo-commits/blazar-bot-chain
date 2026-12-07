@@ -104,6 +104,12 @@ received within one block interval, decide with T3 relay data).
   in ≥99% of runs.
 * Mempool memory stays bounded under a 10^6-tx flood.
 
+**Status (branch `wave2-t3-node`):** implemented; acceptance tests: `bbc-p2p`
+`mitm_relay_of_identity_proof_is_rejected`, `non_hybrid_groups_rejected`,
+`eclipse_simulation_keeps_an_honest_outbound_peer`; adversarial `million_tx_flood_stays_bounded`;
+codec fuzz targets `p2p_decode` and `p2p_handshake` (1 h runs logged in the branch report).
+Node wiring, limits and deferrals: [NODE.md](NODE.md).
+
 ## T4 State + Runtime (`bbc-state`, `bbc-runtime`)
 **Interfaces:**
 * ✅ `StateView`/`StateWrite`, `Account`, `MemoryState`.
@@ -293,6 +299,13 @@ thresholds:
 **Acceptance:**
 * A 4-node devnet in CI mines 100 blocks, survives the kill/restart of one node and a
   network partition, and converges.
+
+**Status (branch `wave2-t3-node`):** `crates/bbc-node/tests/devnet.rs` (in-process, real
+QUIC, file stores; runs in `scripts/ci.sh`). R-FE-M1 / R-FE-M1b items below: epoch window,
+max reorg depth and checkpoint floor, side-branch bound with least-work eviction plus IBD
+headers presync under `min_chain_work`, per-peer and global off-window build budgets,
+bounded verifier pool, separate pinned lane, `pin_tip_epoch` wired; tests listed in
+[NODE.md](NODE.md). Metrics and structured logs are deferred.
 
 **Header/PoW DoS requirements (security review R-FE-M1; T2 delivered the `bbc-pow` half:
 claimed-mix pre-check, single-flight builds, LRU with a pinned tip window). The node must

@@ -235,3 +235,26 @@ async fn file_store_recovers_after_restart() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn only_state_independent_tx_errors_are_scored() {
+    use bbc_node::chain::tx_error_is_provable;
+    use bbc_runtime::TxError;
+    for e in [
+        TxError::TooLarge,
+        TxError::WrongChain,
+        TxError::ReservedAddress,
+    ] {
+        assert!(tx_error_is_provable(&e), "{e:?}");
+    }
+    // Races with a new block can make an honest relay hit these: never scored.
+    for e in [
+        TxError::FeeTooLow,
+        TxError::InsufficientFunds,
+        TxError::Expired,
+        TxError::MissingKey,
+        TxError::KeyMismatch,
+    ] {
+        assert!(!tx_error_is_provable(&e), "{e:?}");
+    }
+}

@@ -178,6 +178,22 @@ pub struct ChainManager {
     pub rejects: RejectCache,
 }
 
+/// Tx errors that prove the relaying peer sent garbage whatever the state or timing
+/// (scored). Stateful ones (nonce, funds, fee vs base fee, expiry at the boundary, key
+/// registration races, signatures checked against a stored key) can hit honest relays in
+/// a race with a new block, so they are never scored.
+pub fn tx_error_is_provable(e: &TxError) -> bool {
+    matches!(
+        e,
+        TxError::TooLarge
+            | TxError::WrongChain
+            | TxError::GasLimitTooLow
+            | TxError::Overflow
+            | TxError::Unsupported
+            | TxError::ReservedAddress
+    )
+}
+
 fn tx_error_is_permanent(e: &TxError) -> bool {
     matches!(
         e,
