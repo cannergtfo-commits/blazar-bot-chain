@@ -376,9 +376,11 @@ pub struct PendingGuard {
 
 impl PendingGuard {
     /// Take a pending-handshake slot for `ip`, or `None` when the total or per-IP cap is
-    /// reached (the connection is then refused before any crypto work).
+    /// reached (the connection is then refused before any crypto work). The per-IP cap is
+    /// keyed by `ip_key` (R5N-c), so an IPv6 /64 cannot take a slot per address.
     fn take(node: &Arc<Node>, n: &mut NetState, ip: IpAddr) -> Option<PendingGuard> {
         let l = &node.cfg.limits;
+        let ip = ip_key(ip);
         let per_ip = n.pending_inbound.get(&ip).copied().unwrap_or(0);
         if n.pending_total >= l.max_pending_handshakes || per_ip >= l.max_pending_handshakes_per_ip
         {

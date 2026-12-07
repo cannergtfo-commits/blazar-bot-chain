@@ -107,7 +107,7 @@ async fn raw_peer(
 /// Expected fix: do not count solicited bytes toward OVERRUN_LIMIT (they are bounded by
 /// our own window), or size the byte budget from the request window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_bandwidth_bound_honest_sync_peer_is_disconnected() {
+async fn bandwidth_bound_honest_sync_peer_completes() {
     let n: u64 = 12_000;
     let g = unix_now() - SPACING * (n + 50);
     let a = Node::new(base_cfg(81, g)).unwrap();
@@ -216,7 +216,7 @@ async fn just_under_budget_peer_is_tolerated_not_scored() {
 /// cool-down only slows churn; concurrent abuse stays bounded by the netgroup and
 /// pending-handshake caps (8 inbound per netgroup, 8 pending per IP, 64 pending total).
 #[test]
-fn finding_cooldown_is_exact_ip_and_id() {
+fn cooldown_ipv6_is_keyed_by_64() {
     let cfg = base_cfg(86, unix_now());
     let mut n = NetState::new(&cfg, 7);
     let now = Instant::now();
@@ -333,7 +333,7 @@ fn parse_errors_never_echo_any_seed_fragment() {
 /// Mongolian free variation selector U+180B. Not exploitable today (no peer free text is
 /// logged); escaping all of Cf + Mn-invisibles via a table would close it.
 #[test]
-fn finding_logger_hand_list_misses_some_invisibles() {
+fn logger_escapes_invisibles_by_category() {
     use bbc_node::logging::{Filter, Format, Logger};
     #[derive(Clone, Default)]
     struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -369,7 +369,7 @@ fn finding_logger_hand_list_misses_some_invisibles() {
 /// still charged, so this is not a DoS; fix by dropping the id from `asked_blocks` on the
 /// first delivery too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_requested_block_credit_is_reusable_once() {
+async fn requested_block_credit_is_single_use() {
     let g = unix_now() - SPACING * 100;
     let c = Node::new(base_cfg(88, g)).unwrap();
     grow(&c, g, 3);
