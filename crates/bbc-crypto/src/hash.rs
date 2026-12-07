@@ -62,6 +62,10 @@ pub mod tags {
     /// public key hashes to it (different tag from [`ADDRESS`]), and the runtime refuses it
     /// as a sender or recipient, so only the consensus release moves its funds.
     pub const MINER_POOL: &str = "BBC/v1/miner-pool";
+    /// Coinbase commitment (chain id, height, payout outputs): leaf 0 of `tx_root`.
+    /// PROPOSAL from T6 (getwork v2, R-T6-M3); T3/T4 must adopt or replace it before a
+    /// node serves getwork v2 for real blocks.
+    pub const COINBASE: &str = "BBC/v1/coinbase";
 }
 
 /// `SHA3-256(len(tag) || tag || part_0 || part_1 || ...)`.
@@ -121,9 +125,90 @@ pub fn merkle_root(leaves: &[Hash32]) -> Hash32 {
     tagged_hash(tags::MERKLE_NODE, &[&count, top.as_bytes()])
 }
 
+/// Merkle branch proving leaf 0 of [`merkle_root`]`(leaves)`: the sibling at every level
+/// that has more than one node (index 0 is always the left node of the first pair).
+/// Empty for 0 or 1 leaves.
+pub fn merkle_branch_first(leaves: &[Hash32]) -> Vec<Hash32> {
+    let mut level: Vec<Hash32> = leaves
+        .iter()
+        .map(|l| tagged_hash(tags::MERKLE_LEAF, &[l.as_bytes()]))
+        .collect();
+    let mut branch = Vec::new();
+    while level.len() > 1 {
+        if let Some(s) = level.get(1) {
+            branch.push(*s);
+        }
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            match pair {
+                [a, b] => next.push(tagged_hash(
+                    tags::MERKLE_NODE,
+                    &[a.as_bytes(), b.as_bytes()],
+                )),
+                [a] => next.push(*a),
+                _ => {}
+            }
+        }
+        level = next;
+    }
+    branch
+}
+
+/// Root of a `count`-leaf tree whose leaf 0 is `first`, from its [`merkle_branch_first`]
+/// branch. `None` if `count` is 0 or the branch length does not match `count` (exactly
+/// `ceil(log2(count))` siblings).
+pub fn merkle_root_from_first(first: &Hash32, branch: &[Hash32], count: u64) -> Option<Hash32> {
+    if count == 0 {
+        return None;
+    }
+    let (mut n, mut depth) = (count, 0usize);
+    while n > 1 {
+        n = n.div_ceil(2);
+        depth = depth.checked_add(1)?;
+    }
+    if branch.len() != depth {
+        return None;
+    }
+    let mut node = tagged_hash(tags::MERKLE_LEAF, &[first.as_bytes()]);
+    for s in branch {
+        node = tagged_hash(tags::MERKLE_NODE, &[node.as_bytes(), s.as_bytes()]);
+    }
+    Some(tagged_hash(
+        tags::MERKLE_NODE,
+        &[&count.to_le_bytes(), node.as_bytes()],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merkle_first_leaf_branch_matches_root() {
+        for n in 1u8..=40 {
+            let leaves: Vec<Hash32> = (0..n).map(|i| Hash32([i.wrapping_add(7); 32])).collect();
+            let b = merkle_branch_first(&leaves);
+            let count = u64::from(n);
+            assert_eq!(
+                merkle_root_from_first(&leaves[0], &b, count),
+                Some(merkle_root(&leaves)),
+                "{n}"
+            );
+            // Wrong count, short/long branch, wrong first leaf: all rejected or different.
+            assert_ne!(
+                merkle_root_from_first(&Hash32([0xee; 32]), &b, count),
+                Some(merkle_root(&leaves))
+            );
+            if !b.is_empty() {
+                assert_eq!(merkle_root_from_first(&leaves[0], &b[1..], count), None);
+            }
+            let mut long = b.clone();
+            long.push(Hash32::ZERO);
+            assert_eq!(merkle_root_from_first(&leaves[0], &long, count), None);
+        }
+        assert_eq!(merkle_root_from_first(&Hash32::ZERO, &[], 0), None);
+        assert!(merkle_branch_first(&[]).is_empty());
+    }
 
     #[test]
     fn sha3_256_known_answer() {

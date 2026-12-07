@@ -13,6 +13,16 @@ pub enum PowKind {
     DevSha3,
 }
 
+impl PowKind {
+    /// Algorithm label used in getwork v2 (`algo`) and miner telemetry.
+    pub fn algo_name(self) -> &'static str {
+        match self {
+            PowKind::ProgPow094 => "progpow-0.9.4-bbc",
+            PowKind::DevSha3 => "dev-sha3",
+        }
+    }
+}
+
 /// ProgPoW tuning knobs that are free to differ per chain without touching the kernel's
 /// structure. `LANES` (16), `REGS` (32), `DAG_LOADS` (4) and the 16 KiB cache are fixed
 /// at compile time in `bbc-pow`: they shape the GPU kernel (warp layout, register file,
