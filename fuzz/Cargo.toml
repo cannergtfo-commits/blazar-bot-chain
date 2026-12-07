@@ -210,3 +210,11 @@ name = "config_seed_redaction"
 path = "fuzz_targets/config_seed_redaction.rs"
 test = false
 doc = false
+
+# Security review of node-ops-r3 (5ea783a, security/node-ops-r3): R4 escape-by-category.
+[[bin]]
+name = "log_category"
+path = "fuzz_targets/log_category.rs"
+test = false
+doc = false
+bench = false
