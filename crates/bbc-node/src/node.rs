@@ -460,8 +460,28 @@ impl Node {
     }
 
     /// Mining template for `payout` (kept for `submit_work`).
+    ///
+    /// Refused (the RPC answers "unavailable", which miners retry with backoff) while the
+    /// chain's median-time rule forces a timestamp within a quarter of
+    /// `max_future_drift_secs` of the future-time limit: a solution for such a template
+    /// would be rejected as too far in the future by the time it is submitted. Happens
+    /// only when blocks come faster than one per second for a while (regtest).
     pub fn work(&self, payout: Address) -> Result<(Hash32, crate::chain::Template), String> {
-        let t = lock(&self.chain).template(payout, unix_now())?;
+        let now = unix_now();
+        let (t, drift) = {
+            let mut c = lock(&self.chain);
+            let drift = c.params().max_future_drift_secs;
+            (c.template(payout, now)?, drift)
+        };
+        let limit = now.saturating_add(drift.saturating_sub(drift / 4));
+        if t.block.header.timestamp > limit {
+            tracing::debug!(
+                target: "bbc_node::chain",
+                ahead_secs = t.block.header.timestamp.saturating_sub(now),
+                "mining template refused: chain time ahead of the clock"
+            );
+            return Err("chain time is ahead of the clock; retry later".into());
+        }
         let id = tagged_hash(
             tags::WORK_TEMPLATE,
             &[t.block.header.pow_preimage_hash().as_bytes(), &payout.0],

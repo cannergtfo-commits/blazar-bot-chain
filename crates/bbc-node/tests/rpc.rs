@@ -148,3 +148,38 @@ fn server_config_maps_rpc_limits_and_flags() {
     assert_eq!((s.rate.burst, s.rate.per_sec), (50, 5));
     assert!(s.api.allow_writes && s.api.peer_list);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn getwork_waits_while_chain_time_is_near_the_future_limit() {
+    use bbc_node::NodeConfig;
+    use bbc_node::node::{Node, unix_now};
+    // Genesis 100 s ahead: every template's timestamp is > now + 90 (3/4 of the 120 s
+    // drift), so a solution could be rejected as too new by the time it arrives.
+    let ahead = Node::new(NodeConfig {
+        genesis_timestamp: unix_now() + 100,
+        ..cfg(44)
+    })
+    .unwrap();
+    assert!(ahead.work(payout(1)).is_err());
+    let api = Api::new(
+        Arc::new(NodeBackend::new(ahead.clone())),
+        ApiConfig {
+            allow_writes: true,
+            ..ApiConfig::default()
+        },
+    );
+    let r = call(
+        &api,
+        "bbc_getWork",
+        json!({ "address": payout(1).encode(Network::Regtest) }),
+    );
+    // "unavailable": the miner retries with backoff instead of mining a dead template.
+    assert_eq!(r["error"]["code"], bbc_rpc::errors::UNAVAILABLE, "{r}");
+    // 50 s ahead is fine.
+    let ok = Node::new(NodeConfig {
+        genesis_timestamp: unix_now() + 50,
+        ..cfg(45)
+    })
+    .unwrap();
+    assert!(ok.work(payout(1)).is_ok());
+}
