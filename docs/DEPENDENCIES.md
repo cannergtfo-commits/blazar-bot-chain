@@ -20,15 +20,17 @@
 | `wasmparser` =0.228.0 | bbc-vm | Apache-2.0 WITH LLVM-exception | Bytecode Alliance validator; our structural rules (imports, limits, banned features) run on it before wasmi sees a module |
 | `wat` 1 (dev) | bbc-vm tests | Apache-2.0 WITH LLVM-exception | Text-format test fixtures |
 | `axum` 0.8 | bbc-rpc, bbc-mcp | MIT | HTTP server (tokio project); http1 + json + query only |
-| `tokio` 1 | bbc-rpc, bbc-mcp | MIT | Async runtime |
+| `tokio` 1 | bbc-rpc, bbc-mcp, bbc-p2p, bbc-node | MIT | Async runtime |
 | `tower` 0.5 | bbc-rpc, bbc-mcp | MIT | Concurrency limit layer |
 | `futures-util` 0.3 | bbc-rpc | MIT/Apache-2.0 | SSE stream construction |
 | `serde` 1, `serde_json` 1 | bbc-rpc, bbc-mcp | MIT/Apache-2.0 | JSON (de)serialization; recursion limit 128 by default |
 | `hex` 0.4 | bbc-rpc | MIT/Apache-2.0 | Hex codec |
+| `quinn` =0.11.12 (+ `quinn-proto`, `quinn-udp`) | bbc-p2p | MIT/Apache-2.0 | QUIC transport (RFC 9000), the most used Rust QUIC stack. Features: `runtime-tokio`, `rustls-aws-lc-rs`, `log`. Connection migration disabled, 1 bidi stream, 0 uni streams, 8 MiB windows (bbc-p2p `transport_params`). `quinn-proto` lists `ring` only for wasm32-unknown targets; not built for our targets |
+| `rustls` =0.23.48 | bbc-p2p | MIT/Apache-2.0/ISC | TLS 1.3 (audited by Cure53 2020 and X41 2024 for the core). Only TLS 1.3, only the `X25519MLKEM768` group (draft-ietf-tls-ecdhe-mlkem); classical-only peers are refused (test `non_hybrid_groups_rejected`) |
+| `aws-lc-rs` 1.19 / `aws-lc-sys` 0.47 | via rustls, quinn, rcgen | ISC/Apache-2.0 (+ OpenSSL-derived code under ISC/Apache terms) | The only rustls provider with the ML-KEM-768 hybrid; AWS-LC ML-KEM is FIPS 140-3 validated. **C library** (built from source with the system C compiler, no cmake); the one non-Rust crypto in the node, accepted per SPEC §3.4. Our own `forbid(unsafe_code)` still holds in all BBC crates |
+| `rcgen` =0.14.11 | bbc-p2p | MIT/Apache-2.0 | Ephemeral self-signed TLS cert per process (TLS keys carry no identity; identity is the ML-DSA proof over the TLS exporter). Pulls `yasna` (DER writer) and `time` |
 | `wasm-smith`, `wasm-encoder`, `wasmparser` =0.228.0, `arbitrary` 1 (fuzz only) | fuzz/wave1 | Apache-2.0 WITH LLVM-exception / MIT/Apache-2.0 | Structured wasm module generation for the VM fuzz target |
 
 Planned (each needs a review when added):
-* `quinn`, `rustls`, `aws-lc-rs` (T3; `deny.toml` license list may need the OpenSSL/ISC
-  terms carried by aws-lc).
 * `jmt`, `redb` or `rocksdb` (T4).
 * `cudarc`, `opencl3` (T6).
