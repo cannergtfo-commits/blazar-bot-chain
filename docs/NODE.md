@@ -195,7 +195,13 @@ coinbase Merkle branch so the miner can check that every output pays it and that
 branch folds to `tx_root`. They return METHOD_NOT_FOUND unless both the listener and the
 peer address are loopback (plain HTTP is never exposed for mining). Templates are kept in
 a bounded ring (`work_templates`) keyed by `H(WORK_TEMPLATE, pow_preimage ‖ payout)`;
-`submitWork` for a template whose parent is no longer the tip is `stale`.
+`submitWork` for a template whose parent is no longer the tip is `stale`. `getWork` answers
+`unavailable` (miners retry with backoff) while the median-time rule forces a template
+timestamp past `now + 3/4 · max_future_drift_secs`: such a solution would be rejected as
+too new on submission (seen on regtest when a CPU miner is no longer rate limited and
+blocks come several per second; before, the miner got three `invalid` answers and quit
+with a misleading "chain parameters differ" error). Test:
+`getwork_waits_while_chain_time_is_near_the_future_limit`.
 
 ## Persistence
 
