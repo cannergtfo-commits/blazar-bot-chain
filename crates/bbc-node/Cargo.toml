@@ -24,6 +24,7 @@ bbc-runtime.workspace = true
 bbc-mempool.workspace = true
 bbc-p2p.workspace = true
 bbc-rpc.workspace = true
+bbc-vm.workspace = true
 quinn.workspace = true
 tokio.workspace = true
 serde.workspace = true

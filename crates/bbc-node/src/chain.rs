@@ -994,11 +994,30 @@ impl ChainManager {
         Ok(ins.wtxid)
     }
 
-    /// Dry-run `tx` on the active state (never mutates).
-    pub fn simulate(&mut self, tx: &SignedTx) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+    /// Read-only contract call (`bbc_call`) against the active tip in the next block's
+    /// environment; every write is rolled back. Caller is the zero address.
+    pub fn view_call(
+        &mut self,
+        contract: &Address,
+        entry: &str,
+        args: &[u8],
+        gas_limit: u64,
+    ) -> Result<bbc_runtime::ViewOutcome, TxError> {
+        let env = self.sim_env();
+        bbc_runtime::view_call(
+            &mut self.state,
+            &env,
+            &Address([0; 32]),
+            contract,
+            entry,
+            args,
+            gas_limit,
+        )
+    }
+
+    fn sim_env(&self) -> BlockEnv {
         let ts = self.tip_header().timestamp.saturating_add(1);
-        let env = self
-            .next_env(ts, Address([0; 32]))
+        self.next_env(ts, Address([0; 32]))
             .unwrap_or_else(|| BlockEnv {
                 chain_id: self.params.chain_id,
                 genesis_id: self.genesis_id,
@@ -1008,7 +1027,12 @@ impl ChainManager {
                 miner: Address([0; 32]),
                 vault_warmup_blocks: self.params.vault_warmup_blocks,
                 vault_unbonding_blocks: self.params.vault_unbonding_blocks,
-            });
+            })
+    }
+
+    /// Dry-run `tx` on the active state (never mutates).
+    pub fn simulate(&mut self, tx: &SignedTx) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        let env = self.sim_env();
         let needed = bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0);
         let mut j = Journaled::new(&mut self.state);
         let mark = j.checkpoint();

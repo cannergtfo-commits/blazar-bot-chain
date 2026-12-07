@@ -64,7 +64,7 @@ Addresses are 32 bytes, amounts 16-byte little-endian `u128`, topics 32 bytes.
 | `storage_remove` | `(kp, kl)` | |
 | `emit` | `(topic_ptr, dp, dl)` | event data ≤ 4 KiB; per-call event cap |
 | `transfer` | `(to_ptr, amount_ptr) -> status` | BBC from this contract |
-| `call` | `(to, value_ptr, ep, el, ap, al, gas: i64) -> status` | sub-call in its own revert scope; `gas ≤ 0` = all remaining; result/revert data via `return_data_*` |
+| `call` | `(to, value_ptr, ep, el, ap, al, gas: i64) -> status` | sub-call in its own revert scope; the callee gets at most `remaining − ⌊remaining/64⌋` (63/64 rule, charged after `CALL`); `gas ≤ 0` = that maximum; result/revert data via `return_data_*` |
 | `return_data_len` / `return_data_read` | `() -> i32` / `(ptr)` | last call/native result |
 | `native` | `(module, method, ap, al) -> status` | native token (1), NFT/game item (2) modules etc. (`abi::native`); unknown module ⇒ `INVALID` |
 | `hash` | `(p, n, out)` | `H("BBC/v1/contract-hash", data)`, ≤ 64 KiB |

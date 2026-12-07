@@ -231,12 +231,41 @@ impl StateBackend for NodeBackend {
 
     fn call(
         &self,
-        _contract: &Address,
-        _entry: &str,
-        _args: &[u8],
-        _gas_limit: u64,
+        contract: &Address,
+        entry: &str,
+        args: &[u8],
+        gas_limit: u64,
     ) -> Result<CallResult, BackendError> {
-        Err(BackendError::Unavailable)
+        // Same execution path as a transaction's contract call against the active tip,
+        // rolled back (bbc_runtime::view_call); the API caps gas at the block gas limit
+        // and bounds concurrency (max_concurrent_simulations).
+        let mut c = lock(&self.node.chain);
+        let o = c
+            .view_call(contract, entry, args, gas_limit)
+            .map_err(|e| match e {
+                bbc_runtime::TxError::NoContract => BackendError::NotFound,
+                _ => BackendError::Unavailable,
+            })?;
+        Ok(match o.result {
+            Ok(out) => CallResult {
+                ok: true,
+                output: hex::encode(out),
+                gas_used: o.gas_used,
+                error: None,
+            },
+            Err(bbc_vm::VmError::Revert(d)) => CallResult {
+                ok: false,
+                output: hex::encode(d),
+                gas_used: o.gas_used,
+                error: Some("Reverted".to_string()),
+            },
+            Err(e) => CallResult {
+                ok: false,
+                output: String::new(),
+                gas_used: o.gas_used,
+                error: Some(bbc_rpc::mock::vm_error_name(&e).to_string()),
+            },
+        })
     }
 
     fn submit(&self, tx: &SignedTx) -> Result<Hash32, BackendError> {

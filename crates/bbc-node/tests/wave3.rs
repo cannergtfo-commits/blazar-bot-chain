@@ -173,3 +173,54 @@ async fn blocks_without_events_need_no_file() {
     let l = call(&a, "bbc_getLogs", json!({"from_height": 0}))["result"].clone();
     assert!(l["items"].as_array().unwrap().is_empty(), "{l}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_call_reads_contract_state_on_node() {
+    // e2e C5: `bbc_call` answers from the node (it was `Unavailable`).
+    let n = node(63);
+    let (contract, _) = token_chain(&n, 2).await;
+    let a = api(&n);
+    let bal = |who: &Address| {
+        let r = call(
+            &a,
+            "bbc_call",
+            json!({"address": contract.encode(Network::Regtest), "entry": "balance_of",
+                   "args": hex::encode(who.0)}),
+        );
+        let r = r["result"].clone();
+        assert_eq!(r["ok"], true, "{r}");
+        let b = hex::decode(r["output"].as_str().unwrap()).unwrap();
+        u128::from_le_bytes(b.try_into().unwrap())
+    };
+    assert_eq!(bal(&user(1).addr), 1_000_000 - 5 - 6);
+    assert_eq!(bal(&Address([0xd0; 32])), 5);
+    assert_eq!(bal(&Address([0xd1; 32])), 6);
+    let root = n.chain.lock().unwrap().tip_header().state_root;
+    // A writing entry from the (unfunded, zero) view caller fails and changes nothing.
+    let mut args = vec![0xd0; 32];
+    args.extend(u128le(1));
+    let r = call(
+        &a,
+        "bbc_call",
+        json!({"address": contract.encode(Network::Regtest), "entry": "transfer",
+               "args": hex::encode(&args)}),
+    )["result"]
+        .clone();
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(bal(&Address([0xd0; 32])), 5);
+    assert_eq!(n.chain.lock().unwrap().tip_header().state_root, root);
+    // Unknown contract: not found; bad entry: a typed failure, not a node error.
+    let e = call(
+        &a,
+        "bbc_call",
+        json!({"address": Address([0x77; 32]).encode(Network::Regtest), "entry": "x"}),
+    );
+    assert_eq!(e["error"]["code"], bbc_rpc::errors::NOT_FOUND, "{e}");
+    let r = call(
+        &a,
+        "bbc_call",
+        json!({"address": contract.encode(Network::Regtest), "entry": "nope"}),
+    )["result"]
+        .clone();
+    assert_eq!(r["ok"], false, "{r}");
+}

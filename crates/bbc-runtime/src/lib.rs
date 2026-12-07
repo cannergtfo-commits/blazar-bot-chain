@@ -528,7 +528,7 @@ fn apply_tx_inner<S: StateWrite>(
                     j.rollback(exec_mark);
                     TxStatus::Failed(ExecFailure::StorageDepositLimit)
                 }
-                Ok(ev) => {
+                Ok((ev, _)) => {
                     events = ev;
                     TxStatus::Success
                 }
@@ -644,11 +644,66 @@ fn deploy<S: StateWrite>(
             init_args,
             meter,
             deposits,
-        )?;
+        )?
+        .0;
     } else if !init_args.is_empty() {
         return Err(VmError::BadEntry);
     }
     Ok((addr, events))
+}
+
+/// Result of a read-only [`view_call`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewOutcome {
+    /// `Ok(return data)` or the VM error (`VmError::Revert` carries its revert data).
+    pub result: Result<Vec<u8>, VmError>,
+    /// Gas used (all of `gas_limit` on out-of-gas).
+    pub gas_used: u64,
+}
+
+/// Read-only contract call for `bbc_call` (e2e C5): run `entry` of `contract` as
+/// `caller` with no value on the **same code path** as a transaction's contract call,
+/// then roll back every write. **`state` is always left unchanged.**
+///
+/// Writes are allowed but discarded. Storage growth is charged to `caller` like in a
+/// transaction (cap: unlimited), so a view that grows storage from an unfunded caller
+/// fails with insufficient funds; views should not write. Native-module calls behave as
+/// in a transaction and are rolled back too.
+pub fn view_call<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    caller: &Address,
+    contract: &Address,
+    entry: &str,
+    args: &[u8],
+    gas_limit: u64,
+) -> Result<ViewOutcome, TxError> {
+    let mut j = Journaled::new(state);
+    let mark = j.checkpoint();
+    let r = (|| {
+        let code_hash = j.account(contract).code_hash.ok_or(TxError::NoContract)?;
+        let code = j.code(&code_hash).ok_or(TxError::Internal)?;
+        let mut meter = GasMeter::new(gas_limit);
+        let mut deposits = deposit::DepositMeter::new(u128::MAX);
+        let out = call_contract(
+            &mut j,
+            env,
+            caller,
+            contract,
+            Amount::ZERO,
+            &code,
+            entry,
+            args,
+            &mut meter,
+            &mut deposits,
+        );
+        Ok(ViewOutcome {
+            result: out.map(|(_, o)| o),
+            gas_used: meter.used(),
+        })
+    })();
+    j.rollback(mark);
+    r
 }
 
 /// Top-level contract call: move `value` from the caller, then run `entry`.
@@ -664,7 +719,7 @@ fn call_contract<S: StateWrite>(
     args: &[u8],
     meter: &mut GasMeter,
     deposits: &mut deposit::DepositMeter,
-) -> Result<Vec<Event>, VmError> {
+) -> Result<(Vec<Event>, Vec<u8>), VmError> {
     let vm = new_vm()?;
     if value != Amount::ZERO {
         meter.charge(bbc_vm::gas::TRANSFER)?;
@@ -683,8 +738,8 @@ fn call_contract<S: StateWrite>(
     let req = CallRequest { code, entry, args };
     let r = vm.call(&req, &ctx, &mut host, meter, &VmLimits::default());
     *deposits = host.deposits;
-    r?;
-    Ok(host.events)
+    let out = r?;
+    Ok((host.events, out.output))
 }
 
 #[cfg(test)]

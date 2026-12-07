@@ -29,3 +29,34 @@ overturn any of these before launch.
   logs per page, opaque cursor `<height>-<tx>-<log>` that must lie inside the range.
   Residual (like HoS N11): the scan reads files while holding the chain lock; bounded by
   the 1000-block range and the RPC cost weight 10.
+
+### W3-3 Sub-call gas: the 63/64 rule (consensus-critical)
+* Spec: SPEC §5.3/§5.5 fix call depth (64), deny-by-default reentrancy and a revert scope
+  per frame; nothing says how much gas a sub-call may take. Before wave 3 a callee could
+  take **all** remaining gas, so a looping or hostile callee left the caller unable to
+  even record the failure (it died OUT_OF_GAS after the call returned).
+* Chosen: after charging `CALL`, the callee's allowance is
+  `min(requested, remaining − ⌊remaining/64⌋)`; `gas ≤ 0` means that maximum
+  (`bbc_vm::exec::sub_call`). The callee's unused gas returns to the caller; its
+  out-of-gas reverts only its own frame (status `OUT_OF_GAS`).
+* Why: the conservative, well-understood bound (EIP-150). It also bounds how much a
+  64-deep chain can make the outermost frame lose. Tests: `bbc-vm/tests/cross_contract.rs`.
+* Already in place and only re-tested in wave 3: depth limit 64 (`max_call_depth`),
+  deny-by-default reentrancy (custom section `bbc.reentrancy = allow` to opt in), and a
+  per-frame checkpoint covering storage, events, storage deposits and **value**. Value
+  moves `caller contract → callee` inside the callee's checkpoint, so a reverting callee
+  returns it; reserved (keyless) addresses can never send or receive it; the callee sees
+  `value()` and `caller() = calling contract`.
+
+### W3-4 `bbc_call` on the node: a rolled-back execution, caller = zero address
+* Spec: SPEC §6 lists contract views among MCP read tools; the method table says
+  "writes are discarded". The caller identity and storage-deposit handling are silent.
+* Chosen: `bbc_runtime::view_call` runs the **same** `call_contract` path as a
+  transaction (next block's env on the active tip) inside a journal that is always
+  rolled back. Caller is the zero address, `value = 0`. Storage growth is charged to the
+  caller as in a transaction, so a view that grows storage fails (the zero address holds
+  nothing) instead of getting free scratch space; views should not write.
+* Gas is capped at the block gas limit by the API and the call shares the
+  `max_concurrent_simulations` limiter and cost weight with `bbc_simulate`.
+  Residual (like `bbc_simulate`): execution holds the chain lock, so a max-gas view
+  delays block processing by up to the worst-case block execution time (< 1 s target).
