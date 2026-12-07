@@ -19,6 +19,7 @@ use bbc_crypto::tagged_hash;
 use bbc_types::Hash32;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +37,9 @@ pub static ALERT_LOG: Budget = Budget::new(1.0 / 60.0, 3.0);
 pub const ALLOW_TTL_SECS: u64 = 8 * 60 * 60;
 /// File name under `data_dir` for persisted operator records and the allow override.
 pub const OPERATOR_FILE: &str = "reorg-operator";
+/// Max bytes read from [`OPERATOR_FILE`] (RG2-1). Enough for [`MAX_OPERATOR`] records
+/// and [`MAX_REFUSED_IDS`] hex ids, with slack.
+pub const PERSIST_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Domain tag of the persist-file checksum.
 const PERSIST_TAG: &str = "BBC/node/reorg-operator/v1";
 
@@ -457,23 +461,142 @@ struct PersistAllow {
     set_tip: u64,
 }
 
-/// Atomically write `bytes` to `path` (same pattern as the block store).
+/// Open `path` as a regular file without following symlinks (Unix: `O_NOFOLLOW`;
+/// Windows: open the reparse point and refuse it). Used for the operator persist
+/// file (RG2-1).
+fn open_regular_nofollow(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    if write {
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+    } else {
+        opts.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // libc O_NOFOLLOW: 0x20000 on Linux/Android, 0x100 on macOS/*BSD.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        opts.custom_flags(0x0002_0000);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        opts.custom_flags(0x0100);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the reparse point itself, do not follow it.
+        opts.custom_flags(0x0020_0000);
+    }
+    let f = opts.open(path)?;
+    let meta = f.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "reparse point",
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(f)
+}
+
+fn not_a_usable_persist(meta: &std::fs::Metadata) -> Option<&'static str> {
+    if meta.file_type().is_symlink() {
+        return Some("symlink");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Some("reparse point");
+        }
+    }
+    if !meta.is_file() {
+        return Some("not a regular file");
+    }
+    None
+}
+
+/// Read [`OPERATOR_FILE`], if present: regular file, no symlink follow, at most
+/// [`PERSIST_MAX_BYTES`]. `Ok(None)` if the path does not exist.
+///
+/// `lstat` first so a FIFO or symlink is refused without blocking on `open`.
+pub fn read_persist_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(why) = not_a_usable_persist(&meta) {
+        return Err(why.into());
+    }
+    let cap = u64::try_from(PERSIST_MAX_BYTES).unwrap_or(u64::MAX);
+    if meta.len() > cap {
+        return Err("too large".into());
+    }
+    let f = open_regular_nofollow(path, false).map_err(|e| e.to_string())?;
+    let opened = f.metadata().map_err(|e| e.to_string())?;
+    if let Some(why) = not_a_usable_persist(&opened) {
+        return Err(why.into());
+    }
+    if opened.len() > cap {
+        return Err("too large".into());
+    }
+    let mut buf = Vec::new();
+    f.take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > cap {
+        return Err("too large".into());
+    }
+    Ok(Some(buf))
+}
+
+fn set_owner_read_write(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = path;
+}
+
+/// Atomically write `bytes` to `path` (same pattern as the block store), mode 0600.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    match std::fs::write(&tmp, bytes) {
+    let _ = std::fs::remove_file(&tmp);
+    match (|| -> Result<(), String> {
+        let mut f = open_regular_nofollow(&tmp, true).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        set_owner_read_write(&tmp);
+        Ok(())
+    })() {
         Ok(()) => {}
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e.kind().to_string());
+            return Err(e);
         }
-    }
-    if let Ok(f) = std::fs::File::open(&tmp) {
-        let _ = f.sync_all();
     }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.kind().to_string()
     })?;
+    set_owner_read_write(path);
     if let Some(parent) = path.parent()
         && let Ok(d) = std::fs::File::open(parent)
     {
@@ -598,5 +721,82 @@ mod tests {
         let mut bad = bytes.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(ReorgGuard::default().load_persist(&bad).is_err());
+    }
+
+    fn persist_tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "bbc-persist-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn persist_write_is_0600_and_round_trips() {
+        let d = persist_tmp("ok");
+        let path = d.join(OPERATOR_FILE);
+        write_atomic(&path, b"hello").unwrap();
+        let got = read_persist_file(&path).unwrap().unwrap();
+        assert_eq!(got, b"hello");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn persist_read_refuses_a_huge_file() {
+        let d = persist_tmp("huge");
+        let path = d.join(OPERATOR_FILE);
+        let mut f = std::fs::File::create(&path).unwrap();
+        use std::io::Seek;
+        f.seek(std::io::SeekFrom::Start(PERSIST_MAX_BYTES as u64))
+            .unwrap();
+        f.write_all(&[1]).unwrap();
+        drop(f);
+        let e = read_persist_file(&path).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_read_refuses_a_symlink() {
+        let d = persist_tmp("sym");
+        let path = d.join(OPERATOR_FILE);
+        let target = d.join("target");
+        std::fs::write(&target, b"secret").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(
+            read_persist_file(&path).is_err(),
+            "symlink must not be followed"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_read_refuses_a_fifo() {
+        let d = persist_tmp("fifo");
+        let path = d.join(OPERATOR_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "{status}");
+        assert!(
+            read_persist_file(&path).is_err(),
+            "FIFO must not be read (would hang)"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

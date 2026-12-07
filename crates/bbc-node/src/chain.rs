@@ -512,21 +512,29 @@ impl ChainManager {
     pub fn set_guard_file(&mut self, path: std::path::PathBuf) -> Result<(), String> {
         let tmp = path.with_extension("tmp");
         let _ = std::fs::remove_file(&tmp);
-        if path.exists() {
-            let bytes =
-                std::fs::read(&path).map_err(|e| format!("reorg-operator: read: {}", e.kind()))?;
-            self.guard.load_persist(&bytes).map_err(|e| {
-                format!(
+        // Regular file, O_NOFOLLOW, cap 32 MiB. Missing is fine; anything else
+        // (symlink, FIFO, huge, corrupt) is fail-closed (RG2-1).
+        match crate::reorg_guard::read_persist_file(&path) {
+            Ok(None) => {}
+            Ok(Some(bytes)) => {
+                self.guard.load_persist(&bytes).map_err(|e| {
+                    format!(
+                        "reorg-operator: {e} (delete the file to start without persisted invalidations)"
+                    )
+                })?;
+                tracing::info!(
+                    target: "bbc_node::chain",
+                    path = %path.display(),
+                    operator_records = self.guard.count(RecordKind::Operator),
+                    allow = self.guard.allow.is_some(),
+                    "loaded persisted operator reorg records"
+                );
+            }
+            Err(e) => {
+                return Err(format!(
                     "reorg-operator: {e} (delete the file to start without persisted invalidations)"
-                )
-            })?;
-            tracing::info!(
-                target: "bbc_node::chain",
-                path = %path.display(),
-                operator_records = self.guard.count(RecordKind::Operator),
-                allow = self.guard.allow.is_some(),
-                "loaded persisted operator reorg records"
-            );
+                ));
+            }
         }
         self.persist_path = Some(path);
         Ok(())
@@ -670,8 +678,24 @@ impl ChainManager {
         // a parked branch after the active tip has grown past `header_depth` (RG-3).
         let tip_h = self.header_tip_height();
         let depth = self.limits.header_depth();
-        let allow_deep = self.header_under_allow(h, now);
-        let fp_h = if self.in_ibd() || allow_deep {
+        // Bounded fork_point first (cheap). Only walk the allow subtree when the
+        // header would otherwise be TooDeep (RG2-2).
+        let fp_h = if self.in_ibd() {
+            let fp = self
+                .index
+                .fork_point(&h.prev_id, u64::MAX)
+                .ok_or(HeaderReject::UnknownParent)?;
+            self.index
+                .height_of(&fp)
+                .ok_or(HeaderReject::UnknownParent)?
+        } else if let Some(fp_h) = self
+            .index
+            .fork_point(&h.prev_id, depth.saturating_add(1))
+            .and_then(|fp| self.index.height_of(&fp))
+            .filter(|fp_h| tip_h.saturating_sub(*fp_h) <= depth)
+        {
+            fp_h
+        } else if self.header_under_allow(h, now) {
             let fp = self
                 .index
                 .fork_point(&h.prev_id, u64::MAX)
@@ -680,19 +704,8 @@ impl ChainManager {
                 .height_of(&fp)
                 .ok_or(HeaderReject::UnknownParent)?
         } else {
-            let Some(fp) = self.index.fork_point(&h.prev_id, depth.saturating_add(1)) else {
-                self.guard.note_deep_header();
-                return Err(HeaderReject::TooDeep);
-            };
-            let fp_h = self
-                .index
-                .height_of(&fp)
-                .ok_or(HeaderReject::UnknownParent)?;
-            if tip_h.saturating_sub(fp_h) > depth {
-                self.guard.note_deep_header();
-                return Err(HeaderReject::TooDeep);
-            }
-            fp_h
+            self.guard.note_deep_header();
+            return Err(HeaderReject::TooDeep);
         };
         // Once the best chain has passed the checkpoint, no fork may start below it.
         if let Some((ch, _)) = self.checkpoint
@@ -1398,6 +1411,21 @@ impl ChainManager {
     fn is_descendant_of(&self, id: &Hash32, ancestor: &Hash32, ancestor_height: u64) -> bool {
         if id == ancestor {
             return true;
+        }
+        // Fast path when the ancestor is on the best header chain: one bounded
+        // fork_point walk (RG2-2). A parked reconsider root is usually not on
+        // the best chain; then we walk parents.
+        if self.index.on_best_chain(ancestor) {
+            let steps = self
+                .index
+                .height_of(id)
+                .map(|h| h.saturating_sub(ancestor_height).saturating_add(1))
+                .unwrap_or(0);
+            return self
+                .index
+                .fork_point(id, steps)
+                .and_then(|fp| self.index.height_of(&fp))
+                .is_some_and(|h| h >= ancestor_height);
         }
         let mut cur = *id;
         // Bounded: cannot walk past the ancestor's height.
