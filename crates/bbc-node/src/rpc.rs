@@ -28,6 +28,8 @@ pub fn server_config(cfg: &crate::NodeConfig) -> bbc_rpc::server::ServerConfig {
         bbc_rpc::server::parse_proxy_client_header(&cfg.rpc_proxy_client_header)
             .unwrap_or(bbc_rpc::server::DEFAULT_PROXY_CLIENT_HEADER)
             .to_string();
+    // Never on `rpc_bind` (it may sit behind a proxy): see `operator_server_config`.
+    sc.api.operator_methods = false;
     sc
 }
 
@@ -38,7 +40,35 @@ pub fn operator_server_config(cfg: &crate::NodeConfig) -> Option<bbc_rpc::server
     let mut sc = server_config(cfg);
     sc.bind = bind;
     sc.trust_loopback = true;
+    // Chain control (split recovery) only here, and only when the operator opted in.
+    sc.api.operator_methods = cfg.rpc_operator_methods;
     Some(sc)
+}
+
+fn operator_result(
+    r: Result<crate::chain::OperatorOutcome, crate::chain::OperatorError>,
+) -> Result<OperatorResult, BackendError> {
+    use crate::chain::OperatorError as E;
+    match r {
+        Ok(o) => Ok(OperatorResult {
+            block: o.block.to_hex(),
+            height: o.height,
+            disconnected: o.disconnected,
+            connected: o.connected,
+            headers: o.headers,
+            tip_height: o.tip_height,
+            tip: o.tip.to_hex(),
+        }),
+        Err(E::NotFound) => Err(BackendError::NotFound),
+        Err(e @ (E::Genesis | E::Checkpoint | E::TooMany | E::ReplayFailed)) => {
+            Err(BackendError::Refused(match e {
+                E::Genesis => "genesis cannot be invalidated",
+                E::Checkpoint => "block is at or below the checkpoint",
+                E::TooMany => "too many operator invalidations in force",
+                _ => "could not rebuild the parent state",
+            }))
+        }
+    }
 }
 
 /// Max bytes of events files one `bbc_getLogs` call reads (review W3-A).
@@ -87,6 +117,16 @@ impl StateBackend for NodeBackend {
             decimals: bbc_types::DECIMALS,
             block_gas_limit: c.params().block_gas_limit,
             target_block_time_secs: c.params().target_block_time_secs,
+            finality: Some({
+                let st = c.reorg_status();
+                FinalityInfo {
+                    max_reorg_depth: st.max_reorg_depth,
+                    recommended_confirmations: st.recommended_confirmations,
+                    reorg_guard_enforced: st.enforced,
+                    reorg_guard_reason: st.reason.to_string(),
+                    reorgs_refused: st.refused_total,
+                }
+            }),
         }
     }
 
@@ -534,6 +574,48 @@ impl StateBackend for NodeBackend {
 
     fn peers(&self) -> Vec<String> {
         crate::net::peer_list(&self.node)
+    }
+
+    fn reorg_status(&self) -> Option<ReorgStatusInfo> {
+        let st = self.node.reorg_status();
+        let u = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        Some(ReorgStatusInfo {
+            max_reorg_depth: st.max_reorg_depth,
+            recommended_confirmations: st.recommended_confirmations,
+            enforced: st.enforced,
+            reason: st.reason.to_string(),
+            refused_total: st.refused_total,
+            deep_headers_refused: st.deep_headers_refused,
+            last_refused_unix: st.last_refused_unix,
+            parked_branches: u(st.parked_branches),
+            operator_invalidated: u(st.operator_invalidated),
+            alerts: st
+                .alerts
+                .iter()
+                .map(|a| ReorgAlertInfo {
+                    seq: a.seq,
+                    unix_time: a.unix_time,
+                    kind: a.kind.as_str().to_string(),
+                    fork_height: a.fork_height,
+                    depth: a.depth,
+                    max_reorg_depth: a.max_reorg_depth,
+                    active_height: a.active_height,
+                    active_tip: a.active_tip.to_hex(),
+                    branch_root: a.branch_root.to_hex(),
+                    branch_tip: a.branch_tip.to_hex(),
+                    branch_height: a.branch_height,
+                    headers: a.headers,
+                })
+                .collect(),
+        })
+    }
+
+    fn invalidate_block(&self, id: &Hash32) -> Result<OperatorResult, BackendError> {
+        operator_result(self.node.invalidate_block(id))
+    }
+
+    fn reconsider_block(&self, id: &Hash32) -> Result<OperatorResult, BackendError> {
+        operator_result(self.node.reconsider_block(id))
     }
 }
 

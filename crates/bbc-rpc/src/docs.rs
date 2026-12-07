@@ -213,7 +213,7 @@ pub fn agent_md() -> String {
     let _ = writeln!(s, "## Send a transaction safely\n");
     let _ = writeln!(
         s,
-        "1. `bbc_getAccount` for `next_nonce`; `bbc_estimateFee` for `max_fee`/`tip` (deterministic for a given head). For a plain transfer use `transfer_gas_first_spend` as `gas_limit` on the account's first spend (the witness carries the 1952-byte ML-DSA-65 key: 177,848 gas today vs 106,552 without it) and `transfer_gas` afterwards; for anything else, `bbc_simulate` and add headroom. Passing `tx` to `bbc_estimateFee` runs a dry run (rate-limit weight of `bbc_simulate`, 10); if that is refused or invalid, the response has `storage_deposit_error` and no `storage_deposit_needed`."
+        "1. `bbc_getAccount` for `next_nonce`; `bbc_estimateFee` for `max_fee`/`tip` (deterministic for a given head). For a plain transfer use `transfer_gas_first_spend` as `gas_limit` on the account's first spend (the witness carries the 1952-byte ML-DSA-65 key: 177,848 gas today vs 106,552 without it) and `transfer_gas` afterwards; for anything else, `bbc_simulate` and add headroom. Passing `tx` to `bbc_estimateFee` runs a dry run (rate-limit weight of `bbc_simulate`, 10, on JSON-RPC and on `GET /v1/fees?tx=`). `storage_deposit_needed` is present when that dry run succeeded, or when a failed run still computed a non-zero figure (e.g. `storage_deposit_limit`, so you know what to sign). A refused or invalid run has `storage_deposit_error`; a failed run whose needed figure would be a misleading 0 (untrustworthy) has `status` and no deposit field."
     );
     let _ = writeln!(
         s,
@@ -342,5 +342,63 @@ mod tests {
                 m.name
             );
         }
+    }
+
+    /// Review W3R4-d: the generated OpenRPC / llms / agent docs mention `code_hash`
+    /// on `bbc_getAccount` (the summary is the source; no checked-in snapshots).
+    #[test]
+    fn get_account_generated_docs_mention_code_hash() {
+        let summary = crate::method("bbc_getAccount").unwrap().summary;
+        assert!(summary.contains("code_hash"), "{summary}");
+        let doc = openrpc();
+        let rec = doc["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "bbc_getAccount")
+            .unwrap();
+        assert!(
+            rec["summary"].as_str().unwrap().contains("code_hash"),
+            "{rec}"
+        );
+        let llms = llms_txt();
+        assert!(
+            llms.contains("bbc_getAccount") && llms.contains("code_hash"),
+            "{llms}"
+        );
+        let agent = agent_md();
+        assert!(agent.contains("`bbc_getAccount`") && agent.contains("code_hash"));
+    }
+
+    /// Review W3R5-b: OpenRPC / llms carry the omit-0 / status rule from the
+    /// `bbc_estimateFee` summary (no checked-in snapshots).
+    #[test]
+    fn estimate_fee_generated_docs_mention_omit_zero_and_status() {
+        let summary = crate::method("bbc_estimateFee").unwrap().summary;
+        assert!(summary.contains("untrustworthy"), "{summary}");
+        assert!(summary.contains("`status`"), "{summary}");
+        assert!(summary.contains("storage_deposit_needed"), "{summary}");
+        let doc = openrpc();
+        let rec = doc["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "bbc_estimateFee")
+            .unwrap();
+        let s = rec["summary"].as_str().unwrap();
+        assert!(s.contains("untrustworthy") && s.contains("`status`"), "{s}");
+        let tx = rec["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "tx")
+            .unwrap();
+        let d = tx["description"].as_str().unwrap();
+        assert!(d.contains("untrustworthy") && d.contains("status"), "{d}");
+        let llms = llms_txt();
+        assert!(
+            llms.contains("bbc_estimateFee") && llms.contains("untrustworthy"),
+            "{llms}"
+        );
     }
 }

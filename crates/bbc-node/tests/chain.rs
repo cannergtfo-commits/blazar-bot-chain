@@ -126,7 +126,12 @@ async fn body_mismatch_keeps_header_but_invalid_body_drops_subtree() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reorg_deeper_than_limit_is_refused_before_pow() {
-    let a = with_limits(17, |l| l.max_reorg_depth = 2);
+    // The pre-PoW header bound (max_fork_header_depth; the reorg guard is separate,
+    // tests/reorg_guard.rs).
+    let a = with_limits(17, |l| {
+        l.max_reorg_depth = 2;
+        l.max_fork_header_depth = 2;
+    });
     let b = node(18);
     mine(&a, 5, 1).await;
     mine(&b, 8, 2).await;

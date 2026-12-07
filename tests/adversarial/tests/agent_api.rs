@@ -171,6 +171,7 @@ fn every_write_method_is_off_by_default_on_every_path() {
                     Caller {
                         admin,
                         loopback: true,
+                        forwarded: false,
                     },
                 )
                 .expect_err(m.name);

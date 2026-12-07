@@ -22,6 +22,7 @@ const TOKEN_WASM: &[u8] = include_bytes!("../../bbc-vm/tests/fixtures/token.wasm
 const LOCAL: Caller = Caller {
     admin: false,
     loopback: true,
+    forwarded: false,
 };
 
 fn h32(v: &Value) -> Hash32 {
@@ -144,6 +145,7 @@ fn mining_methods_are_loopback_only() {
         Caller {
             admin: true,
             loopback: false,
+            forwarded: false,
         },
     );
     assert_eq!(r["error"]["code"], errors::METHOD_NOT_FOUND);

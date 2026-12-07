@@ -236,6 +236,7 @@ fn writes_can_be_disabled_and_admin_is_hidden() {
             Caller {
                 admin: true,
                 loopback: true,
+                forwarded: false,
             },
         )
         .unwrap();

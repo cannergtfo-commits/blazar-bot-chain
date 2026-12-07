@@ -16,8 +16,20 @@ pub struct Limits {
     pub max_inbound: usize,
     /// Max inbound peers from one network group (/16 v4, /32 v6).
     pub max_inbound_per_netgroup: usize,
-    /// Max reorg depth (blocks below the active tip a fork may start). Default 1,000.
+    /// Reorg guard (node policy, not consensus; DECISIONS W3-15, docs/RUNBOOK-51.md): the
+    /// most **active** blocks a reorg may disconnect. A branch with more work whose switch
+    /// would disconnect more is refused ("parked"), alerted (ERROR log,
+    /// `bbc_getReorgAlerts`) and left to the operator. Per-network default when the key is
+    /// absent from the TOML: [`default_max_reorg_depth`] (testnet 100, regtest 1,000).
+    /// Off during IBD and while the active chain is below `min_chain_work` or the
+    /// configured checkpoint.
     pub max_reorg_depth: u64,
+    /// DoS bound on header acceptance (pre-PoW): a header whose fork point is more than
+    /// this many blocks below the best header tip is refused before any PoW work.
+    /// Default 1,000. The effective bound is `max(max_fork_header_depth,
+    /// max_reorg_depth)` ([`Limits::header_depth`]); it also sets how far back in-memory
+    /// reorg bases are kept.
+    pub max_fork_header_depth: u64,
     /// Max stored side-branch headers (least-work leaves are evicted first).
     pub max_side_headers: usize,
     /// Max headers in flight waiting for PoW verification (global).
@@ -76,7 +88,8 @@ impl Default for Limits {
             max_outbound: bbc_p2p::OUTBOUND_PEERS,
             max_inbound: bbc_p2p::MAX_INBOUND_PEERS,
             max_inbound_per_netgroup: 8,
-            max_reorg_depth: 1_000,
+            max_reorg_depth: REGTEST_MAX_REORG_DEPTH,
+            max_fork_header_depth: 1_000,
             max_side_headers: 10_000,
             header_queue: 4_096,
             header_workers: 4,
@@ -102,6 +115,42 @@ impl Default for Limits {
             state_snapshot_interval: 500,
             state_snapshots_kept: 2,
         }
+    }
+}
+
+/// Reorg guard default for public networks (testnet, and mainnet when it exists):
+/// 100 blocks ≈ 50 min at 30 s blocks, below the 120-block coinbase maturity. Reasoning
+/// in docs/DECISIONS.md W3-15.
+pub const DEFAULT_MAX_REORG_DEPTH: u64 = 100;
+/// Reorg guard default on regtest: large, so the reorg-based e2e / adversarial suites run
+/// unchanged; tests that exercise the guard set a small value.
+pub const REGTEST_MAX_REORG_DEPTH: u64 = 1_000;
+/// Blocks added to `max_reorg_depth` for the recommended confirmation count
+/// ([`Limits::recommended_confirmations`]): block / header propagation and the time for an
+/// operator to see a refused-reorg alert before value is released.
+pub const CONFIRMATION_MARGIN: u64 = 20;
+
+/// Per-network default for [`Limits::max_reorg_depth`].
+pub fn default_max_reorg_depth(network: &str) -> u64 {
+    match network {
+        "regtest" => REGTEST_MAX_REORG_DEPTH,
+        _ => DEFAULT_MAX_REORG_DEPTH,
+    }
+}
+
+impl Limits {
+    /// Effective pre-PoW header fork-depth bound (and in-memory reorg-base reach):
+    /// `max(max_fork_header_depth, max_reorg_depth)`, so a branch the guard would allow is
+    /// never refused earlier as "too deep".
+    pub fn header_depth(&self) -> u64 {
+        self.max_fork_header_depth.max(self.max_reorg_depth)
+    }
+
+    /// Confirmations a wallet, exchange or swap bot should wait for before treating a
+    /// payment as final on a node with this policy: `max_reorg_depth + CONFIRMATION_MARGIN`
+    /// (always more than the guard depth).
+    pub fn recommended_confirmations(&self) -> u64 {
+        self.max_reorg_depth.saturating_add(CONFIRMATION_MARGIN)
     }
 }
 
@@ -220,6 +269,11 @@ pub struct NodeConfig {
     /// `x-forwarded-for` (right-most entry). An `X-Real-IP`-only proxy must set this to
     /// `x-real-ip`; otherwise a client-supplied `X-Forwarded-For` chooses the bucket.
     pub rpc_proxy_client_header: String,
+    /// Serve the operator chain-control methods `admin_invalidateBlock` /
+    /// `admin_reconsiderBlock` (split recovery, docs/RUNBOOK-51.md) on the operator
+    /// listener only. Default off; requires `rpc_operator_bind`. Never on `rpc_bind`, never
+    /// over MCP, never to a caller with a proxy forwarding header.
+    pub rpc_operator_methods: bool,
     /// MCP (Model Context Protocol) HTTP endpoint `POST /mcp` over this node's state.
     /// `None` (default): off. Must be a loopback address. Read tools mirror the RPC read
     /// methods; there are never signing, wallet or admin tools.
@@ -277,6 +331,7 @@ impl Default for NodeConfig {
             rpc_trust_loopback: true,
             rpc_operator_bind: None,
             rpc_proxy_client_header: bbc_rpc::server::DEFAULT_PROXY_CLIENT_HEADER.into(),
+            rpc_operator_methods: false,
             mcp_bind: None,
             rpc_call_gas_cap: 5_000_000,
             rpc_simulate_gas_cap: 5_000_000,
@@ -311,6 +366,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("rpc_trust_loopback", &self.rpc_trust_loopback)
             .field("rpc_operator_bind", &self.rpc_operator_bind)
             .field("rpc_proxy_client_header", &self.rpc_proxy_client_header)
+            .field("rpc_operator_methods", &self.rpc_operator_methods)
             .field("mcp_bind", &self.mcp_bind)
             .field("rpc_call_gas_cap", &self.rpc_call_gas_cap)
             .field("rpc_simulate_gas_cap", &self.rpc_simulate_gas_cap)
@@ -408,8 +464,18 @@ fn redact_hex(m: &str) -> String {
 impl NodeConfig {
     /// Parse and validate TOML.
     pub fn from_toml(s: &str) -> Result<NodeConfig, ConfigError> {
-        let c: NodeConfig =
+        let mut c: NodeConfig =
             toml::from_str(s).map_err(|e| ConfigError::Parse(parse_error(s, &e)))?;
+        // Per-network default for the reorg guard when the key is absent (the struct
+        // default is the regtest value). Parsing succeeded above, so this re-parse does too.
+        let set = toml::from_str::<toml::Table>(s)
+            .ok()
+            .and_then(|t| t.get("limits").cloned())
+            .and_then(|l| l.get("max_reorg_depth").cloned())
+            .is_some();
+        if !set {
+            c.limits.max_reorg_depth = default_max_reorg_depth(&c.network);
+        }
         c.validate()?;
         Ok(c)
     }
@@ -453,6 +519,12 @@ impl NodeConfig {
             "limits.max_inbound_per_netgroup",
         )?;
         range(l.max_reorg_depth, 1, 100_000, "limits.max_reorg_depth")?;
+        range(
+            l.max_fork_header_depth,
+            1,
+            100_000,
+            "limits.max_fork_header_depth",
+        )?;
         range(l.max_side_headers, 16, 1_000_000, "limits.max_side_headers")?;
         range(l.header_queue, 1, 100_000, "limits.header_queue")?;
         range(l.header_workers, 1, 64, "limits.header_workers")?;
@@ -542,6 +614,11 @@ impl NodeConfig {
                 "rpc_proxy_client_header must be a client-address header (x-forwarded-for, x-real-ip, forwarded, ...; see docs/NODE.md)",
             ));
         }
+        if self.rpc_operator_methods && self.rpc_operator_bind.is_none() {
+            return Err(ConfigError::Range(
+                "rpc_operator_methods needs rpc_operator_bind (operator methods are served only on the operator listener)",
+            ));
+        }
         if self.network != "regtest" && !self.genesis_alloc.is_empty() {
             return Err(ConfigError::Range("genesis_alloc is regtest-only"));
         }
@@ -584,6 +661,46 @@ mod tests {
         .unwrap();
         assert_eq!(c.limits.max_reorg_depth, 50);
         assert_eq!(c.limits.mempool_txs, Limits::default().mempool_txs);
+    }
+
+    #[test]
+    fn reorg_guard_defaults_per_network() {
+        // Absent key: per-network default.
+        let t = NodeConfig::from_toml("network = \"testnet\"\n").unwrap();
+        assert_eq!(t.limits.max_reorg_depth, DEFAULT_MAX_REORG_DEPTH);
+        assert_eq!(t.limits.recommended_confirmations(), 120);
+        assert_eq!(t.limits.header_depth(), 1_000);
+        let r = NodeConfig::from_toml("network = \"regtest\"\n").unwrap();
+        assert_eq!(r.limits.max_reorg_depth, REGTEST_MAX_REORG_DEPTH);
+        assert_eq!(
+            NodeConfig::from_toml("").unwrap().limits.max_reorg_depth,
+            1_000
+        );
+        // Explicit key wins, on any network.
+        let t = NodeConfig::from_toml("network = \"testnet\"\n[limits]\nmax_reorg_depth = 300\n")
+            .unwrap();
+        assert_eq!(t.limits.max_reorg_depth, 300);
+        let r = NodeConfig::from_toml("[limits]\nmax_reorg_depth = 4\n").unwrap();
+        assert_eq!(r.limits.max_reorg_depth, 4);
+        // The header bound never undercuts the guard.
+        let big = NodeConfig::from_toml("[limits]\nmax_reorg_depth = 5000\n").unwrap();
+        assert_eq!(big.limits.header_depth(), 5_000);
+        // A 100-block guard is below coinbase maturity and the confirmation count above it.
+        let p = bbc_types::params::ChainParams::testnet();
+        assert!(DEFAULT_MAX_REORG_DEPTH < p.coinbase_maturity);
+        assert!(t.limits.recommended_confirmations() > t.limits.max_reorg_depth);
+        assert!(NodeConfig::from_toml("[limits]\nmax_fork_header_depth = 0").is_err());
+    }
+
+    #[test]
+    fn operator_methods_need_the_operator_listener() {
+        assert!(NodeConfig::from_toml("rpc_operator_methods = true\n").is_err());
+        let ok = NodeConfig::from_toml(
+            "rpc_operator_methods = true\nrpc_trust_loopback = false\nrpc_operator_bind = \"127.0.0.1:18646\"\n",
+        )
+        .unwrap();
+        assert!(ok.rpc_operator_methods);
+        assert!(!NodeConfig::default().rpc_operator_methods);
     }
 
     #[test]

@@ -246,6 +246,7 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     let mut n = Network::new(&c.net.bin, &root, unix_now() - 60);
     let opts = NodeOpts {
         max_reorg_depth: 16,
+        min_chain_work: Some("1".into()),
         ..Default::default()
     };
     let x = n.add("X", opts.clone());
@@ -300,6 +301,9 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     std::thread::sleep(Duration::from_secs(8));
     let xt2 = tri!(n.rpc(x).tip());
     let yt2 = tri!(n.rpc(y).tip());
+    // the refusal is visible to operators (reorg guard, DECISIONS W3-15)
+    let alerts = tri!(n.rpc(x).call("bbc_getReorgAlerts", serde_json::json!([])));
+    let info = tri!(n.rpc(x).call("bbc_chainInfo", serde_json::json!([])));
     n.stop_all();
     if xt2 == yt {
         return Fail(format!(
@@ -311,8 +315,16 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
         xt2 == xt && yt2 == yt,
         "unexpected tips X {xt2:?} (was {xt:?}) Y {yt2:?} (was {yt:?})"
     );
+    let refused = alerts["refused_total"].as_u64().unwrap_or(0);
+    ensure!(
+        refused >= 1
+            && alerts["alerts"][0]["kind"] == "deep_reorg_refused"
+            && info["finality"]["recommended_confirmations"].as_u64() == Some(36),
+        "refusal not reported: alerts {alerts} finality {}",
+        info["finality"]
+    );
     Pass(format!(
-        "max_reorg_depth = 16: a 10-deep reorg to more work happened; a 20-deep fork with more work (Y {} vs X {}) was refused by X, which stays on its chain (relay rule, SPEC §4.6; a deliberate permanent split)",
+        "max_reorg_depth = 16: a 10-deep reorg to more work happened; a 20-deep fork with more work (Y {} vs X {}) was refused by X, which stays on its chain and reports it in bbc_getReorgAlerts (reorg guard, SPEC §4.6; a deliberate split until an operator acts)",
         yt.0, xt.0
     ))
 }

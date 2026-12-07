@@ -184,7 +184,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_getAccount",
         rest: "GET /v1/accounts/{address}",
         kind: Kind::Read,
-        summary: "Balance, next nonce, registered key scheme, storage deposit, locked (immature coinbase) and spendable amounts.",
+        summary: "Balance, next nonce, registered key scheme, storage deposit, locked (immature coinbase) and spendable amounts, and `code_hash` of a contract account (hex of H(\"BBC/v1/code-hash\", wasm); null for a key account). The address commits to the hash and contract code is immutable (review HT-a / W3R4-d).",
         params: &[p("address", T::Address, true, "Account address.")],
         cost: 1,
     },
@@ -217,7 +217,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_estimateFee",
         rest: "GET /v1/fees",
         kind: Kind::Read,
-        summary: "Exact next-block base fee plus suggested tips, the no-burn 50/50 miner/vault split of gas_limit × base fee, and the exact gas of a plain transfer (first spend with the public key, and later); deterministic from the head header.",
+        summary: "Exact next-block base fee plus suggested tips, the no-burn 50/50 miner/vault split of gas_limit × base fee, and the exact gas of a plain transfer (first spend with the public key, and later); deterministic from the head header. With `tx`, a dry run adds `storage_deposit_needed` when it succeeded (including a real 0) or when a failed run still computed a non-zero figure (typically `storage_deposit_limit`); a failed run whose figure would be 0 omits it as untrustworthy and copies `status`; a refused or invalid dry run has `storage_deposit_error` and no figure (review W3R4-b / W3R5-b).",
         params: &[
             p(
                 "gas_limit",
@@ -229,7 +229,7 @@ pub const METHODS: &[Method] = &[
                 "tx",
                 T::Hex,
                 false,
-                "Optional signed tx (hex): adds storage_deposit_needed (the max_storage_deposit to sign) from a dry run, or storage_deposit_error when the dry run is refused/invalid. Costs as much as bbc_simulate (10 rate tokens).",
+                "Optional signed tx (hex): dry-runs to add storage_deposit_needed (the max_storage_deposit to sign) when the dry run succeeded (including a real 0) or a failed run still computed a non-zero figure (typically storage_deposit_limit). A failed run whose figure would be 0 omits it as untrustworthy and copies status. A refused or invalid dry run has storage_deposit_error and no figure. Costs as much as bbc_simulate (10 rate tokens).",
             ),
         ],
         cost: 1,
@@ -327,12 +327,36 @@ pub const METHODS: &[Method] = &[
         cost: 5,
     },
     Method {
+        name: "bbc_getReorgAlerts",
+        rest: "GET /v1/reorg-alerts",
+        kind: Kind::Read,
+        summary: "Reorg guard: max_reorg_depth, recommended_confirmations (wait this many before treating a payment or HTLC lock as final), whether it is enforced, refused deep reorgs (possible 51% attack or network split) and operator actions, newest first.",
+        params: &[],
+        cost: 1,
+    },
+    Method {
         name: "admin_peers",
         rest: "GET /admin/peers",
         kind: Kind::Admin,
         summary: "Connected peers (loopback listener + loopback peer + token only; or loopback without a token when the node enables rpc_peer_list).",
         params: &[],
         cost: 1,
+    },
+    Method {
+        name: "admin_invalidateBlock",
+        rest: "POST /admin/invalidate/{id}",
+        kind: Kind::Admin,
+        summary: "Operator split recovery: treat a block and its descendants as invalid (disconnects it if active). Operator listener only, with rpc_operator_methods.",
+        params: &[p("id", T::Hash, true, "Block id.")],
+        cost: 5,
+    },
+    Method {
+        name: "admin_reconsiderBlock",
+        rest: "POST /admin/reconsider/{id}",
+        kind: Kind::Admin,
+        summary: "Operator split recovery: undo a reorg-guard park or an invalidation covering this block; the branch through it may then be adopted however deep. Operator listener only, with rpc_operator_methods.",
+        params: &[p("id", T::Hash, true, "Block id.")],
+        cost: 5,
     },
 ];
 
@@ -360,6 +384,8 @@ pub mod errors {
     pub const BUSY: i32 = -32008;
     /// Transaction rejected (data carries a machine-readable reason, e.g. `BadNonce`).
     pub const TX_REJECTED: i32 = -32010;
+    /// Operator request refused (data carries a short reason).
+    pub const OPERATOR_REFUSED: i32 = -32011;
 }
 
 /// Look up a method by name.

@@ -21,11 +21,13 @@ rpc_bind = "127.0.0.1:8645"  # loopback only: a non-loopback address is a config
                              # (public RPC: proxied-listener mode only, see "Public RPC")
 rpc_trust_loopback = true    # false: no caller on rpc_bind is ever local (behind a proxy)
 # rpc_operator_bind = "127.0.0.1:8646"  # operator listener (needs rpc_trust_loopback = false)
+# rpc_operator_methods = true  # admin_invalidateBlock / admin_reconsiderBlock on the operator
+                             # listener only (needs rpc_operator_bind; docs/RUNBOOK-51.md)
 # rpc_proxy_client_header = "x-forwarded-for"  # rate-limit key (right-most); set "x-real-ip" for X-Real-IP-only proxies
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds
-checkpoint = [1000, "<block id hex>"]
+checkpoint = [1000, "<block id hex>"]   # overrides the release checkpoint (node::RELEASE_CHECKPOINTS)
 min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)
 genesis_timestamp = 1767225600
 genesis_alloc = [["rbbc1...", "1000000000000000000000"]]   # regtest only (rbbc1 = regtest HRP)
@@ -40,7 +42,8 @@ rpc_simulate_gas_cap = 5000000  # max tx gas_limit bbc_simulate dry-runs (100000
 max_outbound = 10
 max_inbound = 115
 max_inbound_per_netgroup = 8
-max_reorg_depth = 1000
+max_reorg_depth = 100                # reorg guard N (absent: testnet 100, regtest 1000; W3-15)
+max_fork_header_depth = 1000         # pre-PoW fork-depth bound for headers (effective: max with N)
 max_side_headers = 10000
 offwindow_builds_per_peer_per_hour = 1
 offwindow_builds_global_per_hour = 6
@@ -159,8 +162,10 @@ before any PoW evaluation:
 1. Known → done; known-invalid (or child of one) → refuse.
 2. Unknown parent → ask for headers (not scored for the first header of a run).
 3. Checkpoint: the header at the checkpoint height must be the checkpoint.
-4. Fork depth: fork point more than `max_reorg_depth` (default 1,000) below the best
-   header tip → refuse (storage/relay rule, not consensus; SPEC §4.6).
+4. Fork depth: fork point more than `max(max_fork_header_depth, max_reorg_depth)`
+   (default 1,000) below the best header tip → refuse (`TooDeep`, counted in
+   `deep_headers_refused`; storage/DoS rule, not consensus; SPEC §4.6). Headers of a
+   parked branch (or children of one) → refuse (`Parked`, not scored).
 5. Checkpoint floor: once the best chain is past the checkpoint, no fork may start below it.
 6. Consensus checks with PoW deferred: expected ASERT target, base fee vs parent, gas
    limit, timestamps (MTP, drift), version, chain id (`ChainIndex::check` with `DeferPow`).
@@ -189,6 +194,59 @@ Tests: `powgate::tests::cycling_100_old_epochs_is_bounded`, `pin_follows_every_t
 `reorg_deeper_than_limit_is_refused_before_pow`, `checkpoint_pins_height_and_floors_forks`,
 `side_branches_are_bounded`, `heavier_branch_reorgs_and_pins_tip_epoch`).
 
+## Reorg guard (DECISIONS W3-15, docs/RUNBOOK-51.md)
+
+Policy, not consensus. When a PoW-verified header makes a branch with **more work** than
+the active chain the best tip, and switching to it would disconnect more than
+`max_reorg_depth` (N; 100 on testnet/mainnet, 1,000 on regtest) active blocks, the node
+keeps its chain and **parks** the branch: the subtree from the first block after the
+fork point is removed from the header index (`ChainIndex::remove_subtree`, one pass), its
+stored bodies are deleted, its ids are refused before PoW (`HeaderReject::Parked`, not
+provable: peers are not banned), the header that triggered it returns `ReorgRefused`, and
+an alert is recorded. `activate()` re-checks before every switch (backstop). A reorg of
+exactly N blocks is accepted. Bounds: 64 parked branches, 200,000 refused ids, 64 alerts
+(oldest evicted).
+
+* **Off** (`reorg_guard_enforced = false`, `reason` tells you why) while recovering at
+  start-up, in IBD, while the active tip's work is below `min_chain_work`, while the
+  configured or release `checkpoint` is not on the active chain, and when **neither**
+  `min_chain_work` nor a checkpoint is set (`reason = unanchored`; the shipped testnet
+  default). In those cases a fresh or wrong-side node can always move to the honest
+  (most-work) chain. Once either anchor is set, the guard is on after the chain reaches
+  it. Recovery skips a stored header that contradicts the checkpoint or a persisted
+  operator invalidation.
+* **Reporting:** ERROR `REORG REFUSED …` (3, then at most 1 per minute), and
+  `bbc_getReorgAlerts` (REST `GET /v1/reorg-alerts`, MCP `bbc_get_reorg_alerts`):
+  `{max_reorg_depth, recommended_confirmations, enforced, reason, refused_total,
+  deep_headers_refused, last_refused_unix, parked_branches, operator_invalidated,
+  alerts: [{seq, unix_time, kind, fork_height, depth, active_height, active_tip,
+  branch_root, branch_tip, branch_height, headers}]}` (newest first; kinds
+  `deep_reorg_refused`, `operator_invalidate`, `operator_reconsider`). `bbc_chainInfo`
+  carries `finality {max_reorg_depth, recommended_confirmations, reorg_guard_enforced,
+  reorg_guard_reason, reorgs_refused}`; `recommended_confirmations = max_reorg_depth + 20`.
+* **Operator control** (`rpc_operator_methods = true`, operator listener only, loopback
+  caller only; method-not-found everywhere else, admin token or not; not on MCP):
+  * `admin_invalidateBlock {id}`: marks the block and its descendants invalid on this
+    node (in memory, ≤ 256; not provable, no bans). If it is on the active chain the node
+    disconnects to its parent, re-admits the disconnected txs and re-checks senders, then
+    activates the best remaining chain.
+  * `admin_reconsiderBlock {id}`: lifts an invalidation or a parking (headers of an
+    operator-invalidated branch are re-verified, PoW included; a parked branch's bodies
+    were deleted, so they are fetched from peers again) and lets the node adopt that
+    branch once even if it is deeper than N.
+  * Both return `{block, height, disconnected, connected, headers, tip_height, tip}`;
+    refusals are `-32011` with `data.reason` (`not found`, `genesis`, `checkpoint`,
+    `too many`, …). Invalidations and an unused reconsider override are persisted in
+    `data_dir/reorg-operator` (checksummed, mode 0600; reads are capped at 32 MiB,
+    regular files only, no symlink follow; a missing file is fine, anything else
+    refuses start-up). A
+    reconsidered parked branch is exempt from the pre-PoW `TooDeep` bound until the
+    override expires (8 hours) or the branch becomes active. Still ship a `checkpoint`
+    so other nodes follow the same choice.
+
+Tests: `bbc-node/tests/reorg_guard.rs`, `reorg_depth_restart.rs`
+`guard_survives_a_snapshot_restart`, config tests, e2e `reorg_cap`.
+
 ## IBD presync (T8 side-branch low-work limits)
 
 Early history is cheap to mine, so during initial sync a peer could serve a long chain of
@@ -210,8 +268,8 @@ this (Bitcoin's headers-presync idea, simplified):
   below `min_chain_work` is disconnected and skipped for 10 minutes, not banned; so is one
   whose headers stop connecting to what it already showed (no endless restarts). A sync
   peer without progress for 60 s loses the slot.
-* The max-reorg-depth rule is off while in IBD (only presync-proven headers are stored),
-  on again afterwards.
+* The fork-depth header bound and the reorg guard are off while in IBD (only
+  presync-proven headers are stored), on again afterwards.
 
 Residual: a sync peer can make us verify PoW for a low-work chain until it ends; ASERT
 and the future-time rule bound how many such headers exist, a release checkpoint caps the

@@ -371,32 +371,47 @@ impl ChainIndex {
             .collect()
     }
 
-    /// Remove `id` and all its stored descendants (an invalid block body or a pruned
-    /// branch; never genesis). If the best tip was removed, the best tip becomes the
-    /// remaining header with the most work (lowest height, then lowest id on ties, so
-    /// every node picks the same one). Returns the removed ids.
+    /// Remove `id` and all its stored descendants (an invalid block body, a pruned
+    /// branch, or a branch the node refuses by policy; never genesis). If the best tip was
+    /// removed, the best tip becomes the remaining header with the most work (lowest
+    /// height, then lowest id on ties, so every node picks the same one). Returns the
+    /// removed ids, `id` first, then by height.
+    ///
+    /// Cost: a leaf is O(log n); a subtree is one pass over the tree (O(n log n)), never
+    /// one pass per removed header (a long branch would otherwise cost O(len × n) under
+    /// the caller's chain lock).
     pub fn remove_subtree(&mut self, id: &Hash32) -> Vec<Hash32> {
-        if *id == self.genesis || !self.entries.contains_key(id) {
+        if *id == self.genesis {
             return Vec::new();
         }
-        let mut removed = Vec::new();
-        let mut stack = vec![*id];
-        while let Some(cur) = stack.pop() {
-            if self.children.get(&cur).copied().unwrap_or(0) > 0 {
-                let kids: Vec<Hash32> = self
-                    .entries
-                    .iter()
-                    .filter(|(_, e)| e.header.prev_id == cur)
-                    .map(|(k, _)| *k)
-                    .collect();
-                stack.extend(kids);
+        let Some(root_h) = self.entries.get(id).map(|e| e.header.height) else {
+            return Vec::new();
+        };
+        let mut removed = vec![*id];
+        if self.children.get(id).copied().unwrap_or(0) > 0 {
+            // Heights grow by exactly one from parent to child (validated on insert), so
+            // in height order every parent is decided before its children.
+            let mut above: Vec<(u64, Hash32, Hash32)> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.header.height > root_h)
+                .map(|(k, e)| (e.header.height, *k, e.header.prev_id))
+                .collect();
+            above.sort_unstable();
+            let mut set = std::collections::BTreeSet::from([*id]);
+            for (_, k, prev) in above {
+                if set.contains(&prev) {
+                    set.insert(k);
+                    removed.push(k);
+                }
             }
-            if let Some(e) = self.entries.remove(&cur) {
+        }
+        for cur in &removed {
+            if let Some(e) = self.entries.remove(cur) {
                 if let Some(c) = self.children.get_mut(&e.header.prev_id) {
                     *c = c.saturating_sub(1);
                 }
-                self.children.remove(&cur);
-                removed.push(cur);
+                self.children.remove(cur);
             }
         }
         if !self.entries.contains_key(&self.best) {
@@ -686,5 +701,37 @@ mod tests {
             assert!(c.on_best_chain(id));
         }
         assert_eq!(c.remove_subtree(&gid), Vec::<Hash32>::new());
+    }
+
+    #[test]
+    fn remove_subtree_takes_every_descendant_and_nothing_else() {
+        let p = params();
+        let g = genesis(&p);
+        let gid = g.id();
+        let mut c = ChainIndex::new(p, g).unwrap();
+        let main = extend(&mut c, gid, 10, 30, 1);
+        // Branch B off main[3] (heavier: becomes best), with two side twigs off B.
+        let b = extend(&mut c, main[3], 12, 20, 2);
+        let twig1 = extend(&mut c, b[2], 2, 40, 3);
+        let twig2 = extend(&mut c, b[8], 1, 40, 4);
+        // An unrelated side branch off main[6] stays.
+        let other = extend(&mut c, main[6], 2, 40, 5);
+        assert_eq!(c.best(), *b.last().unwrap());
+        let before = c.len();
+        let removed = c.remove_subtree(&b[0]);
+        assert_eq!(removed[0], b[0]);
+        assert_eq!(removed.len(), 12 + 2 + 1);
+        for id in b.iter().chain(&twig1).chain(&twig2) {
+            assert!(removed.contains(id));
+            assert!(c.header(id).is_none());
+        }
+        for id in main.iter().chain(&other) {
+            assert!(c.header(id).is_some());
+        }
+        assert_eq!(c.len(), before - 15);
+        assert_eq!(c.best(), *main.last().unwrap());
+        // Children counts stay consistent: a leaf removal afterwards is exact.
+        assert_eq!(c.remove_subtree(&other[1]), vec![other[1]]);
+        assert_eq!(c.remove_subtree(&other[0]), vec![other[0]]);
     }
 }
