@@ -180,6 +180,19 @@ fn proxied_listener_mode_and_operator_listener_config() {
     }
     p.rpc_operator_bind = None;
     p.validate().unwrap(); // the mode alone is fine (no mining / admin at all)
+    assert_eq!(
+        bbc_node::rpc::server_config(&p).proxy_client_header,
+        "x-forwarded-for"
+    );
+    let p = NodeConfig::from_toml(
+        "rpc_trust_loopback = false\nrpc_proxy_client_header = \"X-Real-IP\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        bbc_node::rpc::server_config(&p).proxy_client_header,
+        "x-real-ip"
+    );
+    assert!(NodeConfig::from_toml("rpc_proxy_client_header = \"via\"\n").is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

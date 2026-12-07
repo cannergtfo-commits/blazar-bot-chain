@@ -24,6 +24,10 @@ pub fn server_config(cfg: &crate::NodeConfig) -> bbc_rpc::server::ServerConfig {
     sc.api.allow_writes = cfg.rpc_allow_writes;
     sc.api.peer_list = cfg.rpc_peer_list;
     sc.trust_loopback = cfg.rpc_trust_loopback;
+    sc.proxy_client_header =
+        bbc_rpc::server::parse_proxy_client_header(&cfg.rpc_proxy_client_header)
+            .unwrap_or(bbc_rpc::server::DEFAULT_PROXY_CLIENT_HEADER)
+            .to_string();
     sc
 }
 

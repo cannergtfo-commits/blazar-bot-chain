@@ -1,6 +1,5 @@
 //! Review of e2e-r3 @ 9e19ad6 (proxied-listener mode, proxied rate buckets, reorg
-//! re-admission budget, max_cost scope). Defense-in-depth only. `finding_*` tests pass
-//! while the gap exists.
+//! re-admission budget, max_cost scope). E3-b/E3-c findings flipped after the r4 fixes; `finding_*` names kept.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -88,15 +87,24 @@ async fn appended_xff_rightmost_cannot_be_spoofed() {
     );
 }
 
-/// FINDING E3-b (LOW-MED, misconfiguration-dependent): the key prefers *any*
-/// `X-Forwarded-For` over `X-Real-IP`. Behind a proxy that sets only `X-Real-IP` (a very
-/// common nginx snippet) and passes the client's own XFF through, the client picks its
-/// bucket: it can drain a chosen victim's bucket (targeted starvation) or rotate keys.
-/// Fix: make the trusted header an explicit setting (`rpc_proxy_client_header`) and
-/// ignore the others, or refuse requests whose key header is missing.
+/// HoS E3-b: an `X-Real-IP`-only proxy must set `rpc_proxy_client_header = "x-real-ip"`.
+/// Then a client-appended `X-Forwarded-For` is ignored for the key, and the victim's
+/// bucket is not stolen. (Without that setting the default still prefers XFF — see
+/// docs/NODE.md.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finding_x_real_ip_proxy_lets_client_choose_its_bucket() {
-    let p = proxied().await;
+    let p = listener(ServerConfig {
+        rate: RateConfig {
+            burst: 5,
+            per_sec: 1,
+            ..RateConfig::default()
+        },
+        trust_loopback: false,
+        proxy_client_header: "x-real-ip".into(),
+        api: ApiConfig::default(),
+        ..ServerConfig::default()
+    })
+    .await;
     for _ in 0..12 {
         // attacker 203.0.113.66 (X-Real-IP set by the proxy) adds XFF = victim
         status(
@@ -106,19 +114,19 @@ async fn finding_x_real_ip_proxy_lets_client_choose_its_bucket() {
         .await;
     }
     let st = status(p, "X-Real-IP: 198.51.100.9\r\n").await;
-    assert!(st.contains(" 429"), "victim starved by a spoofed key: {st}");
+    assert!(
+        !st.contains(" 429"),
+        "victim's X-Real-IP bucket is untouched: {st}"
+    );
     let st = status(p, "X-Real-IP: 203.0.113.66\r\n").await;
-    assert!(!st.contains(" 429"), "attacker's real key untouched: {st}");
+    assert!(
+        st.contains(" 429"),
+        "attacker is limited on its real X-Real-IP, not a spoofed XFF: {st}"
+    );
 }
 
-/// FINDING E3-c (LOW-MED, newly public in proxied mode): the per-client table refuses
-/// every *new* key once `max_clients` keys hold non-full buckets, and each refused new
-/// key first scans the whole table under its mutex. Keys are /64 for IPv6, so one /48
-/// supplies 65,536 keys = the default `max_clients`. Holding the table full needs a
-/// request per key per refill period (`burst / per_sec`, 5 s by default). The
-/// operator's proxy limits are then the only bound. Fix: evict the least-recently-used
-/// entry instead of refusing (or key IPv6 by /48 once a /64 table is crowded), and add a
-/// global proxied-request budget.
+/// HoS E3-c: a full client table evicts an idle LRU entry (and coarsens crowded IPv6
+/// to /48) so an honest newcomer is admitted. Per-client limits in the proxy remain a MUST.
 #[test]
 fn finding_full_client_table_refuses_new_clients() {
     let l = RateLimiter::new(RateConfig {
@@ -129,14 +137,19 @@ fn finding_full_client_table_refuses_new_clients() {
     let now = Instant::now();
     for i in 0..64u16 {
         let a: IpAddr = format!("2001:db8:77:{i:x}::1").parse().unwrap();
-        assert!(l.check_at(a, 1, now).is_ok());
+        // After the table is 3/4 full, further /64s of this /48 share one /48 key and
+        // may hit that bucket's cap; they must not be able to occupy every slot.
+        let _ = l.check_at(a, 1, now);
     }
     let honest: IpAddr = "198.51.100.20".parse().unwrap();
     assert!(
-        l.check_at(honest, 1, now).is_err(),
-        "a new honest client is refused while one /48 holds the table"
+        l.check_at(honest, 1, now).is_ok(),
+        "a new honest client is admitted; one /48 cannot hold the table"
     );
-    // After a full refill the stale entries are pruned and the honest client gets in.
+    assert!(
+        l.clients() < 64,
+        "crowded /64s of one /48 coarsened instead of filling every slot"
+    );
     assert!(l.check_at(honest, 1, now + Duration::from_secs(6)).is_ok());
 }
 

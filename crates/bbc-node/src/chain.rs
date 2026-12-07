@@ -186,8 +186,9 @@ pub const READMIT_GAS_BLOCKS: u64 = 2;
 pub const READMIT_CHUNK_BLOCKS: u64 = 1;
 /// Wall-clock cap per re-admission step, whatever the gas estimate says.
 pub const READMIT_TIME: Duration = Duration::from_millis(100);
-/// Most reorged-out txs kept waiting for re-admission; older entries beyond it are dropped
-/// (their senders rebroadcast).
+/// Most reorged-out txs kept waiting for re-admission. When the cap is exceeded the
+/// backlog is truncated by `(sender, nonce)` address order (the highest addresses are
+/// dropped, not “older” entries; HoS E3-d). Their senders rebroadcast.
 pub const MAX_READMIT_BACKLOG: usize = 65_536;
 
 /// Most a tx can take from its sender's spendable balance: `gas_limit × max_fee_per_gas`
@@ -979,7 +980,8 @@ impl ChainManager {
     }
 
     /// Add reorged-out txs to the re-admission backlog, sorted by (sender, nonce) and
-    /// de-duplicated; bounded by [`MAX_READMIT_BACKLOG`].
+    /// de-duplicated; bounded by [`MAX_READMIT_BACKLOG`] (truncated in that address
+    /// order, E3-d).
     fn queue_readmit(&mut self, back: Vec<SignedTx>) {
         let mut all: Vec<SignedTx> = self.readmit.drain(..).chain(back).collect();
         all.sort_by_key(|t| (t.body.sender, t.body.nonce));
