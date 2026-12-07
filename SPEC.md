@@ -413,10 +413,11 @@ miner-influenced, so contracts must not use them for randomness or tight deadlin
   Nodes refuse such txs at mempool admission with reason `ImmatureCoinbase` and data
   `{locked, spendable_from_height}`. After a reorg, every sender with pending txs is
   re-checked at the next height (policy, not consensus): nonce continuity and the
-  running `balance − locked` against each tx's max cost (`gas_limit × max_fee_per_gas +
-  value`), without re-execution. A tx that no longer passes (e.g. its coinbase is
+  running `balance − locked` against each tx's max cost (`gas_limit × max_fee_per_gas` +
+  value + native-module BBC amounts + `max_storage_deposit`), without re-execution. A tx that no longer passes (e.g. its coinbase is
   immature on the new branch, or contract-credited funds vanished) is evicted with its
-  higher-nonce successors. Admission applies the same cumulative rule and caps a
+  higher-nonce successors. Txs of disconnected blocks are re-admitted lowest nonce first
+  under a per-hold dry-run budget. Admission applies the same cumulative rule and caps a
   sender's pending gas at 2 × the block gas limit (NODE.md, Mempool).
 
 ### 4.7 Emission (BBC)

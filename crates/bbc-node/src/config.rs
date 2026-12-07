@@ -499,13 +499,13 @@ impl NodeConfig {
         {
             return Err(ConfigError::Range("connect / seeds / genesis_alloc length"));
         }
-        // The RPC server refuses a non-loopback bind and public RPC is not supported yet (see
-        // docs/NODE.md, "Public RPC");
+        // The RPC server refuses a non-loopback bind; public RPC goes only through a
+        // same-host proxy in proxied-listener mode (docs/NODE.md, "Public RPC");
         // refuse it here so the node fails at start-up with a config error instead of
         // printing its status line and then exiting when the listener is refused (e2e A5).
         if self.rpc && !self.rpc_bind.ip().is_loopback() {
             return Err(ConfigError::Range(
-                "rpc_bind must be a loopback address (public RPC is not supported yet; see docs/NODE.md)",
+                "rpc_bind must be a loopback address (public RPC: proxied-listener mode behind a same-host proxy; see docs/NODE.md)",
             ));
         }
         if let Some(op) = self.rpc_operator_bind {

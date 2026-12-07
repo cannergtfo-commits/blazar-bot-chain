@@ -3,7 +3,8 @@
 //!
 //! Hardening:
 //! * binds `127.0.0.1:8645` by default and refuses a non-loopback address unless
-//!   `allow_public_bind` is set; `bbc-node` does not set it (docs/NODE.md "Public RPC").
+//!   `allow_public_bind` is set; `bbc-node` does not set it (docs/NODE.md "Public RPC":
+//!   proxied-listener mode behind a same-host proxy).
 //!   Loopback privileges (admin, peer list, mining methods and budget) are keyed on the
 //!   TCP peer address, so a same-host proxy makes every remote client loopback. Two
 //!   layers: a request carrying any [`FORWARDING_HEADERS`] entry is never local (HoS F2,
