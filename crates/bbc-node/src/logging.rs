@@ -439,6 +439,9 @@ impl Budget {
 pub static CONN_BUDGET: Budget = Budget::new(2.0, 20.0);
 /// Budget for mempool eviction lines (fee-paying floods).
 pub static EVICT_BUDGET: Budget = Budget::new(2.0, 20.0);
+/// Peer connected / disconnected lines (a peer that keeps reconnecting, or refuses us
+/// right after the handshake, cannot flood the log).
+pub static PEER_BUDGET: Budget = Budget::new(5.0, 50.0);
 
 /// Log the start-up recovery outcome.
 pub fn recovery(r: &crate::chain::Recovery, took: Duration) {

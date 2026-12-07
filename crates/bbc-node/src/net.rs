@@ -153,6 +153,9 @@ pub fn misbehave(node: &Node, key: u64, v: Violation) {
     let Some(p) = n.peers.get_mut(&key) else {
         return;
     };
+    if p.score >= BAN_THRESHOLD {
+        return; // already banned; the connection is closing
+    }
     p.score = p.score.saturating_add(penalty(v));
     if p.score < BAN_THRESHOLD {
         debug!(peer = key, addr = %p.addr, violation = ?v, score = p.score, "peer misbehaved");
@@ -481,16 +484,19 @@ async fn run_connection(
         if role == Role::Dialer {
             n.addrman.mark_good(&addr);
         }
-        info!(
-            peer = key,
-            %addr,
-            dir = dir(role == Role::Listener),
-            manual,
-            node_id = %short_id(&node_id),
-            best_height = remote.best_height,
-            peers = n.peers.len(),
-            "peer connected"
-        );
+        if let Some(suppressed) = crate::logging::PEER_BUDGET.allow() {
+            info!(
+                peer = key,
+                %addr,
+                dir = dir(role == Role::Listener),
+                manual,
+                suppressed,
+                node_id = %short_id(&node_id),
+                best_height = remote.best_height,
+                peers = n.peers.len(),
+                "peer connected"
+            );
+        }
         key
     };
     let since = Instant::now();
@@ -520,15 +526,18 @@ async fn run_connection(
     n.txs_in_flight.retain(|_, (p, _)| *p != key);
     let peers = n.peers.len();
     drop(n);
-    info!(
-        peer = key,
-        %addr,
-        dir = dir(role == Role::Listener),
-        secs = since.elapsed().as_secs(),
-        reason,
-        peers,
-        "peer disconnected"
-    );
+    if let Some(suppressed) = crate::logging::PEER_BUDGET.allow() {
+        info!(
+            peer = key,
+            %addr,
+            dir = dir(role == Role::Listener),
+            suppressed,
+            secs = since.elapsed().as_secs(),
+            reason,
+            peers,
+            "peer disconnected"
+        );
+    }
     node.release_sync_peer(key, None);
 }
 
