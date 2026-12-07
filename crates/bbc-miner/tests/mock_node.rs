@@ -151,15 +151,26 @@ fn unreachable_node_bad_address_and_public_host() {
     check_schema(&lines);
     let (code, _, _) = run_miner(&["mine", "--address", "tbbc1qqqq", "--json"]);
     assert_eq!(code, 3);
+    // Plain-HTTP getwork is loopback-only now (R-T6-M3): LAN and public hosts are refused,
+    // and the old --allow-remote escape hatch is gone.
+    for host in [
+        "http://8.8.8.8:8645/rpc",
+        "http://10.1.2.3:8645/rpc",
+        "http://192.168.1.20:8645/rpc",
+    ] {
+        let (code, _, _) = run_miner(&["mine", "--address", &addr, "--rpc", host, "--json"]);
+        assert_eq!(code, 3, "{host} must be refused");
+    }
     let (code, _, _) = run_miner(&[
         "mine",
         "--address",
         &addr,
         "--rpc",
-        "http://8.8.8.8:8645/rpc",
+        "http://127.0.0.1:9/rpc",
+        "--allow-remote",
         "--json",
     ]);
-    assert_eq!(code, 3, "public host needs --allow-remote");
+    assert_eq!(code, 3, "--allow-remote is refused with a config error");
     let (code, _, _) = run_miner(&["mine", "--json"]);
     assert_eq!(code, 2);
     let taddr = Address([1; 32]).encode(Network::Testnet);
@@ -196,4 +207,95 @@ fn selftest_bench_and_kernel_check_emit_valid_telemetry() {
         .unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["algo"], "progpow-0.9.4-bbc");
+}
+
+/// R-T6-M3: a node whose template pays another address is refused before any hashing.
+#[test]
+fn template_paying_someone_else_is_refused() {
+    let node = PowNode::new(ChainParams::regtest(), U256::MAX.wrapping_shr(4));
+    node.evil.lock().unwrap().thief = Some(Address([0x66; 32]));
+    let url = serve(node.clone(), true);
+    let addr = Address([1; 32]).encode(Network::Regtest);
+    let (code, lines, _) = run_miner(&[
+        "mine",
+        "--address",
+        &addr,
+        "--rpc",
+        &url,
+        "--json",
+        "--max-blocks",
+        "1",
+    ]);
+    assert_eq!(code, 3, "{lines:?}");
+    check_schema(&lines);
+    assert!(events(&lines, "job").is_empty(), "must not start mining");
+    assert_eq!(node.state.lock().unwrap().submissions, 0);
+}
+
+/// R-T6-M3: wrong `--genesis-hash` (or a node on another chain) is a config error.
+#[test]
+fn genesis_mismatch_is_refused() {
+    let node = PowNode::new(ChainParams::regtest(), U256::MAX.wrapping_shr(4));
+    let url = serve(node, true);
+    let addr = Address([1; 32]).encode(Network::Regtest);
+    let (code, lines, _) = run_miner(&[
+        "mine",
+        "--address",
+        &addr,
+        "--rpc",
+        &url,
+        "--json",
+        "--max-blocks",
+        "1",
+        "--genesis-hash",
+        &"00".repeat(32),
+    ]);
+    assert_eq!(code, 3, "{lines:?}");
+    let good = bbc_crypto::tagged_hash(TEST_GENESIS, &[]).to_hex();
+    let node = PowNode::new(ChainParams::regtest(), U256::MAX.wrapping_shr(4));
+    let url = serve(node, true);
+    let (code, lines, err) = run_miner(&[
+        "mine",
+        "--address",
+        &addr,
+        "--rpc",
+        &url,
+        "--json",
+        "--max-blocks",
+        "1",
+        "--genesis-hash",
+        &good,
+    ]);
+    assert_eq!(code, 0, "{err}\n{lines:?}");
+}
+
+/// R-T6-L6: a failed submit is retried and mining continues instead of exiting.
+#[test]
+fn failed_submits_are_retried_and_mining_continues() {
+    let node = PowNode::new(ChainParams::regtest(), U256::MAX.wrapping_shr(10));
+    // 4 attempts per solution: the first solution is dropped, the second gets through on
+    // its 3rd attempt.
+    node.evil.lock().unwrap().failing_submits = 6;
+    let url = serve(node.clone(), true);
+    let addr = Address([1; 32]).encode(Network::Regtest);
+    let (code, lines, err) = run_miner(&[
+        "mine",
+        "--address",
+        &addr,
+        "--rpc",
+        &url,
+        "--json",
+        "--max-blocks",
+        "1",
+        "--threads",
+        "2",
+        "--poll-ms",
+        "200",
+    ]);
+    assert_eq!(code, 0, "{err}\n{lines:?}");
+    check_schema(&lines);
+    let errs = events(&lines, "error");
+    assert!(errs.len() >= 6, "{errs:?}");
+    assert!(errs.iter().all(|e| e["fatal"] == false));
+    assert_eq!(node.state.lock().unwrap().blocks.len(), 1);
 }

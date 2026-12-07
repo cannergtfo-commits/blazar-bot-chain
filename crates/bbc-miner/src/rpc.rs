@@ -1,20 +1,21 @@
 //! Minimal JSON-RPC 2.0 client for solo mining against your own node
 //! (`bbc_getWork` / `bbc_submitWork`, docs/MINING-RPC.md).
 //!
-//! Plain HTTP/1.1 over `std::net`, one request per connection, bounded response size and
-//! timeouts. No TLS yet: getwork is meant for a node on the same machine or LAN. Anyone on
-//! the path of a remote plain-HTTP link could swap the template (and with it the payout),
-//! so public hosts are refused unless the operator passes `--allow-remote`. Stratum over
-//! TLS for pools is a later T6/T11 item.
+//! Plain HTTP/1.1 over `std::net`, one request per connection, bounded response size and a
+//! deadline per request (connect + write + every read, R-T6-L5). No TLS yet, so getwork
+//! is allowed **only to loopback** (R-T6-M3): anyone on a LAN or remote path could swap the
+//! template. To mine against a node on another machine, tunnel it to localhost (for
+//! example `ssh -L 8645:127.0.0.1:8645 node-host`). Stratum over TLS for pools is a later
+//! T6/T11 item. Templates are still checked end to end ([`crate::job::Job::from_work`]).
 
 use crate::MinerError;
-use crate::job::{Job, Solution, hex32};
+use crate::job::{CheckedWork, Job, Solution, WorkPolicy, hex32};
 use bbc_crypto::Hash32;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Largest response body accepted (work templates are a few hundred bytes).
 pub const MAX_RESPONSE: usize = 256 * 1024;
@@ -32,23 +33,19 @@ pub struct Endpoint {
     pub addrs: Vec<SocketAddr>,
 }
 
-/// Whether `ip` is loopback, private (RFC 1918 / ULA) or link-local.
-pub fn is_local(ip: &IpAddr) -> bool {
+/// Whether `ip` is a loopback address (127.0.0.0/8, ::1, or ::ffff:127.x).
+pub fn is_loopback(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments().first().copied().unwrap_or(0);
-            v6.is_loopback()
-                || (seg0 & 0xfe00) == 0xfc00 // unique local
-                || (seg0 & 0xffc0) == 0xfe80 // link local
-                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_private())
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
     }
 }
 
-/// Parse and resolve `url`. Only `http://` is supported; public addresses need
-/// `allow_remote`.
-pub fn parse_url(url: &str, allow_remote: bool) -> Result<Endpoint, MinerError> {
+/// Parse and resolve `url`. Only `http://` is supported, and every resolved address must
+/// be loopback (plain-HTTP getwork never leaves the machine).
+pub fn parse_url(url: &str) -> Result<Endpoint, MinerError> {
     if url.len() > 2048 {
         return Err(MinerError::Config("rpc url too long".into()));
     }
@@ -94,10 +91,11 @@ pub fn parse_url(url: &str, allow_remote: bool) -> Result<Endpoint, MinerError> 
     if addrs.is_empty() {
         return Err(MinerError::Transport(format!("{host} resolved to nothing")));
     }
-    if !allow_remote && addrs.iter().any(|a| !is_local(&a.ip())) {
+    if addrs.iter().any(|a| !is_loopback(&a.ip())) {
         return Err(MinerError::Config(format!(
-            "{host} is not a local or private address; getwork is plain HTTP, so mine against \
-             your own node, or pass --allow-remote if you accept that risk"
+            "{host} is not a loopback address; getwork is plain HTTP, so it is only allowed \
+             to a node on this machine (tunnel a remote node to localhost, e.g. \
+             ssh -L 8645:127.0.0.1:8645 node-host)"
         )));
     }
     let host_header = if host.contains(':') {
@@ -148,8 +146,17 @@ fn decode_chunked(mut b: &[u8]) -> Result<Vec<u8>, MinerError> {
     }
 }
 
+/// Node-supplied text made safe to print (R-T6-L8): control characters (including ANSI
+/// escapes and newlines) become `?`, at most 200 characters.
+pub fn sanitize(s: &str) -> String {
+    s.chars()
+        .take(200)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 impl RpcClient {
-    /// Client for `ep` with a per-request `timeout`.
+    /// Client for `ep`; `timeout` bounds each whole request (connect, send, receive).
     pub fn new(ep: Endpoint, timeout: Duration) -> Self {
         Self {
             ep,
@@ -176,9 +183,15 @@ impl RpcClient {
 
     fn post_to(&self, addr: &SocketAddr, body: &[u8]) -> Result<Vec<u8>, MinerError> {
         let t = |e: std::io::Error| MinerError::Transport(format!("{addr}: {e}"));
-        let mut s = TcpStream::connect_timeout(addr, self.timeout).map_err(t)?;
-        s.set_read_timeout(Some(self.timeout)).map_err(t)?;
-        s.set_write_timeout(Some(self.timeout)).map_err(t)?;
+        let deadline = Instant::now().checked_add(self.timeout);
+        let left = || -> Result<Duration, MinerError> {
+            deadline
+                .and_then(|d| d.checked_duration_since(Instant::now()))
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| MinerError::Transport(format!("{addr}: request timed out")))
+        };
+        let mut s = TcpStream::connect_timeout(addr, left()?).map_err(t)?;
+        s.set_write_timeout(Some(left()?)).map_err(t)?;
         let head = format!(
             "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nUser-Agent: bbc-miner/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.ep.path,
@@ -187,12 +200,32 @@ impl RpcClient {
             env!("CARGO_PKG_VERSION"),
             body.len()
         );
-        s.write_all(head.as_bytes()).map_err(t)?;
-        s.write_all(body).map_err(t)?;
+        // One write for head + body: a node that answers after its first read and closes
+        // would otherwise reset the connection while the body is still unread.
+        let mut req = Vec::with_capacity(head.len().saturating_add(body.len()));
+        req.extend_from_slice(head.as_bytes());
+        req.extend_from_slice(body);
+        s.write_all(&req).map_err(t)?;
+        // Read until EOF under ONE deadline for the whole request (a node trickling one byte
+        // per read can no longer stall the miner indefinitely).
+        let cap = MAX_RESPONSE.saturating_add(16 * 1024);
         let mut raw = Vec::new();
-        s.take(u64::try_from(MAX_RESPONSE.saturating_add(16 * 1024)).unwrap_or(u64::MAX))
-            .read_to_end(&mut raw)
-            .map_err(t)?;
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            s.set_read_timeout(Some(left()?)).map_err(t)?;
+            let n = match s.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(t(e)),
+            };
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(buf.get(..n).unwrap_or(&[]));
+            if raw.len() > cap {
+                return Err(MinerError::Transport("response too large".into()));
+            }
+        }
         let split = find(&raw, b"\r\n\r\n")
             .ok_or_else(|| MinerError::Transport("malformed HTTP response".into()))?;
         let head = core::str::from_utf8(raw.get(..split).unwrap_or(&[]))
@@ -224,13 +257,7 @@ impl RpcClient {
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
             return Err(MinerError::Rpc {
                 code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                message: e
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .chars()
-                    .take(200)
-                    .collect(),
+                message: sanitize(e.get("message").and_then(Value::as_str).unwrap_or("")),
             });
         }
         if v.get("id").and_then(Value::as_u64) != Some(id) {
@@ -241,10 +268,14 @@ impl RpcClient {
             .ok_or_else(|| MinerError::Transport("response has no result".into()))
     }
 
-    /// `bbc_getWork` for `payout` (bech32m string).
-    pub fn get_work(&self, payout: &str, network: &str) -> Result<Job, MinerError> {
+    /// `bbc_getWork` for `payout` (bech32m string), checked against `policy`.
+    pub fn get_work(
+        &self,
+        payout: &str,
+        policy: &WorkPolicy<'_>,
+    ) -> Result<CheckedWork, MinerError> {
         let r = self.call("bbc_getWork", json!({ "address": payout }))?;
-        Job::from_work(&r, network)
+        Job::from_work(&r, policy)
     }
 
     /// `bbc_submitWork`; returns the node's status string (`accepted`, `stale`,
@@ -276,20 +307,36 @@ mod tests {
 
     #[test]
     fn url_policy() {
-        let e = parse_url("http://127.0.0.1:8645/rpc", false).unwrap();
+        let e = parse_url("http://127.0.0.1:8645/rpc").unwrap();
         assert_eq!(
             (e.port, e.path.as_str(), e.host.as_str()),
             (8645, "/rpc", "127.0.0.1")
         );
-        let e = parse_url("http://[::1]:9/x", false).unwrap();
+        let e = parse_url("http://[::1]:9/x").unwrap();
         assert_eq!((e.host.as_str(), e.port), ("[::1]", 9));
-        assert_eq!(parse_url("http://localhost", false).unwrap().path, "/rpc");
-        assert!(parse_url("http://192.168.1.20:8645/rpc", false).is_ok());
-        assert!(matches!(
-            parse_url("http://8.8.8.8:8645/rpc", false),
-            Err(MinerError::Config(_))
-        ));
-        assert!(parse_url("http://8.8.8.8:8645/rpc", true).is_ok());
+        assert_eq!(parse_url("http://localhost").unwrap().path, "/rpc");
+        assert!(parse_url("http://127.8.9.10:1/").is_ok());
+        assert!(parse_url("http://[::ffff:127.0.0.1]:1/").is_ok());
+        // LAN, link-local, ULA and public addresses are all refused now (R-T6-M3).
+        for host in [
+            "192.168.1.20",
+            "10.1.2.3",
+            "172.16.0.1",
+            "169.254.1.1",
+            "[fd00::1]",
+            "[fe80::1]",
+            "[::ffff:192.168.1.1]",
+            "8.8.8.8",
+            "0.0.0.0",
+        ] {
+            assert!(
+                matches!(
+                    parse_url(&format!("http://{host}:8645/rpc")),
+                    Err(MinerError::Config(_))
+                ),
+                "{host}"
+            );
+        }
         for bad in [
             "https://127.0.0.1/rpc",
             "ftp://x",
@@ -298,8 +345,44 @@ mod tests {
             "http://127.0.0.1:99999/",
             "http://127.0.0.1/a b",
         ] {
-            assert!(parse_url(bad, false).is_err(), "{bad}");
+            assert!(parse_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn node_text_is_sanitized() {
+        assert_eq!(sanitize("ok\x1b[31mred\nx\u{7f}"), "ok?[31mred?x?");
+        assert_eq!(sanitize(&"a".repeat(500)).len(), 200);
+    }
+
+    #[test]
+    fn deadline_covers_the_whole_request() {
+        use std::io::Write as _;
+        // A server that trickles one byte every 300 ms must not hold a 1 s request open.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut c, _)) = l.accept() {
+                let mut b = [0u8; 4096];
+                let _ = c.read(&mut b);
+                for byte in b"HTTP/1.1 200 OK\r\n\r\n{}".iter().cycle().take(40) {
+                    if c.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        });
+        let c = RpcClient::new(
+            parse_url(&format!("http://127.0.0.1:{port}/rpc")).unwrap(),
+            Duration::from_secs(1),
+        );
+        let t = Instant::now();
+        let r = c.call("x", json!({}));
+        assert!(matches!(r, Err(MinerError::Transport(_))), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        drop(c);
+        let _ = srv.join();
     }
 
     #[test]

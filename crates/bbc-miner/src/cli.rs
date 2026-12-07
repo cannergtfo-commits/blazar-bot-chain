@@ -7,7 +7,7 @@
 use crate::MinerError;
 use crate::cpu::{CpuMiner, Outcome, Stats};
 use crate::error::exit;
-use crate::job::{Job, hex32};
+use crate::job::{Job, WorkPolicy, hex32, parse_hex32};
 use crate::rpc::{RpcClient, parse_url};
 use crate::telemetry::{Check, Event, Out};
 use bbc_crypto::{Address, Hash32, Network};
@@ -31,18 +31,22 @@ USAGE:
   bbc-miner mine --address <tbbc1...|rbbc1...> [--rpc http://127.0.0.1:8645/rpc]
                  [--backend cpu|cuda|opencl] [--device N] [--threads N]
                  [--max-blocks N] [--max-seconds S] [--poll-ms MS] [--max-retries N]
-                 [--allow-remote] [--json]
-  bbc-miner bench [--algo progpow|dev] [--backend cpu|cuda|opencl] [--device N]
+                 [--genesis-hash HEX] [--nvrtc PATH] [--json]
+  bbc-miner bench [--algo progpow|dev] [--backend cpu|cuda|opencl] [--device N] [--nvrtc PATH]
                   [--threads N] [--seconds S] [--height H]
                   [--params bbc|ref|cnt_cache=12,cnt_math=20,cnt_dag=64,period=4,dag_mib=3072,cache_mib=48]
                   [--json]
   bbc-miner selftest [--threads N] [--json]
   bbc-miner kernel --backend cuda|opencl [--height H]      (print the generated kernel)
   bbc-miner kernel --check [--height H] [--cases N] [--json] (CPU check vs the verifier)
-  bbc-miner devices --backend cuda|opencl [--json]
+  bbc-miner devices --backend cuda|opencl [--nvrtc PATH] [--json]
   bbc-miner info [--json]
 
 The miner needs only a payout ADDRESS. It never asks for, reads or stores a private key.
+--rpc must be a loopback address (plain HTTP); tunnel a remote node to localhost.
+Every template is checked: network, chain id, genesis, algorithm, the header fields and
+that every coinbase output pays --address. --nvrtc: absolute path to the CUDA 12 NVRTC
+library or its directory (else BBC_NVRTC_PATH, then CUDA_PATH; see docs/MINING.md).
 Exit codes: 0 ok, 2 usage, 3 config, 4 node unreachable, 5 node rejected, 6 pow/self-test,
 7 backend unavailable.";
 
@@ -138,10 +142,7 @@ pub fn chain_params(n: Network) -> ChainParams {
 
 /// Telemetry algorithm label.
 pub fn algo_name(p: &ChainParams) -> &'static str {
-    match p.pow {
-        PowKind::ProgPow094 => "progpow-0.9.4-bbc",
-        PowKind::DevSha3 => "dev-sha3",
-    }
+    p.pow.algo_name()
 }
 
 fn backend_of(f: &Flags) -> Result<Option<Backend>, MinerError> {
@@ -308,6 +309,14 @@ impl Engine {
     }
 }
 
+/// GPU options from the environment plus `--nvrtc`.
+fn gpu_options(f: &Flags) -> host::GpuOptions {
+    host::GpuOptions {
+        nvrtc_path: f.get("--nvrtc").map(std::path::PathBuf::from),
+        ..host::GpuOptions::from_env()
+    }
+}
+
 fn engine(f: &Flags, params: &ChainParams) -> Result<Engine, MinerError> {
     let verifier: Arc<dyn PowAlgorithm> = Arc::from(bbc_pow::verifier_for(params)?);
     match backend_of(f)? {
@@ -321,7 +330,8 @@ fn engine(f: &Flags, params: &ChainParams) -> Result<Engine, MinerError> {
                     "GPU backends mine ProgPoW (testnet), not regtest dev PoW".into(),
                 ));
             }
-            let dev = host::open(b, f.num("--device", 0usize)?).map_err(gpu_err)?;
+            let dev =
+                host::open_with(b, f.num("--device", 0usize)?, &gpu_options(f)).map_err(gpu_err)?;
             Ok(Engine::Gpu {
                 dev,
                 cfg: progpow::bbc_config(params.progpow),
@@ -360,19 +370,38 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
             "--poll-ms",
             "--max-retries",
             "--allow-remote",
+            "--genesis-hash",
+            "--nvrtc",
             "--json",
         ],
     )?;
+    if f.has("--allow-remote") {
+        return Err(MinerError::Config(
+            "--allow-remote was removed: getwork is plain HTTP and is only allowed to a \
+             loopback address; tunnel a remote node to localhost instead (docs/MINING-RPC.md)"
+                .into(),
+        ));
+    }
     let addr = f.get("--address").ok_or_else(|| {
         MinerError::Usage("--address is required (a payout address, never a key)".into())
     })?;
-    let (net, _) = payout(addr)?;
+    let (net, payout_addr) = payout(addr)?;
     let params = chain_params(net);
     let rpc_url = f.get("--rpc").unwrap_or("http://127.0.0.1:8645/rpc");
-    let client = RpcClient::new(
-        parse_url(rpc_url, f.has("--allow-remote"))?,
-        Duration::from_secs(10),
-    );
+    let client = RpcClient::new(parse_url(rpc_url)?, Duration::from_secs(10));
+    let mut policy = WorkPolicy {
+        network: network_name(net),
+        payout_network: net,
+        chain_id: params.chain_id,
+        algo: algo_name(&params),
+        epoch_length: params.progpow.epoch_length,
+        payout: payout_addr,
+        genesis: f
+            .get("--genesis-hash")
+            .map(|g| parse_hex32("--genesis-hash", g).map(Hash32))
+            .transpose()
+            .map_err(|_| MinerError::Usage("--genesis-hash: expected 64 hex digits".into()))?,
+    };
     let max_blocks: u64 = f.num("--max-blocks", 0)?;
     let max_secs: u64 = f.num("--max-seconds", 0)?;
     let poll = Duration::from_millis(f.num("--poll-ms", 2000u64)?.clamp(100, 60_000));
@@ -406,10 +435,12 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
             out.emit(&stop("max_seconds", &stats, found, accepted));
             return Ok(exit::OK);
         }
-        let job = match client.get_work(addr, network_name(net)) {
-            Ok(j) => {
+        let job = match client.get_work(addr, &policy) {
+            Ok(w) => {
                 failures = 0;
-                j
+                // Trust on first use: later templates must come from the same chain.
+                policy.genesis.get_or_insert(w.genesis);
+                w.job
             }
             Err(e) => {
                 let retryable = match &e {
@@ -475,7 +506,9 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
                 nonce: sol.nonce.to_string(),
                 mix: hex32(&sol.mix.0),
             });
-            let status = client.submit_work(&job.template, &sol)?;
+            let Some(status) = submit_with_retry(&client, &job, &sol, out)? else {
+                continue; // could not deliver this one; keep mining (R-T6-L6)
+            };
             out.emit(&Event::Submit {
                 template: hex32(&job.template.0),
                 nonce: sol.nonce.to_string(),
@@ -501,6 +534,70 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
     }
 }
 
+/// Submit attempts per solution before giving up on it (the miner keeps running).
+const SUBMIT_ATTEMPTS: u32 = 4;
+
+/// `bbc_submitWork` with retries (R-T6-L6): transport errors and busy/unavailable/
+/// rate-limited answers are retried with backoff; if the solution still cannot be
+/// delivered it is dropped with a non-fatal error event and mining continues. A node that
+/// refuses writes or does not know the method stays fatal (exit 5).
+fn submit_with_retry(
+    client: &RpcClient,
+    job: &Job,
+    sol: &crate::Solution,
+    out: Out,
+) -> Result<Option<String>, MinerError> {
+    let mut attempt = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let e = match client.submit_work(&job.template, sol) {
+            Ok(st) => return Ok(Some(st)),
+            Err(e) => e,
+        };
+        let fatal = matches!(&e, MinerError::Rpc { code, .. }
+            if *code == WRITES_DISABLED || *code == -32601 || *code == -32602);
+        if fatal {
+            return Err(e);
+        }
+        let retryable = match &e {
+            MinerError::Transport(_) => true,
+            MinerError::Rpc { code, .. } => {
+                matches!(*code, RATE_LIMITED | UNAVAILABLE | BUSY | -32603)
+            }
+            _ => false,
+        };
+        let again = retryable && attempt < SUBMIT_ATTEMPTS;
+        let wait = 250u64.saturating_mul(1 << attempt.min(4));
+        out.emit(&Event::Error {
+            kind: e.kind().into(),
+            message: format!(
+                "submit failed ({e}){}",
+                if again {
+                    "; retrying"
+                } else {
+                    "; dropping this solution, mining continues"
+                }
+            ),
+            retry_ms: again.then_some(wait),
+            fatal: false,
+            exit_code: None,
+        });
+        if !again {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(wait));
+    }
+}
+
+/// bbc-rpc error codes the miner reacts to (docs/MINING-RPC.md).
+const RATE_LIMITED: i64 = -32005;
+/// Writes disabled on the node (fatal).
+const WRITES_DISABLED: i64 = -32006;
+/// Temporarily unavailable.
+const UNAVAILABLE: i64 = -32007;
+/// Busy.
+const BUSY: i64 = -32008;
+
 fn bench(args: &[String], out: Out) -> Result<i32, MinerError> {
     let f = Flags::parse(
         args,
@@ -514,6 +611,7 @@ fn bench(args: &[String], out: Out) -> Result<i32, MinerError> {
             "--params",
             "--json",
             "--nonces",
+            "--nvrtc",
         ],
     )?;
     let secs: f64 = f.num("--seconds", 10.0f64)?.clamp(0.1, 3600.0);
@@ -730,7 +828,8 @@ fn kernel_check(height: u64, cases: u64) -> Result<(u64, u64), MinerError> {
         &cfg.params,
         kernel::prog_seed_of(&cfg.params, height),
         &KernelConfig::default(),
-    );
+    )
+    .map_err(gpu_err)?;
     let prog = bbc_miner_gpu::emulate::parse_loop(&src).map_err(|e| MinerError::Pow(e.0))?;
     let ctx = progpow::context_for(&cfg, height).map_err(|e| MinerError::Pow(e.to_string()))?;
     let header = bbc_crypto::tagged_hash("BBC/v1/kernel-check", &[&height.to_le_bytes()]).0;
@@ -788,15 +887,16 @@ fn kernel_cmd(args: &[String], out: Out) -> Result<i32, MinerError> {
             kernel::prog_seed_of(&p, height),
             &KernelConfig::default()
         )
+        .map_err(gpu_err)?
     );
     Ok(exit::OK)
 }
 
 fn devices_cmd(args: &[String], _out: Out) -> Result<i32, MinerError> {
-    let f = Flags::parse(args, &["--backend", "--json"])?;
+    let f = Flags::parse(args, &["--backend", "--nvrtc", "--json"])?;
     let b = backend_of(&f)?
         .ok_or_else(|| MinerError::Usage("devices needs --backend cuda|opencl".into()))?;
-    let list = host::devices(b).map_err(gpu_err)?;
+    let list = host::devices_with(b, &gpu_options(&f)).map_err(gpu_err)?;
     if f.has("--json") {
         println!(
             "{}",

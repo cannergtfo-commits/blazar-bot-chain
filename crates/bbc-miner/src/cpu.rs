@@ -2,7 +2,7 @@
 //!
 //! Threads claim nonce batches from one shared counter, so no nonce is hashed twice and
 //! the search stops promptly when any thread wins, the range is exhausted, or the caller
-//! raises `stop`. Safe Rust only (`unsafe_code = "forbid"` in the workspace).
+//! raises `stop`. Safe Rust only (unsafe is forbidden workspace-wide).
 //!
 //! ProgPoW here is the verifier's **light** evaluation (each DAG entry is recomputed from
 //! the 48 MiB light cache), so it is slow, roughly tens of hashes per second per core. It

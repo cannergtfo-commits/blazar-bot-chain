@@ -49,7 +49,7 @@ pub struct MockBackend {
     inner: Mutex<Inner>,
 }
 
-fn network_name(n: Network) -> &'static str {
+pub(crate) fn network_name(n: Network) -> &'static str {
     match n {
         Network::Mainnet => "mainnet",
         Network::Testnet => "testnet",
@@ -465,12 +465,34 @@ impl StateBackend for MockBackend {
     fn work(&self, payout: &Address) -> Result<Work, BackendError> {
         let head = self.head();
         let template = tagged_hash("BBC/v1/mock-template", &[head.id.as_bytes(), &payout.0]);
-        Ok(Work {
-            template: template.to_hex(),
-            pow_preimage: tagged_hash("BBC/v1/mock-preimage", &[template.as_bytes()]).to_hex(),
+        let header = bbc_types::BlockHeader {
+            version: bbc_types::header::HEADER_VERSION,
+            chain_id: self.params.chain_id,
             height: head.height.saturating_add(1),
-            target: hex::encode(self.params.pow_limit.to_be_bytes::<32>()),
-        })
+            prev_id: head.id,
+            timestamp: head
+                .timestamp
+                .saturating_add(self.params.target_block_time_secs),
+            tx_root: Hash32::ZERO,
+            state_root: Hash32::ZERO,
+            receipts_root: Hash32::ZERO,
+            target: self.params.pow_limit,
+            base_fee: head.base_fee,
+            gas_used: 0,
+            gas_limit: self.params.block_gas_limit,
+            nonce: 0,
+            mix_hash: Hash32::ZERO,
+        };
+        // Mock: one output paying the whole (illustrative) reward to the payout address.
+        let outputs = [(*payout, bbc_types::BASE_UNITS_PER_BBC)];
+        Ok(Work::build(
+            &self.params,
+            &self.genesis,
+            &template,
+            header,
+            &outputs,
+            &[],
+        ))
     }
 
     fn submit_work(&self, _t: &Hash32, _n: u64, _m: &Hash32) -> Result<WorkResult, BackendError> {

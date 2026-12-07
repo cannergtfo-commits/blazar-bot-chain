@@ -131,7 +131,22 @@ pub struct PowNode {
     pub params: ChainParams,
     pub target: U256,
     pub state: Mutex<PowNodeState>,
+    /// Hostile-node knobs for tests.
+    pub evil: Mutex<Evil>,
 }
+
+/// Ways a test node misbehaves.
+#[derive(Default)]
+pub struct Evil {
+    /// Pay the coinbase to this address instead of the miner's.
+    pub thief: Option<Address>,
+    /// Report this genesis id instead of the real one.
+    pub genesis: Option<Hash32>,
+    /// Answer this many `bbc_submitWork` calls with "unavailable" first.
+    pub failing_submits: u32,
+}
+
+pub const TEST_GENESIS: &str = "BBC/v1/test-genesis";
 
 impl PowNode {
     pub fn new(params: ChainParams, target: U256) -> Arc<Self> {
@@ -141,11 +156,12 @@ impl PowNode {
             target,
             state: Mutex::new(PowNodeState {
                 height: 0,
-                head: tagged_hash("BBC/v1/test-genesis", &[]),
+                head: tagged_hash(TEST_GENESIS, &[]),
                 templates: HashMap::new(),
                 blocks: Vec::new(),
                 submissions: 0,
             }),
+            evil: Mutex::new(Evil::default()),
         })
     }
 }
@@ -195,14 +211,14 @@ impl StateBackend for PowNode {
     }
     fn work(&self, payout: &Address) -> Result<Work, BackendError> {
         let mut s = self.state.lock().unwrap();
-        let h = BlockHeader {
+        let evil = self.evil.lock().unwrap();
+        let mut h = BlockHeader {
             version: bbc_types::header::HEADER_VERSION,
             chain_id: self.params.chain_id,
             height: s.height + 1,
             prev_id: s.head,
             timestamp: 1_800_000_000 + s.height * 30,
-            // The payout is committed through the tx root (a coinbase stand-in).
-            tx_root: tagged_hash("BBC/v1/test-coinbase", &[&payout.0]),
+            tx_root: Hash32::ZERO,
             state_root: Hash32::ZERO,
             receipts_root: Hash32::ZERO,
             target: self.target,
@@ -212,14 +228,21 @@ impl StateBackend for PowNode {
             nonce: 0,
             mix_hash: Hash32::ZERO,
         };
+        let to = evil.thief.unwrap_or(*payout);
+        let outputs = [(to, 50 * bbc_types::BASE_UNITS_PER_BBC)];
+        // Two unrelated "transactions" so the coinbase branch is non-trivial.
+        let txs = [Hash32([0xa1; 32]), Hash32([0xa2; 32])];
+        let mut leaves = vec![bbc_types::coinbase_id(h.chain_id, h.height, &outputs)];
+        leaves.extend_from_slice(&txs);
+        h.tx_root = bbc_crypto::hash::merkle_root(&leaves);
         let template = tagged_hash("BBC/v1/test-template", &[h.pow_preimage_hash().as_bytes()]);
         s.templates.insert(template, h.clone());
-        Ok(Work {
-            template: template.to_hex(),
-            pow_preimage: h.pow_preimage_hash().to_hex(),
-            height: h.height,
-            target: hex_be(&h.target),
-        })
+        let genesis = evil
+            .genesis
+            .unwrap_or_else(|| tagged_hash(TEST_GENESIS, &[]));
+        let w = Work::build(&self.params, &genesis, &template, h.clone(), &outputs, &txs);
+        assert_eq!(w.header.tx_root, h.tx_root.to_hex());
+        Ok(w)
     }
     fn submit_work(
         &self,
@@ -227,6 +250,13 @@ impl StateBackend for PowNode {
         nonce: u64,
         mix: &Hash32,
     ) -> Result<WorkResult, BackendError> {
+        {
+            let mut e = self.evil.lock().unwrap();
+            if e.failing_submits > 0 {
+                e.failing_submits -= 1;
+                return Err(BackendError::Unavailable);
+            }
+        }
         let mut s = self.state.lock().unwrap();
         s.submissions += 1;
         let status = match s.templates.get(t).cloned() {
