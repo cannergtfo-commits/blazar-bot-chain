@@ -2371,3 +2371,305 @@ fn oversized_request_headers_are_rejected() {
         resp.code
     );
 }
+
+/// MU2-a follow-up: residue on the other refused create paths, and a truncated
+/// JSON body that still contains the password (deserialize fails, so the Drop
+/// guard is not installed).
+#[cfg(target_os = "linux")]
+#[test]
+fn refused_create_paths_leave_no_password_residue() {
+    let cases: &[(&str, &str, u16)] = &[
+        (
+            "unsaved",
+            r#"{"password":"adv-UNSAVED-NOT-A-REAL-SECRET-9901","confirm":"adv-UNSAVED-NOT-A-REAL-SECRET-9901","saved":false}"#,
+            400,
+        ),
+        (
+            "policy",
+            r#"{"password":"aaaaaaaaaaaa","confirm":"aaaaaaaaaaaa","saved":true}"#,
+            400,
+        ),
+    ];
+    for (tag, body, want) in cases {
+        let ui = Ui::start(tag);
+        assert_eq!(
+            ui.post("/api/settings", &json!({"network": "regtest"}))
+                .code,
+            200
+        );
+        let r = raw(
+            ui.port,
+            &req(
+                ui.port,
+                "POST",
+                "/api/wallet/create",
+                &[
+                    ("X-BBC-Token", &ui.token),
+                    ("Content-Type", "application/json"),
+                ],
+                None,
+                Some(body),
+            ),
+        );
+        assert_eq!(r.code, *want, "{tag}: {}", r.body);
+        let needle = if *tag == "policy" {
+            b"aaaaaaaaaaaa".as_slice()
+        } else {
+            b"adv-UNSAVED-NOT-A-REAL-SECRET-9901".as_slice()
+        };
+        let n = linux::mem_count(ui.child.id(), needle).expect("mem readable");
+        eprintln!("MU3 residue {tag}: password copies={n}");
+        assert_eq!(n, 0, "{tag}: leftover password copies={n}");
+    }
+}
+
+/// 409 while mining: create is refused before the helper, but after deserialize.
+#[cfg(target_os = "linux")]
+#[test]
+fn create_while_mining_leaves_no_password_residue() {
+    let ui = Ui::start("mine409");
+    assert_eq!(
+        ui.post(
+            "/api/settings",
+            &json!({"network": "regtest", "node_url": "http://127.0.0.1:1/rpc"})
+        )
+        .code,
+        200
+    );
+    assert_eq!(
+        ui.post("/api/address", &json!({"address": rbbc()})).code,
+        200
+    );
+    assert_eq!(ui.post("/api/mine/start", &json!({})).code, 200);
+    let pw = "adv-MINING409-NOT-A-REAL-SECRET-9904";
+    let r = ui.post(
+        "/api/wallet/create",
+        &json!({"password": pw, "confirm": pw, "saved": true}),
+    );
+    assert_eq!(r.code, 409, "{}", r.body);
+    let n = linux::mem_count(ui.child.id(), pw.as_bytes()).expect("mem readable");
+    eprintln!("MU3 residue 409: password copies={n}");
+    assert_eq!(n, 0, "409: leftover password copies={n}");
+}
+
+/// MU2-c: the __wallet helper must not inherit LD_LIBRARY_PATH / XDG_*.
+#[cfg(target_os = "linux")]
+#[test]
+fn wallet_helper_env_drops_library_path_and_xdg() {
+    let ui = Ui::start_env(
+        "helperenv",
+        &[
+            ("LD_LIBRARY_PATH", "/tmp/bbc-adv-helper-ld-NOT-A-SECRET"),
+            ("XDG_CONFIG_HOME", "/tmp/bbc-adv-helper-xdg-NOT-A-SECRET"),
+        ],
+    );
+    assert_eq!(
+        ui.post("/api/settings", &json!({"network": "regtest"}))
+            .code,
+        200
+    );
+    let pid = ui.child.id();
+    let port = ui.port;
+    let t = ui.token.clone();
+    let pw = "adv-HELPERENV-NOT-A-REAL-SECRET-9905";
+    let h = std::thread::spawn(move || {
+        raw(
+            port,
+            &req(
+                port,
+                "POST",
+                "/api/wallet/create",
+                &[("X-BBC-Token", &t), ("Content-Type", "application/json")],
+                None,
+                Some(&json!({"password": pw, "confirm": pw, "saved": true}).to_string()),
+            ),
+        )
+    });
+    let mut saw = false;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        for e in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Some(c) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let stat = std::fs::read_to_string(format!("/proc/{c}/stat")).unwrap_or_default();
+            let Some(rest) = stat.rsplit_once(')').map(|x| x.1) else {
+                continue;
+            };
+            let ppid = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u32>().ok());
+            if ppid != Some(pid) {
+                continue;
+            }
+            let cmd = std::fs::read(format!("/proc/{c}/cmdline")).unwrap_or_default();
+            if cmd.split(|b| *b == 0).nth(1) != Some(b"__wallet") {
+                continue;
+            }
+            saw = true;
+            let env = std::fs::read(format!("/proc/{c}/environ")).unwrap_or_default();
+            let env_s = String::from_utf8_lossy(&env);
+            assert!(
+                !env_s.contains("bbc-adv-helper-ld-NOT-A-SECRET"),
+                "LD_LIBRARY_PATH reached the wallet helper"
+            );
+            assert!(
+                !env_s.contains("bbc-adv-helper-xdg-NOT-A-SECRET"),
+                "XDG_CONFIG_HOME reached the wallet helper"
+            );
+        }
+        if saw {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let r = h.join().unwrap();
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert!(saw, "never observed the __wallet helper");
+}
+
+/// MU2-b: a client that sends a partial request head is dropped by the 10 s
+/// header-read timeout (allow a little slack).
+#[test]
+fn partial_request_headers_are_closed_by_header_read_timeout() {
+    let ui = Ui::start("slowhead");
+    let mut s = TcpStream::connect(("127.0.0.1", ui.port)).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(16))).unwrap();
+    let t0 = Instant::now();
+    let mut buf = [0u8; 64];
+    let n = match s.read(&mut buf) {
+        Ok(n) => n,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            999
+        }
+        Err(_) => 0,
+    };
+    let dt = t0.elapsed();
+    eprintln!("MU3 header timeout: read={n} after {dt:?}");
+    assert!(n != 999, "connection still open after 16 s");
+    assert!(
+        dt >= Duration::from_secs(8) && dt <= Duration::from_secs(15),
+        "closed outside the ~10 s header-read window: {dt:?}"
+    );
+}
+
+/// Deserialize failure (truncated JSON that still contains the password) happens
+/// before `PasswordWipe` is constructed. This passes while that gap exists.
+#[cfg(target_os = "linux")]
+#[test]
+fn finding_truncated_create_json_leaves_password_residue() {
+    let ui = Ui::start("badjson");
+    assert_eq!(
+        ui.post("/api/settings", &json!({"network": "regtest"}))
+            .code,
+        200
+    );
+    let pw = "adv-BADJSON-NOT-A-REAL-SECRET-9903";
+    let body = format!(r#"{{"password":"{pw}","confirm":"{pw}""#);
+    let r = raw(
+        ui.port,
+        &req(
+            ui.port,
+            "POST",
+            "/api/wallet/create",
+            &[
+                ("X-BBC-Token", &ui.token),
+                ("Content-Type", "application/json"),
+            ],
+            None,
+            Some(&body),
+        ),
+    );
+    assert_eq!(r.code, 400, "{}", r.body);
+    let n = linux::mem_count(ui.child.id(), pw.as_bytes()).expect("mem readable");
+    eprintln!("MU3 residue truncated json: password copies={n}");
+    assert_eq!(
+        n, 0,
+        "leftover password copies after truncated create JSON: {n}"
+    );
+}
+
+/// Unknown field: serde fails after it may have decoded `password`.
+#[cfg(target_os = "linux")]
+#[test]
+fn finding_create_json_unknown_field_leaves_password_residue() {
+    let ui = Ui::start("unkfield");
+    assert_eq!(
+        ui.post("/api/settings", &json!({"network": "regtest"}))
+            .code,
+        200
+    );
+    let pw = "adv-UNKFIELD-NOT-A-REAL-SECRET-9906";
+    let body = format!(r#"{{"password":"{pw}","confirm":"{pw}","saved":true,"extra":1}}"#);
+    let r = raw(
+        ui.port,
+        &req(
+            ui.port,
+            "POST",
+            "/api/wallet/create",
+            &[
+                ("X-BBC-Token", &ui.token),
+                ("Content-Type", "application/json"),
+            ],
+            None,
+            Some(&body),
+        ),
+    );
+    assert_eq!(r.code, 400, "{}", r.body);
+    let n = linux::mem_count(ui.child.id(), pw.as_bytes()).expect("mem readable");
+    eprintln!("MU3 residue unknown field: password copies={n}");
+    assert_eq!(
+        n, 0,
+        "leftover password copies after unknown-field create JSON: {n}"
+    );
+}
+
+/// 429 path is after the Drop guard. After both in-flight creates finish, neither
+/// password should remain in the UI process.
+#[cfg(target_os = "linux")]
+#[test]
+fn wallet_create_429_leaves_no_password_residue() {
+    let ui = Ui::start("w429res");
+    assert_eq!(
+        ui.post("/api/settings", &json!({"network": "regtest"}))
+            .code,
+        200
+    );
+    let p1 = "adv-test-gate-ONE-NOT-A-REAL-SECRET-4411";
+    let p2 = "adv-test-gate-TWO-NOT-A-REAL-SECRET-4412";
+    let port = ui.port;
+    let t = ui.token.clone();
+    let start = std::sync::Barrier::new(2);
+    let go = |pw: &'static str, port: u16, t: String, start: std::sync::Arc<std::sync::Barrier>| {
+        std::thread::spawn(move || {
+            start.wait();
+            raw(
+                port,
+                &req(
+                    port,
+                    "POST",
+                    "/api/wallet/create",
+                    &[("X-BBC-Token", &t), ("Content-Type", "application/json")],
+                    None,
+                    Some(&json!({"password": pw, "confirm": pw, "saved": true}).to_string()),
+                ),
+            )
+        })
+    };
+    let b = std::sync::Arc::new(start);
+    let a = go(p1, port, t.clone(), b.clone());
+    let c = go(p2, port, t, b);
+    let ra = a.join().unwrap();
+    let rc = c.join().unwrap();
+    let codes = [ra.code, rc.code];
+    eprintln!("MU3 429 codes={codes:?}");
+    let n1 = linux::mem_count(ui.child.id(), p1.as_bytes()).expect("mem readable");
+    let n2 = linux::mem_count(ui.child.id(), p2.as_bytes()).expect("mem readable");
+    eprintln!("MU3 residue 429: p1 copies={n1}, p2 copies={n2}");
+    assert_eq!((n1, n2), (0, 0));
+}

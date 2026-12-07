@@ -19,7 +19,11 @@
 //!   which this server never grants), a matching `Origin` when one is sent, and
 //!   `Sec-Fetch-Site: same-origin` when the browser sends it;
 //! * a strict CSP (no inline script, no remote anything), `no-store`, `nosniff`;
-//!   connections use a 10 s header-read timeout and a 16 KiB HTTP/1 header buffer;
+//!   connections use a 10 s header-read timeout, a 10 s body-read timeout, a
+//!   16 KiB HTTP/1 header buffer, and a cap of 32 concurrent connections.
+//!   There is no graceful-shutdown hook. Release builds use `panic = "abort"`,
+//!   which does not run `Drop`, so a panic during wallet create would skip the
+//!   password wipe (MU3-c; clippy denies `panic!`).
 //! * no wallet, signing or file endpoints exist: the API can create a wallet (the key goes
 //!   to an encrypted file and is never returned) and pick an address, nothing else.
 //!
@@ -57,6 +61,11 @@ const MAX_BODY: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP/1 header buffer cap (hyper's default is ~400 KiB; this app's headers are tiny).
 const MAX_HEADER_BUF: usize = 16 * 1024;
+/// Body-read deadline after the headers are in (MU3-b). Does not cover handler work
+/// (wallet Argon2, device enumeration), only collecting the request body.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Concurrent accepted connections. Extra connections are closed (MU3-b).
+const MAX_CONNECTIONS: usize = 32;
 /// The node is only polled while the page is open (it polls `/api/state` every second).
 const POLL_WHILE_SEEN: Duration = Duration::from_secs(20);
 
@@ -180,8 +189,10 @@ struct SettingsPatch {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateWallet {
-    password: String,
-    confirm: String,
+    /// `Zeroizing` so a failed struct parse (truncated JSON, unknown field) still
+    /// zeroes any password string serde already allocated (MU3-a).
+    password: Zeroizing<String>,
+    confirm: Zeroizing<String>,
     saved: bool,
 }
 
@@ -231,7 +242,7 @@ struct PasswordWipe {
 }
 
 impl PasswordWipe {
-    fn new(vals: [&str; 2]) -> Self {
+    fn from_bytes<'a>(vals: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut needles = Vec::new();
         for v in vals {
             if v.is_empty() {
@@ -239,14 +250,121 @@ impl PasswordWipe {
             }
             if needles
                 .iter()
-                .any(|n: &Zeroizing<Vec<u8>>| n.as_slice() == v.as_bytes())
+                .any(|n: &Zeroizing<Vec<u8>>| n.as_slice() == v)
             {
                 continue;
             }
-            needles.push(Zeroizing::new(v.as_bytes().to_vec()));
+            needles.push(Zeroizing::new(v.to_vec()));
         }
         Self { needles }
     }
+}
+
+/// Pull the JSON string values of `"password"` and `"confirm"` out of a raw
+/// create body, even when the object is truncated or has an unknown field.
+/// Used to install [`PasswordWipe`] before `serde_json` can fail (MU3-a).
+fn password_needles_from_body(body: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut out = Vec::new();
+    for key in [b"password".as_slice(), b"confirm".as_slice()] {
+        if let Some(v) = json_string_value(body, key)
+            && !v.is_empty()
+            && !out
+                .iter()
+                .any(|n: &Zeroizing<Vec<u8>>| n.as_slice() == v.as_slice())
+        {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Find `"key"` followed by `:` and a JSON string. Returns the decoded string
+/// bytes. If the string is truncated, returns the bytes seen so far.
+fn json_string_value(body: &[u8], key: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut i = 0usize;
+    while i < body.len() {
+        let rest = body.get(i..)?;
+        let rel = find_bytes(rest, b"\"")?;
+        let quote = i.saturating_add(rel);
+        let key_start = quote.saturating_add(1);
+        let after_key = key_start.saturating_add(key.len());
+        let found_key = body.get(key_start..after_key)?;
+        let close = body.get(after_key).copied()?;
+        if found_key == key && close == b'"' {
+            let mut j = after_key.saturating_add(1);
+            j = skip_json_ws(body, j);
+            if body.get(j).copied() != Some(b':') {
+                i = key_start;
+                continue;
+            }
+            j = j.saturating_add(1);
+            j = skip_json_ws(body, j);
+            if body.get(j).copied() != Some(b'"') {
+                i = key_start;
+                continue;
+            }
+            j = j.saturating_add(1);
+            return Some(decode_json_string(body, j));
+        }
+        i = key_start;
+    }
+    None
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn skip_json_ws(body: &[u8], mut i: usize) -> usize {
+    while let Some(b) = body.get(i).copied() {
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn decode_json_string(body: &[u8], mut i: usize) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::new());
+    while let Some(b) = body.get(i).copied() {
+        if b == b'"' {
+            break;
+        }
+        if b == b'\\' {
+            i = i.saturating_add(1);
+            let Some(esc) = body.get(i).copied() else {
+                break;
+            };
+            match esc {
+                b'"' | b'\\' | b'/' => out.push(esc),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    // Keep the escape text if we cannot decode; the raw body is
+                    // still a needle candidate via the undecoded bytes below.
+                    out.push(b'\\');
+                    out.push(b'u');
+                }
+                other => {
+                    out.push(b'\\');
+                    out.push(other);
+                }
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        out.push(b);
+        i = i.saturating_add(1);
+    }
+    out
 }
 
 impl Drop for PasswordWipe {
@@ -422,10 +540,23 @@ impl App {
         }
         if path.starts_with("/api/") {
             *lk(&self.last_seen) = Some(Instant::now());
-            let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
-                Ok(b) => b,
-                Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
-            };
+            // A declared body larger than the cap is refused now, not after the
+            // body-read timeout (the client may never send those bytes).
+            if let Some(cl) = parts.headers.get(header::CONTENT_LENGTH)
+                && let Ok(cl) = cl.to_str()
+                && let Ok(n) = cl.parse::<usize>()
+                && n > MAX_BODY
+            {
+                return text(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
+            }
+            let bytes =
+                match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY))
+                    .await
+                {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(_)) => return text(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
+                    Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
+                };
             let mut raw = bytes.to_vec();
             drop(bytes);
             let query = parts.uri.query().unwrap_or("").to_string();
@@ -694,17 +825,32 @@ impl App {
     }
 
     fn create_wallet(&self, body: &mut [u8]) -> Reply {
+        // MU3-a: take needles from the raw body before deserialize can fail, and
+        // before the request slice is zeroed. Drop runs the memory scrub on
+        // every return, including truncated JSON and unknown fields.
+        let mut needles = password_needles_from_body(body);
         let parsed: Result<CreateWallet, _> = serde_json::from_slice(body);
         body.fill(0);
         let req = match parsed {
             Ok(r) => r,
-            Err(_) => return bad("could not read the request"),
+            Err(_) => {
+                let refs: Vec<&[u8]> = needles.iter().map(|n| n.as_slice()).collect();
+                let _wipe = PasswordWipe::from_bytes(refs);
+                return bad("could not read the request");
+            }
         };
-        let password = Zeroizing::new(req.password);
-        let confirm = Zeroizing::new(req.confirm);
-        // MU2-a: scrub leftover HTTP copies on every path after deserialize
-        // (mismatch, policy failure, 409, 429), not only the helper path.
-        let _wipe = PasswordWipe::new([&password, &confirm]);
+        let password = req.password;
+        let confirm = req.confirm;
+        if !password.is_empty() {
+            needles.push(Zeroizing::new(password.as_bytes().to_vec()));
+        }
+        if !confirm.is_empty() {
+            needles.push(Zeroizing::new(confirm.as_bytes().to_vec()));
+        }
+        let refs: Vec<&[u8]> = needles.iter().map(|n| n.as_slice()).collect();
+        // MU2-a / MU3-a: scrub leftover HTTP / serde copies on every path after
+        // the password bytes are known (mismatch, policy, 409, 429, parse error).
+        let _wipe = PasswordWipe::from_bytes(refs);
         if !req.saved {
             return bad(
                 "confirm that you will save a copy of the encrypted key file (there is no recovery)",
@@ -1079,15 +1225,28 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), String> {
     r
 }
 
-/// Accept loop: 10 s header-read timeout and a 16 KiB HTTP/1 header buffer.
+/// Accept loop: 10 s header-read timeout, a 16 KiB HTTP/1 header buffer, and at
+/// most [`MAX_CONNECTIONS`] concurrent connections. No graceful-shutdown hook:
+/// the loop ends only on accept error; process exit closes the miner stdin
+/// watchdog. Release `panic = "abort"` also skips `Drop` (MU3-c).
 async fn accept_loop(
     listener: tokio::net::TcpListener,
     router: axum::Router,
 ) -> Result<(), String> {
+    // Cap concurrent connections, but evict the oldest when full so a pile of
+    // idle sockets cannot lock out a new request (the 200-idle liveness check).
+    let mut live: std::collections::VecDeque<tokio::task::AbortHandle> =
+        std::collections::VecDeque::new();
     loop {
         let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        live.retain(|h| !h.is_finished());
+        if live.len() >= MAX_CONNECTIONS
+            && let Some(old) = live.pop_front()
+        {
+            old.abort();
+        }
         let router = router.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let io = TokioIo::new(stream);
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let router = router.clone();
@@ -1100,6 +1259,7 @@ async fn accept_loop(
                 .max_buf_size(MAX_HEADER_BUF);
             let _ = b.http1_only().serve_connection(io, svc).await;
         });
+        live.push_back(task.abort_handle());
     }
 }
 

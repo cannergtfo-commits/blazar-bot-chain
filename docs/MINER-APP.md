@@ -126,8 +126,11 @@ features) next to the GPU crates.
   `Content-Type: application/json` (so browsers must preflight, which is never granted), a
   matching `Origin` and `Sec-Fetch-Site: same-origin` when sent. A strict
   Content-Security-Policy blocks inline script and every remote resource. Connections
-  use a 10 second header-read timeout and a 16 KiB HTTP/1 header buffer so a slow
-  local client cannot hold the parser open.
+  use a 10 second header-read timeout, a 10 second body-read timeout, a 16 KiB
+  HTTP/1 header buffer, and a cap of 32 concurrent connections. A slow local
+  client cannot hold the header parser or a request body open indefinitely, and
+  extra connections are closed. There is no graceful-shutdown hook: quitting the
+  process is the normal exit, and the miner child then sees its stdin close.
 * **No wallet or signing API.** The API can create a wallet (the key goes into the
   encrypted file and is not returned) and choose an address. There is no endpoint that
   exports a key, signs, spends or reads files. The password is sent only in the create
@@ -135,8 +138,12 @@ features) next to the GPU crates.
   logged. After create (success or refused) the Linux build also walks anonymous
   process memory and overwrites leftover HTTP copies of the password. That wipe is
   best-effort: Linux only, anonymous maps only, no change to dumpable/core limits, and
-  skipped if `/proc/self/mem` cannot be opened. Windows relies on `Zeroizing` (explicit
-  zero on drop) alone. Brief copies can still exist until the request finishes (and
+  skipped if `/proc/self/mem` cannot be opened. The wipe is installed from the raw
+  request body before JSON parsing, so a truncated body or an unknown field is
+  scrubbed too. Windows relies on `Zeroizing` (explicit zero on drop) alone.
+  Release builds set `panic = "abort"`, which does not run `Drop`; a panic during
+  wallet create would skip that wipe. Clippy denies `panic!`, and this path has no
+  obvious panic. Brief copies can still exist until the request finishes (and
   possibly in a crash dump), so treat the password as sensitive while the program is
   running.
 * **The miner never gets a key.** It runs as a child process of the same program with the
