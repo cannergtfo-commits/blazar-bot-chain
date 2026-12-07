@@ -184,11 +184,11 @@ impl Network {
             n.opts.max_reorg_depth,
         );
         if let Some(op) = n.operator_addr {
-            s = s.replacen(
-                "\n\n[limits]",
-                &format!("rpc_trust_loopback = false\nrpc_operator_bind = \"{op}\"\n\n[limits]"),
-                1,
-            );
+            let insert = format!("rpc_trust_loopback = false\nrpc_operator_bind = \"{op}\"\n");
+            let Some(i) = s.find("[limits]") else {
+                panic!("config template lost [limits]");
+            };
+            s.insert_str(i, &insert);
         }
         if let Some((burst, per_sec)) = n.opts.rpc_limits {
             s.push_str(&format!(
@@ -247,8 +247,19 @@ impl Network {
         let line = rx
             .recv_timeout(Duration::from_secs(60))
             .map_err(|_| format!("{}: no status line", n.name))?;
-        let v: serde_json::Value = serde_json::from_str(line.trim())
-            .map_err(|e| format!("{}: status line: {e}: {line}", n.name))?;
+        let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| {
+            let log = std::fs::read_to_string(n.log_path()).unwrap_or_default();
+            let tail: String = log
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{}: status line: {e}: {line:?}; log: {tail}", n.name)
+        })?;
         n.node_id = v["node_id"].as_str().unwrap_or("").to_string();
         n.child = Some(child);
         let c = n.rpc();
