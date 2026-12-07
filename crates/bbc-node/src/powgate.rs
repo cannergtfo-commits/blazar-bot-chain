@@ -48,6 +48,56 @@ impl EpochOracle for ProgPowEpochs {
     }
     fn pin_tip(&self, tip_epoch: u32) {
         bbc_pow::progpow::pin_tip_epoch(tip_epoch);
+        prebuild_pinned(self.0);
+    }
+}
+
+/// Set while a background prebuild thread runs (at most one per process).
+static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// HoS fedaba3 R-FE-M1b recommendation 3 (operational): build the pinned window's epoch
+/// contexts in the background as soon as the window moves (node start and every tip-epoch
+/// change), so tip+1 is ready before the first header of the next epoch arrives instead
+/// of being built on that header's verify path. Order: tip, tip+1, then tip-1. At most
+/// one prebuild thread runs; it only builds pinned epochs (the pinned lane and the
+/// memory the pinned window already reserves), and it loops until the *current* window
+/// is cached, so a pin change during a build is picked up. Errors are ignored: the
+/// on-demand path still builds (and fails closed) as before.
+fn prebuild_pinned(cfg: bbc_pow::progpow::ProgPowConfig) {
+    if PREBUILDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("bbc-epoch-prebuild".into())
+        .spawn(move || {
+            loop {
+                let mut w = bbc_pow::progpow::pinned_epochs();
+                w.sort_unstable();
+                // [tip-1, tip, tip+1] (clamped at 0 / max_epoch): tip and tip+1 first.
+                let order: Vec<u32> = match w.as_slice() {
+                    [a, b, c] => vec![*b, *c, *a],
+                    other => other.to_vec(),
+                };
+                let todo: Vec<u32> = order
+                    .into_iter()
+                    .filter(|e| !bbc_pow::progpow::is_cached(&cfg, *e))
+                    .collect();
+                if todo.is_empty() {
+                    break;
+                }
+                let mut progressed = false;
+                for e in todo {
+                    let h = u64::from(e).saturating_mul(cfg.params.epoch_length);
+                    progressed |= bbc_pow::progpow::context_for(&cfg, h).is_ok();
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            PREBUILDING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        PREBUILDING.store(false, Ordering::Release);
     }
 }
 
@@ -442,6 +492,25 @@ mod tests {
         g.on_tip(8); // reorg back into epoch 0
         assert_eq!(g.pinned_epoch(), Some(0));
         assert_eq!(f.pins.load(Ordering::Relaxed), 3);
+    }
+
+    /// R-FE-M1b op. 3: pinning the tip window prebuilds tip and tip+1 in the background.
+    #[test]
+    fn pin_prebuilds_the_tip_window() {
+        let mut p = bbc_types::params::PROGPOW_BBC_PROPOSED;
+        p.cache_bytes_init = 1 << 20;
+        p.cache_bytes_growth = 1 << 10;
+        p.dataset_bytes_init = 1 << 28;
+        let cfg = bbc_pow::progpow::bbc_config(p);
+        let o = ProgPowEpochs(cfg);
+        assert!(!o.is_cached(5) && !o.is_cached(6));
+        o.pin_tip(5);
+        let t0 = Instant::now();
+        while !(o.is_cached(4) && o.is_cached(5) && o.is_cached(6)) {
+            assert!(t0.elapsed().as_secs() < 60, "prebuild did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!o.is_cached(7), "only the pinned window is prebuilt");
     }
 
     #[test]

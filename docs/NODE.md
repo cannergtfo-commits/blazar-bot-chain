@@ -107,13 +107,17 @@ bounded worker pool (`header_workers`) on `spawn_blocking`; a full queue drops t
 re-taken to insert). `insert_verified` re-runs the cheap checks, inserts, and calls
 `pin_tip_epoch` (through `EpochOracle::pin_tip`) whenever the best tip's epoch changes,
 including when a reorg moves the tip back to an earlier epoch. The pinned window builds
-on its own lane in `bbc-pow` (R-FE-M1b), so off-window builds never delay it.
+on its own lane in `bbc-pow` (R-FE-M1b), so off-window builds never delay it. Every pin
+(node start, recovery, each tip-epoch change) also starts one background prebuild of the
+window (tip, tip+1, then tip-1; `powgate::prebuild_pinned`, HoS recommendation 3), so
+tip+1 is normally cached before the first header of the next epoch arrives.
 
 Side branches: once the header index exceeds `best height + 1 + max_side_headers` (plus
 a slack of `max_side_headers / 4` so the scan is amortised), least-work side leaves are
 evicted until the bound holds.
 
 Tests: `powgate::tests::cycling_100_old_epochs_is_bounded`, `pin_follows_every_tip_epoch_change_including_reorg_back`,
+`pin_prebuilds_the_tip_window`,
 `tests/chain.rs` (`base_fee_must_follow_parent`, `bad_pow_is_detected`,
 `reorg_deeper_than_limit_is_refused_before_pow`, `checkpoint_pins_height_and_floors_forks`,
 `side_branches_are_bounded`, `heavier_branch_reorgs_and_pins_tip_epoch`).
