@@ -15,8 +15,8 @@ use bbc_p2p::codec::{
 };
 use bbc_p2p::handshake::{NodeId, Role};
 use bbc_p2p::policy::{
-    BAN_THRESHOLD, BanList, InboundCandidate, NetGroup, TokenBucket, Violation, netgroup, penalty,
-    select_inbound_eviction,
+    BAN_THRESHOLD, BanList, InboundCandidate, NetGroup, TokenBucket, Violation, canonical_ip,
+    ip_key, netgroup, penalty, select_inbound_eviction,
 };
 use bbc_p2p::transport::{self, Established, FramedRecv, FramedSend, SERVER_NAME};
 use bbc_types::{BlockHeader, Hash32};
@@ -165,23 +165,6 @@ impl NetState {
         x
     }
 
-    /// Cool-down key: an IPv4 address as is; an IPv6 address by its /64 (a host can take
-    /// any address inside its /64, so the exact address is no key at all) (R2).
-    fn cool_key(ip: IpAddr) -> IpAddr {
-        // An IPv4-mapped IPv6 address (what a dual-stack socket reports for an IPv4 peer)
-        // is the IPv4 host: key it exactly, never by a /64 (R2-a).
-        match ip.to_canonical() {
-            IpAddr::V6(v) => {
-                let mut o = v.octets();
-                for b in o.iter_mut().skip(8) {
-                    *b = 0;
-                }
-                IpAddr::V6(std::net::Ipv6Addr::from(o))
-            }
-            v4 => v4,
-        }
-    }
-
     /// May the dial loop pick `a` from addrman? Manual (`connect`) addresses never go
     /// through this path: they use the manual backoff, ban and cool-down checks (R5).
     pub fn auto_dial_ok(&self, a: &SocketAddr, connect: &[SocketAddr], now: Instant) -> bool {
@@ -196,8 +179,8 @@ impl NetState {
         if self.cooldown_ids.len() < MAX_COOLDOWNS {
             self.cooldown_ids.insert(id, until);
         }
-        if !ip.to_canonical().is_loopback() && self.cooldown_ips.len() < MAX_COOLDOWNS {
-            self.cooldown_ips.insert(Self::cool_key(ip), until);
+        if !canonical_ip(ip).is_loopback() && self.cooldown_ips.len() < MAX_COOLDOWNS {
+            self.cooldown_ips.insert(ip_key(ip), until);
         }
     }
 
@@ -208,9 +191,11 @@ impl NetState {
 
     /// IP cooling down (never true for loopback)?
     pub fn ip_cooling(&self, ip: &IpAddr, now: Instant) -> bool {
-        self.cooldown_ips
-            .get(&Self::cool_key(*ip))
-            .is_some_and(|t| *t > now)
+        !canonical_ip(*ip).is_loopback()
+            && self
+                .cooldown_ips
+                .get(&ip_key(*ip))
+                .is_some_and(|t| *t > now)
     }
 
     /// Manual peer redial state (tests / metrics).
@@ -321,7 +306,7 @@ pub fn misbehave(node: &Node, key: u64, v: Violation) {
     let (addr, score, ip, id, close) = (p.addr, p.score, p.addr.ip(), p.node_id, p.close.clone());
     let now = Instant::now();
     let dur = Duration::from_secs(node.cfg.limits.ban_secs);
-    let by = if ip.to_canonical().is_loopback() {
+    let by = if canonical_ip(ip).is_loopback() {
         n.bans.ban_id(id, now, dur);
         "node_id"
     } else {
@@ -434,7 +419,7 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
             _ = stop.wait_for(|v| *v) => return,
         };
         let remote = inc.remote_address();
-        let ip = remote.ip().to_canonical();
+        let ip = canonical_ip(remote.ip());
         let now = Instant::now();
         let guard = {
             let mut n = lock(&node.net);
