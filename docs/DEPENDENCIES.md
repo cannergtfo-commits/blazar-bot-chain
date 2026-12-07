@@ -26,9 +26,12 @@
 | `serde` 1, `serde_json` 1 | bbc-rpc, bbc-mcp | MIT/Apache-2.0 | JSON (de)serialization; recursion limit 128 by default |
 | `hex` 0.4 | bbc-rpc | MIT/Apache-2.0 | Hex codec |
 | `wasm-smith`, `wasm-encoder`, `wasmparser` =0.228.0, `arbitrary` 1 (fuzz only) | fuzz/wave1 | Apache-2.0 WITH LLVM-exception / MIT/Apache-2.0 | Structured wasm module generation for the VM fuzz target |
-| `cudarc` =0.19.10 (optional, `cuda`) | bbc-miner-gpu, bbc-miner | MIT/Apache-2.0 | CUDA driver API + NVRTC bindings. Features `std, driver, nvrtc, dynamic-loading, cuda-12000`: libcuda/libnvrtc are `dlopen`ed at runtime (no SDK to build; probed first because cudarc panics on a missing library). Off by default; unsafe use confined to `src/cuda.rs` (SECURITY.md) |
-| `opencl3` =0.12.4 → `cl3` 0.13, `opencl-sys` 0.6 (optional, `opencl`) | bbc-miner-gpu, bbc-miner | Apache-2.0 | OpenCL host API; feature `dynamic` loads the ICD loader at runtime via `libloading`. Off by default; unsafe use confined to `src/opencl.rs` |
-| `libloading` 0.9, `dlopen2` 0.9 (+ `dlopen2_derive`) (transitive, optional) | via cudarc / opencl-sys | ISC / MIT | Runtime shared-library loading for the GPU drivers |
+| `cudarc` =0.19.10 (optional, `cuda`) | bbc-gpu-ffi (via bbc-miner-gpu, bbc-miner) | MIT/Apache-2.0 | CUDA driver API bindings. Features `std, driver, nvrtc, dynamic-loading, cuda-12000`: libcuda is loaded at runtime (Windows: System32 only); the `nvrtc` feature is used only for the `Ptx` type, NVRTC itself is loaded by bbc-gpu-ffi from a verified absolute path. Off by default; all unsafe use confined to `crates/bbc-gpu-ffi` (SECURITY.md) |
+| `opencl3` =0.12.4 → `cl3` 0.13, `opencl-sys` 0.6 (optional, `opencl`) | bbc-gpu-ffi (via bbc-miner-gpu, bbc-miner) | Apache-2.0 | OpenCL host API; feature `dynamic` loads the ICD loader at runtime via `libloading` (Windows: System32 only). Off by default; unsafe use confined to `crates/bbc-gpu-ffi` |
+| `libloading` =0.9.1 (optional, `cuda`) | bbc-gpu-ffi (direct) | ISC | Loads NVRTC by absolute path with `LoadLibraryExW` search flags (already in the tree via cudarc / opencl-sys) |
+| `windows-sys` =0.61.2 (Windows only) | bbc-gpu-ffi | MIT/Apache-2.0 | `SetDefaultDllDirectories`, `LoadLibraryExW` flags, `WinVerifyTrust` (Authenticode) and file APIs for DLL-planting hardening; already in the tree via tokio |
+| `sha3` (workspace, optional `cuda`) | bbc-gpu-ffi | MIT/Apache-2.0 | SHA3-256 hash pins of NVIDIA NVRTC releases (NVIDIA ships NVRTC unsigned) |
+| `libloading` 0.9, `dlopen2` 0.9 (+ `dlopen2_derive`) (`dlopen2` transitive, optional) | via cudarc / opencl-sys | ISC / MIT | Runtime shared-library loading for the GPU drivers |
 | `serde` 1, `serde_json` 1 | bbc-miner | MIT/Apache-2.0 | getwork JSON + telemetry |
 | `axum` 0.8, `tokio` 1 (dev) | bbc-miner tests | MIT | Mock getwork node for end-to-end miner tests |
 

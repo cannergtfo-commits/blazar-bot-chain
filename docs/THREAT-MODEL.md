@@ -91,3 +91,18 @@ its PR.
   comfortably) but `MIN_STAKE` must be enforced by T4.
 * **Regulatory.** Fee revenue to stakers raises securities risk (SPEC §11, lawyer
   question).
+
+## Delta: T6 miner (Wave 2, branch wave2-t6-miner)
+
+* **Unsafe surface.** GPU driver FFI is confined to `crates/bbc-gpu-ffi`; every other
+  crate (including `bbc-miner-gpu` and `bbc-miner`) is `forbid(unsafe_code)`, and
+  `scripts/check-unsafe.sh` rejects the out-of-band bypasses (build scripts, `#[path]`,
+  `include!`, rustflags / `--cap-lints`). Supply-chain item SC-7 (code that may use
+  `unsafe`) should name `bbc-gpu-ffi`.
+* **DLL planting (Windows).** Runtime DLLs load from System32 only; NVRTC only by absolute
+  path after an Authenticode / pinned-hash check (SECURITY.md, docs/MINING.md).
+* **Lying node.** getwork v2 binds network, chain id, genesis and algorithm, and the miner
+  rebuilds the header and coinbase commitment itself, so a node (or anyone on the path)
+  cannot make it mine for another chain or payout. Plain-HTTP getwork is loopback-only.
+* **Residual.** A malicious local node can still waste hashrate (stale or never-submitted
+  work); pools need Stratum over TLS (not built).

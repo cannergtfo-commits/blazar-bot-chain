@@ -32,14 +32,71 @@ build; drivers are loaded when the miner starts.
 GPU runtime requirements:
 
 * **NVIDIA (`cuda`)**: a driver supporting CUDA 12 (R525 or newer) **and NVRTC 12** (the
-  runtime kernel compiler: `nvrtc64_120_0.dll` / `libnvrtc.so.12`). NVRTC ships with the
-  CUDA toolkit; a smaller route is the redistributable Python wheel
-  `pip install nvidia-cuda-nvrtc-cu12` and putting its `bin`/`lib` folder on `PATH` /
-  `LD_LIBRARY_PATH`. The miner compiles a fresh kernel every ProgPoW period (~2 min).
+  runtime kernel compiler: `nvrtc64_120_0.dll` / `libnvrtc.so.12`). The miner compiles a
+  fresh kernel every ProgPoW period (~2 min). See **NVRTC location** below.
 * **OpenCL (`opencl`)**: the vendor's OpenCL driver (AMD Adrenalin/ROCm, NVIDIA driver,
   Intel). AMD cards may need `GPU_MAX_ALLOC_PERCENT=100` for the DAG buffers.
 * **VRAM**: the DAG is 3 GiB at launch (+4 MiB per ~5-day epoch). Cards with 4 GB or less
   are not supported; 6 GB+ recommended (SPEC §4.1.1).
+
+### NVRTC location (CUDA backend)
+
+On Windows a DLL found by name can be *planted* (the current directory, a writable `PATH`
+entry). The miner therefore never loads NVRTC by bare name and restricts every other
+runtime DLL load (driver `nvcuda.dll`, `OpenCL.dll`) to `System32`
+(`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` at start-up). NVRTC is found in
+this order; the first existing file wins:
+
+1. `--nvrtc <PATH>` (on `mine`, `bench`, `devices`): absolute path to the DLL / `.so`, or
+   to the directory containing it.
+2. `BBC_NVRTC_PATH`: same format. If set, it is the **only** candidate.
+3. `%CUDA_PATH%\bin\nvrtc64_120_0.dll` (Windows) / `$CUDA_PATH/lib64/libnvrtc.so.12`.
+4. Linux only: `/usr/local/cuda/lib64`, `/usr/local/cuda-12/lib64`, then the system
+   loader's `libnvrtc.so.12`.
+
+Relative paths are refused. Before loading, on Windows, the file is opened (no
+write/delete sharing, so it cannot be swapped) and must be **one of**: Authenticode-signed
+by "NVIDIA Corporation" (WinVerifyTrust), or a byte-exact match of a pinned NVIDIA
+release, or a SHA3-256 listed in `BBC_NVRTC_TRUST_SHA3` (comma-separated hex; your own
+explicit decision). NVIDIA currently ships `nvrtc64_120_0.dll` **unsigned** (toolkit and
+pip wheel alike), so the pins are what make the normal case work: SHA3-256 of
+`nvrtc64_120_0.dll` and its `nvrtc-builtins64_12x.dll` from CUDA **12.0.140, 12.4.127,
+12.6.85, 12.8.93 and 12.9.86** (redistributable archives; the pip wheel of 12.9.86 is
+byte-identical). NVRTC and its builtins DLL are then loaded from that directory only
+(`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | SYSTEM32`), and `nvrtcVersion` must report 12.x.
+`bbc-miner devices --backend cuda` prints which NVRTC was used and how it was trusted.
+
+Two ways to get NVRTC 12:
+
+* the CUDA toolkit 12.x (sets `CUDA_PATH`, found automatically), or
+* the redistributable wheel in a Python venv (no toolkit, ~70 MB). This is what the
+  RTX 2070 Super test PC used (wheel 12.9.86):
+
+  ```bat
+  py -m venv C:\Users\<you>\bbc-gpu-test\venv
+  C:\Users\<you>\bbc-gpu-test\venv\Scripts\pip install nvidia-cuda-nvrtc-cu12==12.9.86
+  set BBC_NVRTC_PATH=C:\Users\<you>\bbc-gpu-test\venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll
+  ```
+
+  (on the test PC: `C:\Users\blazar\bbc-gpu-test\venv\Lib\site-packages\nvidia\cuda_nvrtc\bin\nvrtc64_120_0.dll`).
+  On Linux the wheel's file is `…/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so.12`.
+
+Putting the NVRTC folder on `PATH` is no longer needed and no longer used.
+
+### OpenCL DAG buffers
+
+OpenCL devices cap a single buffer at `CL_DEVICE_MAX_MEM_ALLOC_SIZE` (NVIDIA: 1/4 of VRAM,
+e.g. 2047 MiB on an 8 GB card, below the 3 GiB DAG). The miner splits the DAG into the
+fewest power-of-two-sized buffers (up to 16) that fit that cap and compiles the kernel for
+that layout, so the DAG can grow past the per-buffer cap without failing. Kernel launches
+are sized adaptively to ~100 ms each (well under the ~2 s Windows TDR watchdog), on both
+backends.
+
+Test/diagnostic knobs (not needed for mining): `BBC_OPENCL_MAX_ALLOC_MIB=<n>` (only
+*lowers* the cap, to force a split), `BBC_OPENCL_ALLOW_CPU=1` (list CPU OpenCL devices
+such as PoCL), `BBC_GPU_TEST_DAG_MIB=<n>` (kernel_vs_verifier on a smaller test DAG,
+minimum 256), `BBC_GPU_DEVICE=<n>`, `BBC_GPU_CASES=<n>`, `BBC_REQUIRE_GPU=1` (fail instead of
+skip when no device).
 
 ## 3. Check your setup
 
@@ -75,8 +132,11 @@ bbc-miner mine --address tbbc1… --backend cuda
 ```
 
 Stop with Ctrl+C. Human-readable status lines show hashrate, jobs and submissions. The
-miner talks only to `http://127.0.0.1:8645/rpc` unless you pass `--rpc`; remote nodes
-additionally need `--allow-remote`. Tips: mining heats your GPU like a game does; watch
+miner talks only to loopback (`http://127.0.0.1:8645/rpc` by default): for a node on
+another machine use an SSH tunnel (`ssh -N -L 8645:127.0.0.1:8645 you@node`), never a LAN
+address. Pass `--genesis-hash <hex>` to pin the chain you expect (otherwise the first
+template's genesis is pinned for the run). Every template is checked before mining: chain,
+header and that the block reward pays your address. Tips: mining heats your GPU like a game does; watch
 temperatures, and don't mine on hardware or power you don't own or pay for.
 
 ## 5. Mine (agents)
@@ -92,15 +152,18 @@ bbc-miner mine --address rbbc1… --backend cpu --max-blocks 1 --max-seconds 600
   `found`, `submit`, `error`, `bench`, `check`, `summary`, `stop`). Schema:
   `crates/bbc-miner/telemetry.schema.json` (validated in tests).
 * Bounded runs: `--max-blocks`, `--max-seconds`, `--max-retries`.
+* A failed submit (node busy, rate-limited, transient error) is retried with backoff and,
+  if it still fails, that one solution is dropped and mining continues (an `error` event
+  with `"fatal":false`).
 * Exit codes:
 
 | code | meaning | typical agent action |
 |---|---|---|
 | 0 | finished (limit reached / stopped) | done |
 | 2 | usage error | fix the command line |
-| 3 | config (bad/mainnet address, remote host without `--allow-remote`, network mismatch) | fix config; do not retry blindly |
+| 3 | config (bad/mainnet address, non-loopback `--rpc`, `--allow-remote` given, network / chain id / genesis / algorithm mismatch, template paying another address) | fix config; do not retry blindly |
 | 4 | node unreachable after retries | start the node / back off |
-| 5 | node rejected (writes disabled, RPC error) | enable `allow_writes` on your own node |
+| 5 | node rejected (writes disabled, unknown method, malformed work) | enable `allow_writes` on your own node; update node/miner |
 | 6 | PoW/self-test failure | stop and report (do not mine) |
 | 7 | GPU backend unavailable (not compiled / no driver / no device) | fall back to `--backend cpu` or report |
 
