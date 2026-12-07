@@ -184,7 +184,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_getAccount",
         rest: "GET /v1/accounts/{address}",
         kind: Kind::Read,
-        summary: "Balance, next nonce, registered key scheme, storage deposit, locked (immature coinbase) and spendable amounts.",
+        summary: "Balance, next nonce, registered key scheme, storage deposit, locked (immature coinbase) and spendable amounts, and `code_hash` of a contract account (hex of H(\"BBC/v1/code-hash\", wasm); null for a key account). The address commits to the hash and contract code is immutable (review HT-a / W3R4-d).",
         params: &[p("address", T::Address, true, "Account address.")],
         cost: 1,
     },

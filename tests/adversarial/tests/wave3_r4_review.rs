@@ -1,6 +1,6 @@
 //! Review of wave3-r3 @ c89d733 (fa4e3d5 + 86d42b7): estimateFee rate-token accounting,
 //! storage_deposit refusal, `bbc_getAccount.code_hash`, HTLC identity docs.
-//! Defense-in-depth only. `finding_*` tests pass while the gap exists; flip them when fixed.
+//! Defense-in-depth only. `finding_*` tests were flipped when W3R4-a/b landed.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -80,7 +80,8 @@ mod rate {
     }
 
     fn rpc_estimate(addr: SocketAddr, tx: &str) -> u16 {
-        let body = json!({"jsonrpc":"2.0","id":1,"method":"bbc_estimateFee","params":{"tx": tx}}).to_string();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"bbc_estimateFee","params":{"tx": tx}})
+            .to_string();
         http(
             addr,
             format!(
@@ -93,7 +94,9 @@ mod rate {
     fn rest_estimate(addr: SocketAddr, tx: &str) -> u16 {
         http(
             addr,
-            format!("GET /v1/fees?tx={tx} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+            format!(
+                "GET /v1/fees?tx={tx} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            ),
         )
     }
 
@@ -112,12 +115,11 @@ mod rate {
         assert!((2..=3).contains(&ok), "{codes:?}");
     }
 
-    /// FINDING W3R4-a (LOW-MED): `GET /v1/fees?tx=<hex>` reaches the same dry run
-    /// (`bbc_estimateFee`) but `rest_handler` charges `m.cost` (1) before it has the
-    /// parameters, so the W3R3-b fix (`call_cost`) never applies on REST. The same burst-20
-    /// bucket admits all 12 requests instead of 2.
+    /// W3R4-a (fixed): `GET /v1/fees?tx=<hex>` is charged `call_cost` (10, same as
+    /// JSON-RPC `bbc_estimateFee` with a `tx` / `bbc_simulate`). A burst-20 bucket
+    /// admits two such calls and then answers 429.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn finding_rest_fees_with_tx_is_still_charged_one() {
+    async fn rest_fees_with_tx_is_charged_ten() {
         let a = listener(20).await;
         let tx = valid_tx_hex();
         let codes = tokio::task::spawn_blocking(move || {
@@ -125,7 +127,8 @@ mod rate {
         })
         .await
         .unwrap();
-        assert!(codes.iter().all(|c| *c != 429), "{codes:?}");
+        let ok = codes.iter().filter(|c| **c != 429).count();
+        assert!((2..=3).contains(&ok), "{codes:?}");
     }
 
     fn api_no_slots() -> Api {
@@ -218,7 +221,9 @@ mod rate {
             "/../../crates/bbc-mcp/src/lib.rs"
         ))
         .unwrap();
-        assert!(!src.contains("charge(") && !src.contains("RateLimiter") && !src.contains("call_cost"));
+        assert!(
+            !src.contains("charge(") && !src.contains("RateLimiter") && !src.contains("call_cost")
+        );
     }
 }
 
@@ -306,20 +311,29 @@ mod deposit {
         assert_eq!(sim["ok"], true, "{sim}");
         assert_eq!(sim["status"], "success", "{sim}");
         let est = rpc(&api, "bbc_estimateFee", json!({"tx": h}));
-        let d: u128 = est["storage_deposit_needed"].as_str().unwrap().parse().unwrap();
+        let d: u128 = est["storage_deposit_needed"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
         assert!(d > 0 && est.get("storage_deposit_error").is_none(), "{est}");
-        assert_eq!(d, sim["storage_deposit_needed"].as_str().unwrap().parse::<u128>().unwrap());
+        assert_eq!(
+            d,
+            sim["storage_deposit_needed"]
+                .as_str()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap()
+        );
     }
 
-    /// FINDING W3R4-b (LOW): the W3R3-c fix only covers a dry run that is *refused* or
-    /// *invalid* (`sim.error`). A tx that is valid but whose dry run **fails** (here: the
-    /// sender can pay the gas prepay but not the code deposit; also reverts / out of gas)
-    /// still gets `storage_deposit_needed: "0"` and no error, because
-    /// `runtime::storage_deposit_needed` returns 0 "when the action fails for another
-    /// reason" and the RPC copies it. `bbc_simulate` says `ok: true, status: failed`;
-    /// `bbc_estimateFee` drops the status.
+    /// W3R4-b (fixed): a dry run that starts and then fails (sender can pay the gas
+    /// prepay but not the code deposit; also reverts / out of gas) no longer reports
+    /// `storage_deposit_needed: "0"`. The figure is omitted; `status` matches simulate
+    /// (typically `failed`). A wallet must not sign `max_storage_deposit` from an
+    /// estimate that has no figure.
     #[test]
-    fn finding_estimate_fee_reports_zero_deposit_for_a_failed_dry_run() {
+    fn estimate_fee_omits_deposit_for_a_failed_dry_run() {
         // prepay = 4M gas * max_fee; leave only 10^15 spare, far below the ~2.8e17 deposit
         let (n0, _api0, _k0, _a0) = node_with(52, 10u128.pow(24));
         let min = n0.chain.lock().unwrap().params().min_base_fee;
@@ -329,15 +343,10 @@ mod deposit {
         let h = hex::encode(tx.to_canonical_bytes());
         let sim = rpc(&api, "bbc_simulate", json!({"tx": h}));
         let est = rpc(&api, "bbc_estimateFee", json!({"tx": h}));
-        eprintln!("sim.ok={} sim.status={} sim.error={}", sim["ok"], sim["status"], sim["error"]);
-        eprintln!("est.deposit_needed={} est.deposit_error={}", est["storage_deposit_needed"], est["storage_deposit_error"]);
-        // the dry run did not succeed ...
         assert!(sim["ok"] == false || sim["status"] != "success", "{sim}");
-        // ... yet the estimate says "0" with no error (this is what must change)
-        if sim["ok"] == true {
-            assert_eq!(est["storage_deposit_needed"], "0", "{est}");
-            assert!(est.get("storage_deposit_error").is_none(), "{est}");
-        }
+        assert!(est.get("storage_deposit_needed").is_none(), "{est}");
+        assert_eq!(est["status"], sim["status"], "{est}");
+        // funded path still reports a non-zero figure (see funded_deploy_reports_a_deposit)
     }
 }
 
@@ -383,9 +392,18 @@ mod identity {
         assert_eq!(stored.to_hex(), DOC_CODE_HASH, "doc pin is stale");
         let code = s.code(&stored).expect("code stored under its hash");
         assert_eq!(code, HTLC, "stored code is the deployed wasm");
-        let again = bbc_vm::validate(&code, &VmLimits::default()).unwrap().code_hash;
-        assert_eq!(again, stored, "stored code does not hash to the stored code hash");
-        assert_eq!(contract_address(&u.addr, &salt, &stored), addr, "doc route 2");
+        let again = bbc_vm::validate(&code, &VmLimits::default())
+            .unwrap()
+            .code_hash;
+        assert_eq!(
+            again, stored,
+            "stored code does not hash to the stored code hash"
+        );
+        assert_eq!(
+            contract_address(&u.addr, &salt, &stored),
+            addr,
+            "doc route 2"
+        );
         assert_eq!(HTLC.len(), 28_081);
         // a key account has no code hash
         assert!(s.account(&u.addr).code_hash.is_none());
@@ -395,7 +413,11 @@ mod identity {
         assert_eq!(s.account(&addr2).code_hash, Some(stored));
         // the module has no `init` entry: same hash => same initial state (nothing to configure)
         let info = bbc_vm::validate(HTLC, &VmLimits::default()).unwrap();
-        assert!(!info.entries.iter().any(|e| e == "init"), "{:?}", info.entries);
+        assert!(
+            !info.entries.iter().any(|e| e == "init"),
+            "{:?}",
+            info.entries
+        );
     }
 
     /// Look-alikes cannot share the pinned hash or address: any byte change (here a custom
@@ -421,12 +443,17 @@ mod identity {
                 a
             }
             Err(_) => {
-                eprintln!("note: validator rejects trailing custom sections; look-alike via other bytes");
+                eprintln!(
+                    "note: validator rejects trailing custom sections; look-alike via other bytes"
+                );
                 return;
             }
         };
         assert_eq!(s.account(&real).code_hash.unwrap().to_hex(), DOC_CODE_HASH);
-        assert_ne!(s.account(&fake_addr).code_hash.unwrap().to_hex(), DOC_CODE_HASH);
+        assert_ne!(
+            s.account(&fake_addr).code_hash.unwrap().to_hex(),
+            DOC_CODE_HASH
+        );
         // same deployer+salt+code again: address in use, refused, record untouched
         assert!(deploy(&mut s, &u, HTLC.to_vec(), salt).is_none());
         assert_eq!(s.account(&real).code_hash.unwrap().to_hex(), DOC_CODE_HASH);
@@ -440,11 +467,19 @@ mod identity {
             "/../../docs/ATOMIC-SWAPS.md"
         ))
         .unwrap();
-        let hash = bbc_vm::validate(HTLC, &VmLimits::default()).unwrap().code_hash.to_hex();
+        let hash = bbc_vm::validate(HTLC, &VmLimits::default())
+            .unwrap()
+            .code_hash
+            .to_hex();
         assert!(doc.contains(&hash), "doc code hash is stale: {hash}");
         assert!(doc.contains(DOC_SHA256));
         assert!(doc.contains("28,081 bytes"));
-        for needed in ["timeout_kind", "sender", "pinned HTLC", "bbc_getAccount(address).code_hash"] {
+        for needed in [
+            "timeout_kind",
+            "sender",
+            "pinned HTLC",
+            "bbc_getAccount(address).code_hash",
+        ] {
             assert!(doc.contains(needed), "doc lost {needed}");
         }
     }
@@ -454,6 +489,9 @@ mod identity {
     /// well-known first bytes so a swapped fixture fails loudly next to the code-hash test.
     #[test]
     fn fixture_is_a_wasm_module() {
-        assert_eq!(&HTLC[..8], &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            &HTLC[..8],
+            &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+        );
     }
 }

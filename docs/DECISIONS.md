@@ -207,6 +207,17 @@ overturn any of these before launch.
   and `storage_deposit_error` carries the same typed `Rejection` as `bbc_simulate`'s
   `error`. A wallet must not sign `max_storage_deposit` from an estimate that has it.
   (A *valid* tx that needs no deposit still reports `"0"`.)
+* Review c89d733 W3R4-a: `call_cost` also applies to REST. `rest_handler` assembles
+  query/body params first, then charges `call_cost` (so `GET /v1/fees?tx=` is 10,
+  same as JSON-RPC). Charging after parse means a malformed REST body is not
+  rate-limited; that is accepted (it never reaches the dry run).
+* Review c89d733 W3R4-b: `storage_deposit_needed` is present when the dry run
+  *succeeded* (`ok` and `status == "success"`, including a real `"0"`), or when a
+  failed run still computed a non-zero figure (typically `storage_deposit_limit`,
+  so a wallet knows what to sign). A dry run that starts and then fails for
+  another reason (can't afford the deposit, revert, out of gas) copies `status`
+  and omits a `"0"` figure, which was runtime's `unwrap_or(0)` and must not be
+  trusted.
 * Review d3d39c7 W3R3-f: `transfer_gas` assumes ML-DSA-65's fixed-width key and signature.
   It is pinned to the executed gas of real transfers by `estimate_transfer_gas_is_exact`
   (tests/adversarial, run by `scripts/ci.sh`) and, in the default `cargo test
@@ -225,6 +236,20 @@ overturn any of these before launch.
   intrinsic gas of an ML-DSA-65 transfer with / without the public key in the witness
   (177,848 / 106,552 with today's constants). There was no 150,000 default in this repo;
   `gas_limit` stays caller-supplied.
+* Review c89d733 W3R4-d: `bbc_getAccount`'s method summary (rpc `lib.rs`) includes
+  `code_hash`. OpenRPC / OpenAPI / `llms.txt` / `agent.md` are generated from that
+  table at runtime (`bbc_rpc::docs`, the docs:093-style generator; never `build:site`).
+  No checked-in snapshots.
+
+### W3-15 ATOMIC-SWAPS vs reorg-guard confirmations (review c89d733 W3R4-c)
+* **Deferred to the reorg-guard merge.** The HT-c bullet still says
+  "(≥ 6 h + 20 blocks in the defaults above)". The reorg-guard branch (adba329)
+  changes the protocol default to N=100 / recommended 120 and edits the same
+  document; a text merge is clean but leaves that one stale "20 blocks" line,
+  which would contradict `recommended_confirmations` = 120. Fix at that merge:
+  say `recommended_confirmations` (from `bbc_chainInfo.finality`), not a number.
+  The rest of the 86d42b7 checklist (pin the contract, check `timeout_kind` and
+  `sender`, min lock is responder policy) stays.
 
 ### W3-11 bbc_call gas cap (review W3-C)
 * `rpc_call_gas_cap` (default 5,000,000, range 100,000-30,000,000) caps every `bbc_call`,

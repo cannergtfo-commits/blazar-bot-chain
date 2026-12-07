@@ -708,12 +708,6 @@ async fn rest_handler(
     };
     let m = route.method;
     let mining = crate::api::LOOPBACK_ONLY.contains(&m.name);
-    if let Err(retry) = s.charge(peer, &headers, m.cost, mining) {
-        let mut r = rest_error(&rate_limited(retry));
-        let (k, v) = retry_header(retry);
-        r.headers_mut().insert(k, v);
-        return r;
-    }
     let mut params: Map<String, Value> = route.path_params;
     if verb == HttpMethod::POST {
         if !query.is_empty() {
@@ -754,14 +748,21 @@ async fn rest_handler(
             }
         }
     }
+    // Review W3R4-a: charge after the query/body is assembled so `call_cost` can
+    // see `tx` on `GET /v1/fees?tx=` (same 10-token weight as JSON-RPC `bbc_estimateFee`
+    // with a `tx`, and as `bbc_simulate`).
+    let params_val = Value::Object(params);
+    let cost = crate::api::call_cost(m.name, &params_val).unwrap_or(m.cost);
+    if let Err(retry) = s.charge(peer, &headers, cost, mining) {
+        let mut r = rest_error(&rate_limited(retry));
+        let (k, v) = retry_header(retry);
+        r.headers_mut().insert(k, v);
+        return r;
+    }
     let caller = s.caller(peer, &headers);
     let api = s.api.clone();
     let name = m.name;
-    match blocking(s.timeout, move || {
-        api.call(name, &Value::Object(params), caller)
-    })
-    .await
-    {
+    match blocking(s.timeout, move || api.call(name, &params_val, caller)).await {
         Ok(Ok(v)) => json_response(StatusCode::OK, &v),
         Ok(Err(e)) | Err(e) => rest_error(&e),
     }
