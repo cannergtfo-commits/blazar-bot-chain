@@ -18,6 +18,9 @@ pub struct NodeOpts {
     /// Listener for RPC (default 127.0.0.1).
     pub rpc_ip: String,
     pub recovery_full_pow: bool,
+    /// Proxied-listener mode: `rpc_trust_loopback = false` on `rpc_bind` plus an operator
+    /// listener (`rpc_operator_bind`, see [`NodeProc::operator_addr`]).
+    pub proxied: bool,
 }
 
 impl Default for NodeOpts {
@@ -28,6 +31,7 @@ impl Default for NodeOpts {
             rpc_limits: Some((10_000, 10_000)),
             rpc_ip: "127.0.0.1".into(),
             recovery_full_pow: false,
+            proxied: false,
         }
     }
 }
@@ -39,6 +43,8 @@ pub struct NodeProc {
     pub rpc_addr: SocketAddr,
     /// Loopback MCP listener (`mcp_bind`, read tools only).
     pub mcp_addr: SocketAddr,
+    /// Operator RPC listener (proxied-listener mode only).
+    pub operator_addr: Option<SocketAddr>,
     pub opts: NodeOpts,
     pub seed_hex: String,
     pub child: Option<Child>,
@@ -134,6 +140,15 @@ impl Network {
                     .map(|a| a.port())
                     .unwrap_or(0),
             )),
+            operator_addr: opts.proxied.then(|| {
+                SocketAddr::from((
+                    [127, 0, 0, 1],
+                    TcpListener::bind("127.0.0.1:0")
+                        .and_then(|l| l.local_addr())
+                        .map(|a| a.port())
+                        .unwrap_or(0),
+                ))
+            }),
             dir,
             opts,
             seed_hex: random_hex32(),
@@ -168,6 +183,13 @@ impl Network {
             n.mcp_addr,
             n.opts.max_reorg_depth,
         );
+        if let Some(op) = n.operator_addr {
+            s = s.replacen(
+                "\n\n[limits]",
+                &format!("rpc_trust_loopback = false\nrpc_operator_bind = \"{op}\"\n\n[limits]"),
+                1,
+            );
+        }
         if let Some((burst, per_sec)) = n.opts.rpc_limits {
             s.push_str(&format!(
                 "\n[rpc_limits]\nburst = {burst}\nper_sec = {per_sec}\n"

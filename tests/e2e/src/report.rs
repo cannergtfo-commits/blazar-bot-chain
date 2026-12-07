@@ -62,7 +62,7 @@ pub struct Report {
 }
 
 /// Checks that currently fail because of a bug listed in the report (BUG-n).
-pub const KNOWN_BUGS: &[(&str, &str)] = &[("A7", "BUG-6")];
+pub const KNOWN_BUGS: &[(&str, &str)] = &[];
 
 impl Report {
     pub fn wants(&self, area: &str) -> bool {
