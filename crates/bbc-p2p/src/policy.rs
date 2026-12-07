@@ -119,6 +119,14 @@ impl BanList {
         Self::trim(&mut self.ids, self.cap);
     }
 
+    /// Ban only a node id (used for loopback / local peers, where an IP ban would also
+    /// block every other local process).
+    pub fn ban_id(&mut self, id: NodeId, now: Instant, dur: Duration) {
+        let until = now.checked_add(dur).unwrap_or(now);
+        self.ids.insert(id, until);
+        Self::trim(&mut self.ids, self.cap);
+    }
+
     fn trim<K: Ord + Copy>(m: &mut BTreeMap<K, Instant>, cap: usize) {
         while m.len() > cap {
             let oldest = m.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k);

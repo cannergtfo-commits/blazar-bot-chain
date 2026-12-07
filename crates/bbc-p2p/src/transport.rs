@@ -201,6 +201,11 @@ impl FramedSend {
 impl FramedRecv {
     /// Receive one message; the length is checked before the payload buffer exists.
     pub async fn recv(&mut self) -> Result<Message, RecvError> {
+        self.recv_sized().await.map(|(m, _)| m)
+    }
+
+    /// Like [`Self::recv`], also returning the payload size (for byte-rate limits).
+    pub async fn recv_sized(&mut self) -> Result<(Message, usize), RecvError> {
         let mut prefix = [0u8; 4];
         self.0
             .read_exact(&mut prefix)
@@ -212,7 +217,9 @@ impl FramedRecv {
             .read_exact(&mut buf)
             .await
             .map_err(|_| RecvError::Closed)?;
-        decode_message(&buf).map_err(|_| RecvError::Decode)
+        decode_message(&buf)
+            .map(|m| (m, n))
+            .map_err(|_| RecvError::Decode)
     }
 }
 

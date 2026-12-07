@@ -175,17 +175,15 @@ impl ChainIndex {
         Some(out)
     }
 
-    /// Validate and insert `header`. `now` is local adjusted time.
-    pub fn insert(
-        &mut self,
-        header: BlockHeader,
+    /// Every check [`Self::insert`] runs (known parent, MTP, time, target, base fee, gas,
+    /// then `pow`) without inserting. With a PoW stub that only runs the cheap checks, the
+    /// node uses this to reject bad headers before any expensive PoW work (T8).
+    pub fn check(
+        &self,
+        header: &BlockHeader,
         now: u64,
         pow: &dyn PowAlgorithm,
-    ) -> Result<InsertOutcome, ChainError> {
-        let id = header.id();
-        if self.entries.contains_key(&id) {
-            return Ok(InsertOutcome::Duplicate);
-        }
+    ) -> Result<(), ChainError> {
         let parent = self
             .entries
             .get(&header.prev_id)
@@ -197,11 +195,40 @@ impl ChainIndex {
             &self.params,
             &self.anchor,
             &parent.header,
-            &header,
+            header,
             &recent,
             now,
             pow,
         )?;
+        Ok(())
+    }
+
+    /// Cumulative work of a stored header.
+    pub fn work_of(&self, id: &Hash32) -> Option<U256> {
+        self.entries.get(id).map(|e| e.work)
+    }
+
+    /// Whether `id` is stored.
+    pub fn contains(&self, id: &Hash32) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    /// Validate and insert `header`. `now` is local adjusted time.
+    pub fn insert(
+        &mut self,
+        header: BlockHeader,
+        now: u64,
+        pow: &dyn PowAlgorithm,
+    ) -> Result<InsertOutcome, ChainError> {
+        let id = header.id();
+        if self.entries.contains_key(&id) {
+            return Ok(InsertOutcome::Duplicate);
+        }
+        self.check(&header, now, pow)?;
+        let parent = self
+            .entries
+            .get(&header.prev_id)
+            .ok_or(ChainError::UnknownParent)?;
         let work = parent
             .work
             .checked_add(work_from_target(header.target))
