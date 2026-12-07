@@ -93,6 +93,41 @@ impl TokenBucket {
     }
 }
 
+/// The host an address really names: IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible
+/// (`::a.b.c.d`) and NAT64 well-known-prefix (`64:ff9b::a.b.c.d`) forms become the IPv4
+/// address, so every spelling of one host has one identity. `::` and `::1` stay IPv6.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    let ip = ip.to_canonical();
+    if let IpAddr::V6(v6) = ip {
+        let o = v6.octets();
+        let (head, tail) = o.split_at(12);
+        let nat64 = head == [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0];
+        let compat = head.iter().all(|b| *b == 0) && !v6.is_unspecified() && !v6.is_loopback();
+        if (nat64 || compat)
+            && let [a, b, c, d] = *tail
+        {
+            return IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d));
+        }
+    }
+    ip
+}
+
+/// Key for per-host state (bans, cool-downs): the canonical IPv4 address, or the /64 of an
+/// IPv6 address (a host can use any address inside its /64, so the exact address is no
+/// key at all). Bans and cool-downs share this key.
+pub fn ip_key(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V6(v) => {
+            let mut o = v.octets();
+            for b in o.iter_mut().skip(8) {
+                *b = 0;
+            }
+            IpAddr::V6(std::net::Ipv6Addr::from(o))
+        }
+        v4 => v4,
+    }
+}
+
 /// Bans by IP and by node id, with expiry. Bounded: the oldest entries are dropped past
 /// `cap`.
 #[derive(Debug)]
@@ -116,7 +151,7 @@ impl BanList {
     /// the same host as its IPv4 address (a dual-stack socket reports IPv4 peers mapped).
     pub fn ban(&mut self, ip: IpAddr, id: Option<NodeId>, now: Instant, dur: Duration) {
         let until = now.checked_add(dur).unwrap_or(now);
-        self.ips.insert(ip.to_canonical(), until);
+        self.ips.insert(ip_key(ip), until);
         if let Some(id) = id {
             self.ids.insert(id, until);
         }
@@ -151,7 +186,7 @@ impl BanList {
 
     /// Is `ip` banned at `now`?
     pub fn ip_banned(&self, ip: &IpAddr, now: Instant) -> bool {
-        self.ips.get(&ip.to_canonical()).is_some_and(|t| *t > now)
+        self.ips.get(&ip_key(*ip)).is_some_and(|t| *t > now)
     }
 
     /// Is `id` banned at `now`?
@@ -182,7 +217,7 @@ pub struct NetGroup(pub [u8; 5]);
 
 /// Network group of an address.
 pub fn netgroup(ip: &IpAddr) -> NetGroup {
-    match ip {
+    match &canonical_ip(*ip) {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             NetGroup([4, o[0], o[1], 0, 0])
@@ -347,5 +382,44 @@ mod tests {
         assert!(b.ip_banned(&native, t0) && b.ip_banned(&mapped, t0));
         assert!(!b.ip_banned(&"::ffff:198.51.100.8".parse().unwrap(), t0));
         assert_eq!(b.banned_ips(t0), vec![native]);
+    }
+
+    #[test]
+    fn canonical_forms_and_keys() {
+        let c = |s: &str| canonical_ip(s.parse().unwrap());
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(c("::ffff:198.51.100.7"), v4);
+        assert_eq!(c("64:ff9b::c633:6407"), v4);
+        assert_eq!(c("::198.51.100.7"), v4);
+        assert_eq!(c("::1"), "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(c("::"), "::".parse::<IpAddr>().unwrap());
+        assert_eq!(c("64:ff9b:1::1"), "64:ff9b:1::1".parse::<IpAddr>().unwrap());
+        assert_eq!(c("2001:db8::1"), "2001:db8::1".parse::<IpAddr>().unwrap());
+        assert!(c("::ffff:127.0.0.1").is_loopback());
+        let k = |s: &str| ip_key(s.parse().unwrap());
+        assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
+        assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+        assert_eq!(k("64:ff9b::c633:6407"), v4);
+    }
+
+    #[test]
+    fn ipv6_bans_and_keys_are_per_64() {
+        let mut b = BanList::new(8);
+        let t0 = Instant::now();
+        b.ban(
+            "2001:db8:1:2::1".parse().unwrap(),
+            None,
+            t0,
+            Duration::from_secs(10),
+        );
+        assert!(b.ip_banned(&"2001:db8:1:2::ffff".parse().unwrap(), t0));
+        assert!(!b.ip_banned(&"2001:db8:1:3::1".parse().unwrap(), t0));
+        b.ban(
+            "64:ff9b::c633:6408".parse().unwrap(),
+            None,
+            t0,
+            Duration::from_secs(10),
+        );
+        assert!(b.ip_banned(&"198.51.100.8".parse().unwrap(), t0));
     }
 }

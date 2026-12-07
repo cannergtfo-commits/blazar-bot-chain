@@ -494,9 +494,14 @@ and receipts (review W3-A).
   node-ops-r3 (HoS review of 8c1ab00): R1 (bandwidth-bound honest sync), R2, R3, R4, R5,
   R6 (docs; the receipt itself is still not cross-checked, N6). Fixed in node-ops-r4
   (HoS review of 5ea783a): R2-a / R5-a (an IPv4-mapped IPv6 address is canonicalized to
-  IPv4 before keying cool-downs and bans and in the loopback checks), R1-a, R1-b. Open
-  (INFO): R4-a (the log escape also escapes valid marks, punctuation and emoji; safe,
-  only unreadable).
+  IPv4 before keying cool-downs and bans and in the loopback checks), R1-a, R1-b. Fixed
+  in node-ops-r5 (HoS review of 079c3a6): R4N-c (IPv6 bans use the same /64 key as
+  cool-downs, `bbc_p2p::policy::ip_key`), R4N-a (NAT64 `64:ff9b::/96` and IPv4-compatible
+  `::a.b.c.d` canonicalize to the IPv4 host, also for netgroups), R4N-b (`ip_cooling` is
+  never true for loopback). Open (INFO): R4-a (the log escape also escapes valid marks,
+  punctuation and emoji; safe, only unreadable), R4N-e (the IBD sync peer is not covered
+  by the 1/s `GetHeaders` limit, by design), R4N-f (bbc-rpc / bbc-mcp loopback checks do
+  not canonicalize; fail closed, loopback-only binds).
 * ASN-based netgroups, anchors and feeler connections; compact blocks.
 * Per-identity (rather than per-connection) build budgets; the global budget bounds
   reconnect churn.

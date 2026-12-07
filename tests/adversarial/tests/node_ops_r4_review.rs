@@ -168,34 +168,34 @@ fn mapped_native_cooldown_and_ban_matrix() {
     assert!(!n.ip_cooling(&ip("127.0.0.2"), now));
 }
 
-/// Finding R4N-a (INFO): only `::ffff:a.b.c.d` is canonicalized (`IpAddr::to_canonical`).
-/// IPv4-compatible `::a.b.c.d` and NAT64 `64:ff9b::a.b.c.d` stay IPv6 and are keyed by
-/// /64, so every such source shares one cool-down key. Neither form is a routable
-/// inbound source on a normal host (NAT64 translates the other way), so this only
-/// over-groups. Flip if they get canonicalized or keyed exactly.
+/// FIXED (node-ops-r5, R4N-a): IPv4-compatible `::a.b.c.d` and NAT64 `64:ff9b::a.b.c.d`
+/// are canonicalized to the IPv4 host (`bbc_p2p::policy::canonical_ip`), so each source is
+/// keyed exactly like its IPv4 address and no longer shares a /64 or a netgroup with
+/// others. `::` and `::1` stay IPv6.
 #[test]
 fn finding_compat_and_nat64_forms_share_one_cooldown_key() {
     let now = Instant::now();
     let mut n = NetState::new(&NodeConfig::default(), 1);
     n.cool_down(ip("::198.51.100.7"), id(1), now);
     assert!(
-        n.ip_cooling(&ip("::203.0.113.9"), now),
-        "compat forms share ::/64"
+        !n.ip_cooling(&ip("::203.0.113.9"), now),
+        "another compat host is not cooling"
     );
     assert!(
-        !n.ip_cooling(&ip("198.51.100.7"), now),
-        "compat is not the IPv4 host"
+        n.ip_cooling(&ip("198.51.100.7"), now),
+        "compat form is the IPv4 host"
     );
-    n.cool_down(ip("64:ff9b::198.51.100.7"), id(2), now);
-    assert!(
-        n.ip_cooling(&ip("64:ff9b::203.0.113.9"), now),
-        "NAT64 forms share one /64"
-    );
+    n.cool_down(ip("64:ff9b::198.51.100.8"), id(2), now);
+    assert!(!n.ip_cooling(&ip("64:ff9b::203.0.113.9"), now));
+    assert!(n.ip_cooling(&ip("198.51.100.8"), now));
     assert!(!n.ip_cooling(&ip("203.0.113.9"), now));
-    // netgroup: NAT64/compat all land in one /32 group too (same over-grouping)
-    assert_eq!(
+    assert_ne!(
         bbc_p2p::policy::netgroup(&ip("64:ff9b::198.51.100.7")),
         bbc_p2p::policy::netgroup(&ip("64:ff9b::203.0.113.9"))
+    );
+    assert_eq!(
+        bbc_p2p::policy::netgroup(&ip("64:ff9b::198.51.100.7")),
+        bbc_p2p::policy::netgroup(&ip("198.51.100.200"))
     );
     assert_eq!(
         bbc_p2p::policy::netgroup(&ip("::ffff:198.51.100.7")),
@@ -203,7 +203,7 @@ fn finding_compat_and_nat64_forms_share_one_cooldown_key() {
     );
 }
 
-/// Finding R4N-b (INFO): `ip_cooling` is documented "never true for loopback", but it does
+/// FIXED (node-ops-r5, R4N-b): `ip_cooling` short-circuits on loopback. Was: `ip_cooling` is documented "never true for loopback", but it does
 /// not check loopback itself: cooling any non-loopback address in `::/64` (e.g. `::2`, or a
 /// compat form above) makes `::1` cool too, refusing IPv6-loopback inbound peers for
 /// OVERRUN_COOLDOWN. Only a local process can source such an address. Flip when
@@ -219,12 +219,16 @@ fn finding_ipv6_loopback_cooled_by_a_sibling_in_its_64() {
     );
     n.cool_down(ip("::2"), id(2), now);
     assert!(
-        n.ip_cooling(&ip("::1"), now),
-        "R4N-b: ::1 cools via its /64 sibling"
+        !n.ip_cooling(&ip("::1"), now),
+        "R4N-b fixed: ::1 is never cooling"
     );
+    n.cool_down(ip("::2"), id(3), now);
+    n.cool_down(ip("::198.51.100.7"), id(4), now);
+    assert!(!n.ip_cooling(&ip("::1"), now));
+    assert!(!n.ip_cooling(&ip("::ffff:127.0.0.1"), now));
 }
 
-/// Finding R4N-c (LOW, pre-existing design): bans key the exact IPv6 address while
+/// FIXED (node-ops-r5, R4N-c): bans and cool-downs share `ip_key` (/64 for IPv6). Was: bans key the exact IPv6 address while
 /// cool-downs key the /64. A banned IPv6 host reconnects from the next address in its
 /// /64 (and a fresh node id is free), so a ban is a speed bump for IPv6 peers; the
 /// cool-down / netgroup caps remain the real bound. Flip if bans move to /64.
@@ -240,11 +244,13 @@ fn finding_ipv6_bans_are_exact_while_cooldowns_are_per_64() {
     );
     assert!(n.bans.ip_banned(&ip("2001:db8:1:2::1"), now));
     assert!(
-        !n.bans.ip_banned(&ip("2001:db8:1:2::2"), now),
-        "R4N-c: sibling not banned"
+        n.bans.ip_banned(&ip("2001:db8:1:2::2"), now),
+        "R4N-c fixed: the ban covers the /64"
     );
+    assert!(!n.bans.ip_banned(&ip("2001:db8:1:3::1"), now), "another /64 is free");
     n.cool_down(ip("2001:db8:1:2::1"), id(1), now);
     assert!(n.ip_cooling(&ip("2001:db8:1:2::2"), now));
+    assert!(!n.ip_cooling(&ip("2001:db8:1:3::1"), now));
 }
 
 // ---------------------------------------------------------------------------------------

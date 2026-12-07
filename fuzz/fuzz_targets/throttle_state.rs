@@ -1,8 +1,9 @@
 //! N1 throttle / cool-down state machine (bbc-node net.rs @ 8c1ab00, updated for
 //! node-ops-r3 @ 5ea783a: solicited replies cost no bytes (R1), the IP cool-down key is
 //! IPv4 exact / IPv6 /64 (R2), mirrored here by `key`; updated for node-ops-r4 @ 079c3a6:
-//! IPv4-mapped addresses are canonicalized before keying cool-downs and bans and in the
-//! loopback checks (R2-a / R5-a); which replies are byte-free comes from the real
+//! IPv4-mapped, IPv4-compatible and NAT64 forms are canonicalized, and IPv6 bans and
+//! cool-downs share `ip_key` (IPv4 exact / IPv6 /64) (R4N-a / R4N-c); `ip_cooling` is
+//! never true for loopback (R4N-b); which replies are byte-free comes from the real
 //! `net::bytes_are_free` (R1-a / R1-b); the 1/s outside-IBD `get_headers` gate with its
 //! deferred retry is mirrored by `Ask` / `Tick`).
 //!
@@ -19,7 +20,7 @@
 use arbitrary::Arbitrary;
 use bbc_node::net::{GETHEADERS_MIN, NetState, OVERRUN_COOLDOWN, TICK, bytes_are_free};
 use bbc_p2p::codec::{InvKind, Message};
-use bbc_p2p::policy::TokenBucket;
+use bbc_p2p::policy::{TokenBucket, canonical_ip, ip_key};
 use bbc_types::Hash32;
 use libfuzzer_sys::fuzz_target;
 use std::net::IpAddr;
@@ -63,16 +64,9 @@ struct In {
     ops: Vec<Op>,
 }
 
-/// Mirror of `NetState::cool_key` (R2 + R2-a): canonicalize, then IPv4 exact, IPv6 by /64.
+/// Same host key as production (`bbc_p2p::policy::ip_key`).
 fn key(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(v) => {
-            let mut o = v.octets();
-            o[8..].fill(0);
-            IpAddr::V6(o.into())
-        }
-        v4 => v4,
-    }
+    ip_key(ip)
 }
 
 const MAX_BLOCK: f64 = bbc_types::block::MAX_BLOCK_BYTES as f64;
@@ -120,10 +114,21 @@ fuzz_target!(|inp: In| {
                 };
                 net.bans.ban(ip, None, now, Duration::from_secs(60));
                 assert!(net.bans.ip_banned(&ip, now));
-                let c = ip.to_canonical();
+                let c = canonical_ip(ip);
                 assert!(net.bans.ip_banned(&c, now));
                 if let IpAddr::V4(v) = c {
                     assert!(net.bans.ip_banned(&IpAddr::V6(v.to_ipv6_mapped()), now));
+                }
+                // IPv6 bans cover every address that shares the /64 key (R4N-c).
+                // Some addresses in the same raw /64 canonicalize to IPv4 (compat /
+                // NAT64), so only assert when `ip_key` still matches.
+                if let IpAddr::V6(v) = c {
+                    let mut sib = v.octets();
+                    sib[15] ^= 0xff;
+                    let sib = IpAddr::V6(sib.into());
+                    if ip_key(sib) == ip_key(ip) {
+                        assert!(net.bans.ip_banned(&sib, now));
+                    }
                 }
             }
             Op::Free {
@@ -214,12 +219,9 @@ fuzz_target!(|inp: In| {
                 let nid = bbc_p2p::handshake::NodeIdentity::from_seed(&[*id; 32]).id();
                 net.cool_down(ip, nid, now);
                 assert!(net.id_cooling(&nid, now));
-                if ip.to_canonical().is_loopback() {
-                    // never IP-cooled by itself (a sibling cooled earlier can share the key only
-                    // for IPv6, and ::1 is alone in its /64 key)
-                    assert!(
-                        !net.ip_cooling(&ip, now) || matches!(ip.to_canonical(), IpAddr::V6(_))
-                    );
+                if canonical_ip(ip).is_loopback() {
+                    // never IP-cooled, even if a sibling in the same /64 was cooled (R4N-b)
+                    assert!(!net.ip_cooling(&ip, now));
                 } else {
                     assert!(net.ip_cooling(&ip, now));
                     // a native IPv4 address is never matched by an IPv6 key or another IPv4

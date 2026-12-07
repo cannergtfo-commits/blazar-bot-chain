@@ -181,7 +181,9 @@ async fn finding_inv_spam_buys_unmetered_headers_bytes() {
     assert!(asks <= 5, "GetHeaders is rate-limited per peer: {asks} for {rounds} Invs");
     let s = a.net.lock().unwrap();
     assert_eq!((s.bans_issued, s.overrun_disconnects), (0, 0));
+    assert_eq!(s.peers.len(), 1, "never throttled or dropped");
     drop(s);
+    assert_eq!(peer_score(&a), 0, "no score");
     a.shutdown();
 }
 
