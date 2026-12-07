@@ -520,11 +520,24 @@ impl Api {
                 if let Some(tx) = tx {
                     let _slot = self.sim_slot()?;
                     let sim = b.simulate(&tx);
-                    // Review W3R3-c: a refused / invalid dry run has no deposit figure;
-                    // say so instead of reporting a misleading "0".
+                    // Review W3R3-c / W3R4-b: a refused/invalid dry run carries
+                    // `storage_deposit_error` and no figure. A successful run
+                    // reports `storage_deposit_needed` (including `"0"` when
+                    // nothing is locked). A run that starts and then fails
+                    // copies `status`; the figure is reported only when it is
+                    // non-zero (e.g. `storage_deposit_limit` still tells the
+                    // wallet what to sign). A `"0"` on a failed run is
+                    // runtime's `unwrap_or(0)` and must not be trusted.
+                    est.status = sim.status.clone();
                     match sim.error {
                         Some(e) => est.storage_deposit_error = Some(e),
-                        None => est.storage_deposit_needed = Some(sim.storage_deposit_needed),
+                        None if sim.ok && sim.status.as_deref() == Some("success") => {
+                            est.storage_deposit_needed = Some(sim.storage_deposit_needed);
+                        }
+                        None if sim.storage_deposit_needed != "0" => {
+                            est.storage_deposit_needed = Some(sim.storage_deposit_needed);
+                        }
+                        None => {}
                     }
                 }
                 to_json(&est)
