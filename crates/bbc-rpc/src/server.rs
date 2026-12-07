@@ -227,7 +227,10 @@ impl AppState {
                 (Some(t), Some(h)) => ct_eq(t, h.as_bytes()),
                 _ => false,
             };
-        Caller { admin }
+        Caller {
+            admin,
+            loopback: self.loopback_listener && peer.ip().is_loopback(),
+        }
     }
 }
 

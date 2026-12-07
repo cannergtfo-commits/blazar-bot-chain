@@ -165,7 +165,14 @@ fn every_write_method_is_off_by_default_on_every_path() {
     for m in &writes {
         for admin in [false, true] {
             let e = api
-                .call(m.name, &json!({}), Caller { admin })
+                .call(
+                    m.name,
+                    &json!({}),
+                    Caller {
+                        admin,
+                        loopback: true,
+                    },
+                )
                 .expect_err(m.name);
             assert_eq!(e.code, errors::WRITES_DISABLED, "{} admin={admin}", m.name);
         }

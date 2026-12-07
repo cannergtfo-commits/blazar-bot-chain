@@ -196,6 +196,9 @@ pub struct Simulation {
     pub fees: crate::fees::TxFees,
     /// Height simulated at.
     pub height: u64,
+    /// Storage deposit (decimal base units) the tx would lock with an unlimited
+    /// `max_storage_deposit`: sign at least this much (T3). `"0"` when invalid.
+    pub storage_deposit_needed: String,
     /// Typed error when `ok == false`.
     pub error: Option<Rejection>,
     /// Account changes.
@@ -215,17 +218,166 @@ pub struct CallResult {
     pub error: Option<String>,
 }
 
-/// Mining template.
+/// getwork wire version served by this crate (docs/MINING-RPC.md v2).
+pub const WORK_VERSION: u32 = 2;
+
+/// Header fields that feed the PoW pre-image (everything but `nonce` / `mix_hash`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkHeader {
+    /// Header version.
+    pub version: u32,
+    /// Chain id (equals [`Work::chain_id`]).
+    pub chain_id: u32,
+    /// Height.
+    pub height: u64,
+    /// Parent id (hex).
+    pub prev_id: String,
+    /// Unix seconds.
+    pub timestamp: u64,
+    /// Body commitment (hex): `merkle_root([coinbase_id, wtxid...])`.
+    pub tx_root: String,
+    /// Post-state root (hex).
+    pub state_root: String,
+    /// Receipts root (hex).
+    pub receipts_root: String,
+    /// Target (hex, big-endian 32 bytes).
+    pub target: String,
+    /// Base fee per gas (decimal string).
+    pub base_fee: String,
+    /// Gas used.
+    pub gas_used: u64,
+    /// Gas limit.
+    pub gas_limit: u64,
+}
+
+/// One coinbase payout in a template.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkOutput {
+    /// Recipient (bech32m).
+    pub address: String,
+    /// Amount (decimal base units).
+    pub amount: String,
+}
+
+/// Coinbase of a template.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkCoinbase {
+    /// Outputs (all pay the requested payout address).
+    pub outputs: Vec<WorkOutput>,
+}
+
+/// Mining template (getwork v2, docs/MINING-RPC.md). Every field is mandatory: a miner
+/// checks network, chain id, genesis, algorithm, that the pre-image matches `header`, and
+/// that the coinbase (paying only its address) is leaf 0 of `header.tx_root`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Work {
+    /// [`WORK_VERSION`].
+    pub version: u32,
+    /// `mainnet` / `testnet` / `regtest`.
+    pub network: String,
+    /// Chain id.
+    pub chain_id: u32,
+    /// Genesis block id (hex).
+    pub genesis_hash: String,
+    /// `progpow-0.9.4-bbc` or `dev-sha3`.
+    pub algo: String,
+    /// `height / epoch_length`.
+    pub epoch: u64,
     /// Template id (hex).
     pub template: String,
-    /// PoW pre-image hash (hex).
+    /// PoW pre-image hash (hex) = `BlockHeader::pow_preimage_hash()` of `header`.
     pub pow_preimage: String,
     /// Height.
     pub height: u64,
     /// Target (hex, big-endian 32 bytes).
     pub target: String,
+    /// Header fields.
+    pub header: WorkHeader,
+    /// Coinbase outputs.
+    pub coinbase: WorkCoinbase,
+    /// Merkle branch from the coinbase leaf to `header.tx_root`.
+    pub coinbase_branch: Vec<String>,
+    /// Number of `tx_root` leaves (coinbase included).
+    pub tx_count: u64,
+}
+
+/// Name of the network as served by the API.
+pub fn network_name(n: bbc_types::Network) -> &'static str {
+    match n {
+        bbc_types::Network::Mainnet => "mainnet",
+        bbc_types::Network::Testnet => "testnet",
+        bbc_types::Network::Regtest => "regtest",
+    }
+}
+
+/// getwork `algo` string for `params`.
+pub fn algo_name(params: &ChainParams) -> &'static str {
+    match params.pow {
+        bbc_types::params::PowKind::ProgPow094 => "progpow-0.9.4-bbc",
+        bbc_types::params::PowKind::DevSha3 => "dev-sha3",
+    }
+}
+
+impl Work {
+    /// Build a v2 template from a header (nonce/mix ignored), its coinbase outputs and the
+    /// full `tx_root` leaf list (`leaves[0]` must be the coinbase id). Shared by the node
+    /// and the mock so both serve exactly the checked format.
+    pub fn build(
+        params: &ChainParams,
+        genesis: &Hash32,
+        template: &Hash32,
+        header: &bbc_types::BlockHeader,
+        outputs: &[(Address, u128)],
+        leaves: &[Hash32],
+    ) -> Work {
+        let mut h = header.clone();
+        h.nonce = 0;
+        h.mix_hash = Hash32::ZERO;
+        let target = hex::encode(h.target.to_be_bytes::<32>());
+        Work {
+            version: WORK_VERSION,
+            network: network_name(params.network).to_string(),
+            chain_id: params.chain_id,
+            genesis_hash: genesis.to_hex(),
+            algo: algo_name(params).to_string(),
+            epoch: h
+                .height
+                .checked_div(params.progpow.epoch_length)
+                .unwrap_or(0),
+            template: template.to_hex(),
+            pow_preimage: h.pow_preimage_hash().to_hex(),
+            height: h.height,
+            target: target.clone(),
+            header: WorkHeader {
+                version: h.version,
+                chain_id: h.chain_id,
+                height: h.height,
+                prev_id: h.prev_id.to_hex(),
+                timestamp: h.timestamp,
+                tx_root: h.tx_root.to_hex(),
+                state_root: h.state_root.to_hex(),
+                receipts_root: h.receipts_root.to_hex(),
+                target,
+                base_fee: h.base_fee.to_string(),
+                gas_used: h.gas_used,
+                gas_limit: h.gas_limit,
+            },
+            coinbase: WorkCoinbase {
+                outputs: outputs
+                    .iter()
+                    .map(|(a, v)| WorkOutput {
+                        address: a.encode(params.network),
+                        amount: v.to_string(),
+                    })
+                    .collect(),
+            },
+            coinbase_branch: bbc_crypto::hash::merkle_branch_first(leaves)
+                .iter()
+                .map(Hash32::to_hex)
+                .collect(),
+            tx_count: u64::try_from(leaves.len()).unwrap_or(u64::MAX),
+        }
+    }
 }
 
 /// `bbc_submitWork` outcome.

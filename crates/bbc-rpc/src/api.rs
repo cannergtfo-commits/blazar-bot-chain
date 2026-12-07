@@ -115,7 +115,14 @@ impl Drop for Slot<'_> {
 pub struct Caller {
     /// Admin methods allowed (loopback listener + loopback peer + valid token).
     pub admin: bool,
+    /// Loopback listener and loopback peer (or a local transport such as MCP stdio).
+    /// Mining methods (`bbc_getWork`, `bbc_submitWork`) require it: plain-HTTP work could
+    /// be rewritten on the path (docs/MINING-RPC.md).
+    pub loopback: bool,
 }
+
+/// Methods only served to [`Caller::loopback`] callers.
+pub const LOOPBACK_ONLY: &[&str] = &["bbc_getWork", "bbc_submitWork"];
 
 /// The dispatcher.
 #[derive(Clone)]
@@ -310,6 +317,10 @@ impl Api {
             }
             _ => {}
         }
+        if LOOPBACK_ONLY.contains(&m.name) && !caller.loopback {
+            // Same answer as an unknown method: remote callers learn nothing.
+            return Err(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"));
+        }
         let p = Params::parse(m, params)?;
         let b = &self.backend;
         match m.name {
@@ -382,7 +393,17 @@ impl Api {
                     Some((_, v)) => Some(parse_u64("gas_limit", v)?),
                     None => None,
                 };
-                to_json(&fees::estimate(&b.params(), &b.head(), gas))
+                let tx = match p.get("tx") {
+                    Some(_) => Some(self.tx(&p)?),
+                    None => None,
+                };
+                let gas = gas.or(tx.as_ref().map(|t| t.body.gas_limit));
+                let mut est = fees::estimate(&b.params(), &b.head(), gas);
+                if let Some(tx) = tx {
+                    let _slot = self.sim_slot()?;
+                    est.storage_deposit_needed = Some(b.simulate(&tx).storage_deposit_needed);
+                }
+                to_json(&est)
             }
             "bbc_simulate" => {
                 let tx = self.tx(&p)?;
@@ -422,10 +443,37 @@ impl Api {
                 let id = b.submit(&tx).map_err(backend_err)?;
                 Ok(json!({ "txid": id.to_hex() }))
             }
-            "bbc_getWork" => to_json(
-                &b.work(&self.req_address(&p, "address")?)
-                    .map_err(backend_err)?,
-            ),
+            "bbc_getWork" => {
+                let info = b.chain_info();
+                if let Some((_, v)) = p.get("network")
+                    && v.as_str() != Some(info.network.as_str())
+                {
+                    return Err(RpcError::param(
+                        "network",
+                        "differs from the node's network",
+                    ));
+                }
+                if let Some((_, v)) = p.get("chain_id")
+                    && parse_u64("chain_id", v)? != u64::from(info.chain_id)
+                {
+                    return Err(RpcError::param(
+                        "chain_id",
+                        "differs from the node's chain id",
+                    ));
+                }
+                if let Some((_, v)) = p.get("genesis_hash")
+                    && parse_hash("genesis_hash", v)?.to_hex() != info.genesis_id
+                {
+                    return Err(RpcError::param(
+                        "genesis_hash",
+                        "differs from the node's genesis",
+                    ));
+                }
+                to_json(
+                    &b.work(&self.req_address(&p, "address")?)
+                        .map_err(backend_err)?,
+                )
+            }
             "bbc_submitWork" => {
                 let (_, t) = p
                     .get("template")
