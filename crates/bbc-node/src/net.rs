@@ -7,7 +7,8 @@
 
 use crate::chain::HeaderReject;
 use crate::config::NodeConfig;
-use crate::node::{Event, HeaderOutcome, Node, lock, unix_now};
+use crate::node::{Event, HeaderOutcome, Node, PresyncOutcome, lock, unix_now};
+use crate::presync::Phase;
 use bbc_p2p::addrman::{AddrMan, AddrManLimits};
 use bbc_p2p::codec::{
     InvKind, MAX_BLOCKS_PER_REQUEST, MAX_HEADERS_PER_MSG, MAX_INV_PER_MSG, Message, PeerAddr,
@@ -18,7 +19,7 @@ use bbc_p2p::policy::{
     select_inbound_eviction,
 };
 use bbc_p2p::transport::{self, Established, FramedRecv, FramedSend, SERVER_NAME};
-use bbc_types::Hash32;
+use bbc_types::{BlockHeader, Hash32};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -432,19 +433,12 @@ async fn run_connection(
     };
     let writer = tokio::spawn(writer_task(fsend, rx));
     let relay = tokio::spawn(relay_task(node.clone(), key, tx.clone()));
-    // Start sync: ask for headers after our locator; outbound also asks for addresses.
-    let locator = lock(&node.chain).index().locator();
-    send(
-        &tx,
-        Message::GetHeaders {
-            locator,
-            max: u32::try_from(MAX_HEADERS_PER_MSG).unwrap_or(u32::MAX),
-        },
-    );
+    // Outbound also asks for addresses; header sync starts below (IBD-aware).
     if role == Role::Dialer {
         send(&tx, Message::GetAddr);
     }
-    let mut peer = PeerLoop::new(&node, key, addr, tx);
+    let mut peer = PeerLoop::new(&node, key, addr, tx, node_id, role == Role::Dialer);
+    peer.start_sync();
     let mut stop = node.shutdown_signal();
     tokio::select! {
         _ = peer.run(frecv) => {}
@@ -458,6 +452,8 @@ async fn run_connection(
     n.peers.remove(&key);
     n.blocks_in_flight.retain(|_, (p, _)| *p != key);
     n.txs_in_flight.retain(|_, (p, _)| *p != key);
+    drop(n);
+    node.release_sync_peer(key, None);
 }
 
 async fn writer_task(mut s: FramedSend, mut rx: mpsc::Receiver<Message>) {
@@ -507,12 +503,23 @@ struct PeerLoop {
     /// Bodies this peer was asked for recently (bounded). A body that arrives after its
     /// request timed out and moved elsewhere is still solicited, so it is not scored.
     asked_blocks: VecDeque<Hash32>,
+    node_id: NodeId,
+    /// We dialled this peer (preferred for the IBD sync slot: an attacker cannot get it
+    /// just by connecting to us while we have outbound peers).
+    outbound: bool,
     got_addr: bool,
     last_getheaders: Instant,
 }
 
 impl PeerLoop {
-    fn new(node: &Arc<Node>, key: u64, addr: SocketAddr, tx: mpsc::Sender<Message>) -> Self {
+    fn new(
+        node: &Arc<Node>,
+        key: u64,
+        addr: SocketAddr,
+        tx: mpsc::Sender<Message>,
+        node_id: NodeId,
+        outbound: bool,
+    ) -> Self {
         let l = &node.cfg.limits;
         let now = Instant::now();
         PeerLoop {
@@ -527,6 +534,8 @@ impl PeerLoop {
             known_txs: VecDeque::new(),
             known_set: HashSet::new(),
             asked_blocks: VecDeque::new(),
+            node_id,
+            outbound,
             got_addr: false,
             last_getheaders: now,
         }
@@ -553,9 +562,55 @@ impl PeerLoop {
         }
     }
 
+    /// Start header sync: outside IBD ask every peer; in IBD only the sync-slot holder.
+    fn start_sync(&mut self) {
+        if self.node.in_ibd() {
+            self.maybe_claim();
+        } else {
+            self.get_headers();
+        }
+    }
+
+    /// In IBD, try to take the sync slot and start presync. Outbound peers are chosen;
+    /// an inbound peer only while we have no outbound peer at all (else a node that only
+    /// receives connections could never sync). A bad holder costs at most a stall timeout
+    /// or one exhausted chain, then it is skipped.
+    fn maybe_claim(&mut self) {
+        if !self.outbound {
+            let outbound_ids: Vec<NodeId> = lock(&self.node.net)
+                .peers
+                .values()
+                .filter(|p| !p.inbound)
+                .map(|p| p.node_id)
+                .collect();
+            if outbound_ids.iter().any(|id| !self.node.presync_skipped(id)) {
+                return;
+            }
+        }
+        let had = self.node.sync_peer().is_some_and(|(p, _)| p == self.key);
+        if self.node.claim_sync_peer(self.key, &self.node_id) && !had {
+            self.get_headers();
+        }
+    }
+
     fn get_headers(&mut self) {
         self.last_getheaders = Instant::now();
-        let locator = lock(&self.node.chain).index().locator();
+        let locator = if self.node.in_ibd() {
+            match self.node.sync_peer() {
+                Some((p, Phase::Presync)) if p == self.key => {
+                    match self.node.presync_locator(self.key) {
+                        Some(l) => l,
+                        None => return,
+                    }
+                }
+                Some((p, Phase::Redownload)) if p == self.key => {
+                    lock(&self.node.chain).index().locator()
+                }
+                _ => return, // not our turn: one IBD peer at a time
+            }
+        } else {
+            lock(&self.node.chain).index().locator()
+        };
         send(
             &self.tx,
             Message::GetHeaders {
@@ -621,9 +676,130 @@ impl PeerLoop {
             .txs_in_flight
             .retain(|_, (_, t)| now.duration_since(*t) < tx_ttl);
         self.request_blocks();
+        if self.node.in_ibd() {
+            self.maybe_claim();
+        } else if self.node.sync_peer().is_some() {
+            // IBD is over: free the slot (claim clears it when not in IBD).
+            self.node.claim_sync_peer(self.key, &self.node_id);
+        }
         if now.duration_since(self.last_getheaders) > Duration::from_secs(10) {
             self.get_headers();
         }
+    }
+
+    /// IBD: headers from the sync peer. `false` closes the connection.
+    async fn ibd_headers(&mut self, hs: Vec<BlockHeader>) -> bool {
+        let node = self.node.clone();
+        let full = hs.len() >= MAX_HEADERS_PER_MSG;
+        match node.sync_peer() {
+            Some((p, Phase::Presync)) if p == self.key => {}
+            Some((p, Phase::Redownload)) if p == self.key => {
+                // Redownload: the normal (storing) path, pinned to the presync commitments.
+                if hs.iter().any(|h| !node.redownload_ok(self.key, h)) {
+                    node.release_sync_peer(self.key, None);
+                    self.bad(Violation::InvalidBlock);
+                    return false;
+                }
+                return self.store_headers(hs).await;
+            }
+            _ => return true, // one IBD peer at a time: others are ignored, not scored
+        }
+        let mut prev: Option<Hash32> = None;
+        let mut progressed = false;
+        for (i, h) in hs.into_iter().enumerate() {
+            if let Some(p) = prev
+                && h.prev_id != p
+            {
+                self.bad(Violation::NonConnecting);
+                node.release_sync_peer(self.key, None);
+                return true;
+            }
+            prev = Some(h.id());
+            match node.presync_header(self.key, h).await {
+                PresyncOutcome::Continue => progressed = true,
+                PresyncOutcome::Reached => {
+                    // Proven: download the same chain again, this time storing it.
+                    self.useful();
+                    self.get_headers();
+                    return true;
+                }
+                PresyncOutcome::PowInvalid => {
+                    node.release_sync_peer(self.key, None);
+                    self.bad(Violation::InvalidPow);
+                    return false;
+                }
+                PresyncOutcome::Rejected(r) if r.provable() => {
+                    node.release_sync_peer(self.key, None);
+                    self.bad(Violation::InvalidBlock);
+                    return false;
+                }
+                PresyncOutcome::NonConnecting => {
+                    if i > 0 {
+                        self.bad(Violation::NonConnecting);
+                    }
+                    node.release_sync_peer(self.key, None);
+                    return true;
+                }
+                PresyncOutcome::Rejected(_) | PresyncOutcome::Busy => return true,
+                PresyncOutcome::NotSyncPeer => return true,
+            }
+        }
+        if progressed {
+            self.useful();
+        }
+        if full {
+            self.get_headers();
+            return true;
+        }
+        // The peer's chain ended below min_chain_work: useless for IBD (maybe just behind,
+        // so not banned). Free the slot, skip this peer for a while, and disconnect.
+        node.release_sync_peer(self.key, Some(self.node_id));
+        false
+    }
+
+    /// Normal header path: store headers (after PoW), score provable misbehaviour.
+    async fn store_headers(&mut self, hs: Vec<BlockHeader>) -> bool {
+        let node = self.node.clone();
+        let full = hs.len() >= MAX_HEADERS_PER_MSG;
+        let mut prev: Option<Hash32> = None;
+        let mut new = false;
+        for (i, h) in hs.into_iter().enumerate() {
+            if let Some(p) = prev
+                && h.prev_id != p
+            {
+                self.bad(Violation::NonConnecting);
+                break;
+            }
+            prev = Some(h.id());
+            match node.process_header(self.key, h).await {
+                HeaderOutcome::Known => {}
+                HeaderOutcome::Added(_) => new = true,
+                HeaderOutcome::PowInvalid => {
+                    self.bad(Violation::InvalidPow);
+                    return false;
+                }
+                HeaderOutcome::Rejected(HeaderReject::UnknownParent) => {
+                    if i > 0 {
+                        self.bad(Violation::NonConnecting);
+                    }
+                    self.get_headers();
+                    break;
+                }
+                HeaderOutcome::Rejected(r) if r.provable() => {
+                    self.bad(Violation::InvalidBlock);
+                    return false;
+                }
+                HeaderOutcome::Rejected(_) | HeaderOutcome::Busy => break,
+            }
+        }
+        if new {
+            self.useful();
+        }
+        if full {
+            self.get_headers();
+        }
+        self.request_blocks();
+        true
     }
 
     async fn run(&mut self, mut recv: FramedRecv) {
@@ -674,45 +850,10 @@ impl PeerLoop {
                 send(&self.tx, Message::Headers(hs));
             }
             Message::Headers(hs) => {
-                let full = hs.len() >= MAX_HEADERS_PER_MSG;
-                let mut prev: Option<Hash32> = None;
-                let mut new = false;
-                for (i, h) in hs.into_iter().enumerate() {
-                    if let Some(p) = prev
-                        && h.prev_id != p
-                    {
-                        self.bad(Violation::NonConnecting);
-                        break;
-                    }
-                    prev = Some(h.id());
-                    match node.process_header(self.key, h).await {
-                        HeaderOutcome::Known => {}
-                        HeaderOutcome::Added(_) => new = true,
-                        HeaderOutcome::PowInvalid => {
-                            self.bad(Violation::InvalidPow);
-                            return false;
-                        }
-                        HeaderOutcome::Rejected(HeaderReject::UnknownParent) => {
-                            if i > 0 {
-                                self.bad(Violation::NonConnecting);
-                            }
-                            self.get_headers();
-                            break;
-                        }
-                        HeaderOutcome::Rejected(r) if r.provable() => {
-                            self.bad(Violation::InvalidBlock);
-                            return false;
-                        }
-                        HeaderOutcome::Rejected(_) | HeaderOutcome::Busy => break,
-                    }
+                if node.in_ibd() {
+                    return self.ibd_headers(hs).await;
                 }
-                if new {
-                    self.useful();
-                }
-                if full {
-                    self.get_headers();
-                }
-                self.request_blocks();
+                return self.store_headers(hs).await;
             }
             Message::Inv { kind, ids } => match kind {
                 InvKind::Block => {

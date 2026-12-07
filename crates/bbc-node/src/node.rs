@@ -4,11 +4,12 @@ use crate::chain::{Activation, AdmitError, BlockReject, ChainManager, HeaderPlan
 use crate::config::NodeConfig;
 use crate::net::NetState;
 use crate::powgate::{HeaderVerifier, PowGate, VerifyError, oracle_for};
+use crate::presync::{Accepted, Phase, Presync};
 use crate::store::{ChainStore, FileStore, MemStore};
 use bbc_consensus::chain::InsertOutcome;
 use bbc_crypto::hash::{tagged_hash, tags};
 use bbc_p2p::codec::{Hello, PROTOCOL_VERSION, network_byte};
-use bbc_p2p::handshake::NodeIdentity;
+use bbc_p2p::handshake::{NodeId, NodeIdentity};
 use bbc_pow::PowAlgorithm;
 use bbc_types::{Address, Block, BlockHeader, Hash32, SignedTx};
 use std::collections::VecDeque;
@@ -78,7 +79,33 @@ pub struct Node {
     templates: Mutex<VecDeque<(Hash32, Block)>>,
     hello_nonce: u64,
     shutdown: tokio::sync::watch::Sender<bool>,
+    /// The IBD sync slot (lock order: `presync` before `chain`; never with `net`).
+    presync: Mutex<Option<Presync>>,
+    /// Peers whose chain ended below `min_chain_work` recently (not re-chosen for a while).
+    presync_skip: Mutex<VecDeque<(NodeId, std::time::Instant)>>,
 }
+
+/// Outcome of one header offered to the IBD presync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresyncOutcome {
+    /// This peer does not hold the presync slot (or it is in redownload): not handled.
+    NotSyncPeer,
+    /// Validated, not stored; keep going.
+    Continue,
+    /// The presynced chain has `min_chain_work`: redownload it now.
+    Reached,
+    /// Does not connect to the presynced chain (or to anything we store).
+    NonConnecting,
+    /// Refused before PoW (`provable()` says whether to score).
+    Rejected(HeaderReject),
+    /// PoW invalid (ban).
+    PowInvalid,
+    /// Verifier queue full.
+    Busy,
+}
+
+/// How long a peer whose chain ended below `min_chain_work` is not chosen again.
+pub const PRESYNC_SKIP: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Startup errors.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -108,6 +135,9 @@ impl Node {
         cfg.validate()
             .map_err(|e| NodeError::Config(e.to_string()))?;
         let params = cfg.params().map_err(|e| NodeError::Config(e.to_string()))?;
+        let min_work = cfg
+            .min_chain_work()
+            .map_err(|e| NodeError::Config(e.to_string()))?;
         let pow: Arc<dyn PowAlgorithm> = Arc::from(
             bbc_pow::verifier_for(&params).map_err(|e| NodeError::Config(e.to_string()))?,
         );
@@ -167,10 +197,13 @@ impl Node {
             templates: Mutex::new(VecDeque::new()),
             hello_nonce: random_u64(),
             shutdown: tokio::sync::watch::channel(false).0,
+            presync: Mutex::new(None),
+            presync_skip: Mutex::new(VecDeque::new()),
             cfg,
         });
         {
             let mut c = lock(&node.chain);
+            c.set_min_chain_work(min_work);
             c.recover(&node.gate, unix_now());
         }
         Ok(node)
@@ -190,6 +223,160 @@ impl Node {
     /// `true` once `shutdown` was called.
     pub fn is_shut_down(&self) -> bool {
         *self.shutdown.borrow()
+    }
+
+    // ------------------------------------------------------------------ IBD presync
+
+    /// Initial block download (best header work below `min_chain_work`).
+    pub fn in_ibd(&self) -> bool {
+        lock(&self.chain).in_ibd()
+    }
+
+    /// Current sync slot holder and phase.
+    pub fn sync_peer(&self) -> Option<(u64, Phase)> {
+        lock(&self.presync).as_ref().map(|p| (p.peer, p.phase))
+    }
+
+    /// Claim the IBD sync slot for `peer` (node id `id`) if we are in IBD and the slot is
+    /// free or its holder stalled. Clears the slot once IBD is over.
+    pub fn claim_sync_peer(&self, peer: u64, id: &NodeId) -> bool {
+        let now = std::time::Instant::now();
+        let mut ps = lock(&self.presync);
+        if !lock(&self.chain).in_ibd() {
+            *ps = None;
+            return false;
+        }
+        if let Some(p) = ps.as_ref() {
+            if p.peer == peer {
+                return true;
+            }
+            if !p.stalled(now) {
+                return false;
+            }
+        }
+        {
+            let mut skip = lock(&self.presync_skip);
+            skip.retain(|(_, t)| now.duration_since(*t) < PRESYNC_SKIP);
+            if skip.iter().any(|(n, _)| n == id) {
+                return false;
+            }
+        }
+        let mtp = lock(&self.chain).params().mtp_window;
+        *ps = Some(Presync::new(peer, mtp, now));
+        true
+    }
+
+    /// Whether `id` recently failed to show `min_chain_work` (skipped for the slot).
+    pub fn presync_skipped(&self, id: &NodeId) -> bool {
+        let now = std::time::Instant::now();
+        lock(&self.presync_skip)
+            .iter()
+            .any(|(n, t)| n == id && now.duration_since(*t) < PRESYNC_SKIP)
+    }
+
+    /// Give up the slot held by `peer` (disconnect, stall, or exhausted chain). With
+    /// `skip`, the peer is not chosen again for [`PRESYNC_SKIP`].
+    pub fn release_sync_peer(&self, peer: u64, skip: Option<NodeId>) {
+        let mut ps = lock(&self.presync);
+        if ps.as_ref().is_some_and(|p| p.peer == peer) {
+            *ps = None;
+        }
+        drop(ps);
+        if let Some(id) = skip {
+            let mut s = lock(&self.presync_skip);
+            if s.len() >= 64 {
+                s.pop_front();
+            }
+            s.push_back((id, std::time::Instant::now()));
+        }
+    }
+
+    /// Locator for the sync peer in presync phase: the presync tip first, then ours.
+    pub fn presync_locator(&self, peer: u64) -> Option<Vec<Hash32>> {
+        let tip = {
+            let ps = lock(&self.presync);
+            let p = ps
+                .as_ref()
+                .filter(|p| p.peer == peer && p.phase == Phase::Presync)?;
+            p.tip()
+        };
+        let mut loc = lock(&self.chain).index().locator();
+        if let Some((_, id)) = tip {
+            loc.insert(0, id);
+            loc.truncate(bbc_p2p::codec::MAX_LOCATOR);
+        }
+        Some(loc)
+    }
+
+    /// Redownload rule for the sync peer: `false` if `h` contradicts a commitment.
+    pub fn redownload_ok(&self, peer: u64, h: &BlockHeader) -> bool {
+        let mut ps = lock(&self.presync);
+        match ps.as_mut() {
+            Some(p) if p.peer == peer && p.phase == Phase::Redownload => {
+                let ok = p.redownload_ok(h);
+                if ok {
+                    p.progressed(std::time::Instant::now());
+                }
+                ok
+            }
+            _ => true,
+        }
+    }
+
+    /// Offer one header from `peer` to the presync (validated, never stored).
+    pub async fn presync_header(&self, peer: u64, h: BlockHeader) -> PresyncOutcome {
+        let now = unix_now();
+        // 1. Context (and lazily the start point), then all cheap checks.
+        let (parent, recent) = {
+            let mut ps = lock(&self.presync);
+            let Some(p) = ps
+                .as_mut()
+                .filter(|p| p.peer == peer && p.phase == Phase::Presync)
+            else {
+                return PresyncOutcome::NotSyncPeer;
+            };
+            if !p.connects(&h.prev_id) {
+                // (Re)start from a header we store; anything else does not connect.
+                match lock(&self.chain).presync_seed(&h.prev_id) {
+                    Some((ph, recent, w)) => p.begin(ph, recent, w),
+                    None => return PresyncOutcome::NonConnecting,
+                }
+            }
+            let Some(ctx) = p.context() else {
+                return PresyncOutcome::NonConnecting;
+            };
+            ctx
+        };
+        if let Err(r) =
+            lock(&self.chain).presync_precheck(&parent, &recent, &h, now, &self.gate, peer)
+        {
+            return PresyncOutcome::Rejected(r);
+        }
+        // 2. Full PoW off-lock on the bounded pool.
+        match self.verifier.verify(h.clone()).await {
+            Ok(()) => {}
+            Err(VerifyError::Invalid(_)) => return PresyncOutcome::PowInvalid,
+            Err(VerifyError::Busy) => return PresyncOutcome::Busy,
+        }
+        // 3. Record (the slot may have moved while unlocked).
+        let header_work = bbc_consensus::difficulty::work_from_target(h.target);
+        let min = {
+            // Read under the chain lock only; never nest chain -> presync.
+            let c = lock(&self.chain);
+            c.min_chain_work()
+        };
+        let mut ps = lock(&self.presync);
+        let Some(p) = ps
+            .as_mut()
+            .filter(|p| p.peer == peer && p.phase == Phase::Presync)
+        else {
+            return PresyncOutcome::NotSyncPeer;
+        };
+        match p.accept(h, header_work, min, std::time::Instant::now()) {
+            Some(Accepted::Continue) => PresyncOutcome::Continue,
+            Some(Accepted::Reached) => PresyncOutcome::Reached,
+            None => PresyncOutcome::NonConnecting,
+        }
     }
 
     /// Our hello for a handshake.

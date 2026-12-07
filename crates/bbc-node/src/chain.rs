@@ -164,6 +164,8 @@ pub struct ChainManager {
     limits: Limits,
     checkpoint: Option<(u64, Hash32)>,
     pow: Arc<dyn PowAlgorithm>,
+    /// Release-pinned minimum chain work; below it the node is in IBD (see `presync`).
+    min_chain_work: bbc_types::U256,
     /// Active chain ids by height (`active[0]` = genesis).
     active: Vec<Hash32>,
     state: MemoryState,
@@ -223,6 +225,7 @@ impl ChainManager {
             limits,
             checkpoint,
             pow,
+            min_chain_work: bbc_types::U256::ZERO,
             active: vec![genesis_id],
             snapshots: BTreeMap::new(),
             invalid: BTreeSet::new(),
@@ -283,6 +286,80 @@ impl ChainManager {
     pub fn header_tip_height(&self) -> u64 {
         self.index.best_tip().map(|t| t.height).unwrap_or(0)
     }
+    /// Set the release-pinned minimum chain work (0 = never in IBD; regtest default).
+    pub fn set_min_chain_work(&mut self, w: bbc_types::U256) {
+        self.min_chain_work = w;
+    }
+
+    /// The configured minimum chain work.
+    pub fn min_chain_work(&self) -> bbc_types::U256 {
+        self.min_chain_work
+    }
+
+    /// Cumulative work of the best header chain.
+    pub fn best_work(&self) -> bbc_types::U256 {
+        self.index
+            .best_tip()
+            .map(|t| t.cumulative_work)
+            .unwrap_or(bbc_types::U256::ZERO)
+    }
+
+    /// Initial block download: the best header chain has less than `min_chain_work`.
+    /// Headers from peers are then presynced (`crate::presync`) before being stored.
+    pub fn in_ibd(&self) -> bool {
+        self.best_work() < self.min_chain_work
+    }
+
+    /// Rolling-context seed for a presync starting after stored header `prev_id`:
+    /// (header, MTP window oldest first, cumulative work).
+    pub fn presync_seed(
+        &self,
+        prev_id: &Hash32,
+    ) -> Option<(BlockHeader, Vec<u64>, bbc_types::U256)> {
+        let h = self.index.header(prev_id)?.clone();
+        let recent = self.index.recent_times(prev_id)?;
+        let w = self.index.work_of(prev_id)?;
+        Some((h, recent, w))
+    }
+
+    /// Every check short of full PoW for a presync header against its rolling context
+    /// (nothing is stored). The PoW gate's window follows the presynced chain itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn presync_precheck(
+        &self,
+        parent: &BlockHeader,
+        recent: &[u64],
+        h: &BlockHeader,
+        now: u64,
+        gate: &PowGate,
+        peer: u64,
+    ) -> Result<Decision, HeaderReject> {
+        let id = h.id();
+        if self.invalid.contains(&id) || self.invalid.contains(&h.prev_id) {
+            return Err(HeaderReject::KnownInvalid);
+        }
+        if let Some((ch, cid)) = self.checkpoint
+            && h.height == ch
+            && id != cid
+        {
+            return Err(HeaderReject::Checkpoint);
+        }
+        bbc_consensus::validate::validate_header(
+            &self.params,
+            self.index.anchor(),
+            parent,
+            h,
+            recent,
+            now,
+            &DeferPow(self.pow.as_ref()),
+        )
+        .map_err(|e| HeaderReject::Invalid(e.to_string()))?;
+        match gate.decide(peer, h.height, parent.height, Instant::now()) {
+            Decision::Refuse(r) => Err(HeaderReject::Gate(r)),
+            d => Ok(d),
+        }
+    }
+
     /// Snapshots held (bounded).
     pub fn snapshot_count(&self) -> usize {
         self.snapshots.len()
@@ -315,20 +392,33 @@ impl ChainManager {
         {
             return Err(HeaderReject::Checkpoint);
         }
-        // Fork depth and checkpoint floor, before any PoW work.
+        // Fork depth and checkpoint floor, before any PoW work. During IBD the depth rule
+        // is off: headers are only stored after presync proved `min_chain_work`, and a
+        // long low-work chain must never make the honest chain look "too deep".
         let tip_h = self.header_tip_height();
         let depth = self.limits.max_reorg_depth;
-        let fp = self
-            .index
-            .fork_point(&h.prev_id, depth.saturating_add(1))
-            .ok_or(HeaderReject::TooDeep)?;
-        let fp_h = self
-            .index
-            .height_of(&fp)
-            .ok_or(HeaderReject::UnknownParent)?;
-        if tip_h.saturating_sub(fp_h) > depth {
-            return Err(HeaderReject::TooDeep);
-        }
+        let fp_h = if self.in_ibd() {
+            let fp = self
+                .index
+                .fork_point(&h.prev_id, u64::MAX)
+                .ok_or(HeaderReject::UnknownParent)?;
+            self.index
+                .height_of(&fp)
+                .ok_or(HeaderReject::UnknownParent)?
+        } else {
+            let fp = self
+                .index
+                .fork_point(&h.prev_id, depth.saturating_add(1))
+                .ok_or(HeaderReject::TooDeep)?;
+            let fp_h = self
+                .index
+                .height_of(&fp)
+                .ok_or(HeaderReject::UnknownParent)?;
+            if tip_h.saturating_sub(fp_h) > depth {
+                return Err(HeaderReject::TooDeep);
+            }
+            fp_h
+        };
         // Once the best chain has passed the checkpoint, no fork may start below it.
         if let Some((ch, _)) = self.checkpoint
             && tip_h >= ch

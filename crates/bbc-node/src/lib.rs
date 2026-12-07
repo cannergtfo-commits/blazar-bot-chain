@@ -27,6 +27,7 @@ pub mod config;
 pub mod net;
 pub mod node;
 pub mod powgate;
+pub mod presync;
 pub mod rpc;
 pub mod store;
 

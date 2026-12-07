@@ -123,6 +123,10 @@ pub struct NodeConfig {
     /// Optional checkpoint floor `(height, block id hex)`: no fork below it is accepted
     /// and a header at that height must have that id.
     pub checkpoint: Option<(u64, String)>,
+    /// Release-pinned minimum cumulative chain work (hex, big-endian, up to 64 digits,
+    /// optional `0x`). While the best header chain has less, the node is in IBD and
+    /// presyncs headers before storing them (see `presync`). Absent = 0 (regtest).
+    pub min_chain_work: Option<String>,
     /// Genesis timestamp (regtest/devnets; part of the genesis id).
     pub genesis_timestamp: u64,
     /// Regtest genesis allocations (bech32m address, decimal base units).
@@ -147,6 +151,7 @@ impl Default for NodeConfig {
             seeds: Vec::new(),
             listen: true,
             checkpoint: None,
+            min_chain_work: None,
             genesis_timestamp: 1_767_225_600, // 2026-01-01T00:00:00Z
             genesis_alloc: Vec::new(),
             node_key_seed: None,
@@ -195,9 +200,26 @@ impl NodeConfig {
         }
     }
 
+    /// Parsed [`Self::min_chain_work`] (0 when absent).
+    pub fn min_chain_work(&self) -> Result<bbc_types::U256, ConfigError> {
+        let Some(s) = &self.min_chain_work else {
+            return Ok(bbc_types::U256::ZERO);
+        };
+        let t = s.strip_prefix("0x").unwrap_or(s);
+        if t.is_empty() || t.len() > 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ConfigError::Range(
+                "min_chain_work (hex, at most 64 digits)",
+            ));
+        }
+        let padded = format!("{t:0>64}");
+        let bytes = hex::decode(padded).map_err(|_| ConfigError::Range("min_chain_work"))?;
+        Ok(bbc_types::U256::from_be_slice(&bytes))
+    }
+
     /// Reject out-of-range limits (no limit can be disabled by setting it to 0 or huge).
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.params()?;
+        self.min_chain_work()?;
         let l = &self.limits;
         range(l.max_outbound, 1, 64, "limits.max_outbound")?;
         range(l.max_inbound, 0, 1_000, "limits.max_inbound")?;
@@ -308,6 +330,26 @@ mod tests {
             NodeConfig::from_toml("[limits]\nmax_pending_handshakes = 0"),
             Err(ConfigError::Range(_))
         ));
+        assert!(matches!(
+            NodeConfig::from_toml("min_chain_work = \"0xzz\""),
+            Err(ConfigError::Range(_))
+        ));
+        assert!(matches!(
+            NodeConfig::from_toml(&format!("min_chain_work = \"{}\"", "f".repeat(65))),
+            Err(ConfigError::Range(_))
+        ));
+        assert_eq!(
+            NodeConfig::from_toml("min_chain_work = \"0x1_0\"").map(|_| ()),
+            Err(ConfigError::Range(
+                "min_chain_work (hex, at most 64 digits)"
+            ))
+        );
+        assert_eq!(
+            NodeConfig::from_toml("min_chain_work = \"0x100\"")
+                .unwrap()
+                .min_chain_work(),
+            Ok(bbc_types::U256::from(256u32))
+        );
         assert!(matches!(
             NodeConfig::from_toml("no_such_key = 1"),
             Err(ConfigError::Parse(_))
