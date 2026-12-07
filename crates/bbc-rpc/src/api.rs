@@ -1,7 +1,10 @@
 //! Transport-independent dispatcher: `(method, params) -> result`. JSON-RPC, REST and MCP
 //! all end up here, so validation and limits are identical on every transport.
 
-use crate::backend::{BackendError, BlockRef, StateBackend};
+use crate::backend::{
+    BackendError, BlockRef, DEFAULT_LOGS_PER_PAGE, LogPos, LogQuery, MAX_LOG_BLOCK_RANGE,
+    MAX_LOGS_PER_PAGE, StateBackend,
+};
 use crate::{Kind, Method, Param, ParamType, errors, fees, method};
 use bbc_types::tx::{MAX_ARGS_BYTES, MAX_ENTRY_BYTES, MAX_TX_BYTES};
 use bbc_types::{Address, Hash32, Network, SignedTx};
@@ -305,6 +308,66 @@ impl Api {
         self.address(name, v)
     }
 
+    /// Validate `bbc_getLogs` params: bounded range, bounded page, cursor inside range.
+    fn log_query(&self, p: &Params<'_>) -> Result<LogQuery, RpcError> {
+        let (_, v) = p
+            .get("from_height")
+            .ok_or(RpcError::param("from_height", "required"))?;
+        let from = parse_u64("from_height", v)?;
+        let span = MAX_LOG_BLOCK_RANGE.saturating_sub(1);
+        let to = match p.get("to_height") {
+            Some((_, v)) => parse_u64("to_height", v)?,
+            None => from.saturating_add(99),
+        };
+        if to < from {
+            return Err(RpcError::param("to_height", "must be >= from_height"));
+        }
+        if to.saturating_sub(from) > span {
+            return Err(RpcError::param("to_height", "range above 1000 blocks"));
+        }
+        let contract = match p.get("contract") {
+            Some((_, v)) => Some(self.address("contract", v)?),
+            None => None,
+        };
+        let topic = match p.get("topic") {
+            Some((_, v)) => Some(parse_hash("topic", v)?),
+            None => None,
+        };
+        let limit = match p.get("limit") {
+            Some((_, v)) => parse_u64("limit", v)?,
+            None => DEFAULT_LOGS_PER_PAGE as u64,
+        };
+        if !(1..=MAX_LOGS_PER_PAGE as u64).contains(&limit) {
+            return Err(RpcError::param("limit", "must be 1..=256"));
+        }
+        let start = match p.get("cursor") {
+            Some((_, v)) => {
+                let s = v
+                    .as_str()
+                    .ok_or(RpcError::param("cursor", "expected a string"))?;
+                let pos =
+                    LogPos::parse_cursor(s).ok_or(RpcError::param("cursor", "invalid cursor"))?;
+                if pos.height < from || pos.height > to {
+                    return Err(RpcError::param("cursor", "outside the requested range"));
+                }
+                pos
+            }
+            None => LogPos {
+                height: from,
+                tx: 0,
+                log: 0,
+            },
+        };
+        Ok(LogQuery {
+            from_height: from,
+            to_height: to,
+            contract,
+            topic,
+            limit: usize::try_from(limit).unwrap_or(DEFAULT_LOGS_PER_PAGE),
+            start,
+        })
+    }
+
     /// Dispatch one call.
     pub fn call(&self, name: &str, params: &Value, caller: Caller) -> Result<Value, RpcError> {
         let m = method(name).ok_or(RpcError::new(errors::METHOD_NOT_FOUND, "method not found"))?;
@@ -360,6 +423,7 @@ impl Api {
                     to_json(&b.receipt(&id).map_err(backend_err)?)
                 }
             }
+            "bbc_getLogs" => to_json(&b.logs(&self.log_query(&p)?).map_err(backend_err)?),
             "bbc_getAccount" => to_json(&b.account(&self.req_address(&p, "address")?)),
             "bbc_getBalance" => {
                 let a = b.account(&self.req_address(&p, "address")?);

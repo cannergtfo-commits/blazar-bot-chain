@@ -362,6 +362,18 @@ data directory (recovers its 100 blocks before any peer, then catches up), a par
 {A,B} | {C,D} with both sides mining, and the heal: all four converge on the heavier
 side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
 
+## Contract events and logs (wave 3)
+
+Receipts commit their events (`events_root` in the receipt leaf, docs/DECISIONS.md W3-1),
+so the node keeps events out of memory: one file per block that emitted any
+(`events/<block id>.evt`, `bbc_node::events`), written when the block connects. Every
+read re-derives all receipt leaves of the block from the tx index plus the file and
+requires the header's `receipts_root`; a block without a file must have had no events.
+`bbc_getReceipt` returns `events` (with `index`) and `events_available`; `bbc_getLogs`
+(`GET /v1/logs`) scans at most 1000 active blocks per call with optional `contract` /
+`topic` filters, ≤ 256 logs per page and a cursor. A missing or tampered file fails the
+call (`UNAVAILABLE`) instead of returning partial results.
+
 ## Deferred (not in this change)
 
 * Prometheus metrics; a multi-process devnet script (the in-process test covers the

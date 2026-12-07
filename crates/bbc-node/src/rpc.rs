@@ -123,13 +123,55 @@ impl StateBackend for NodeBackend {
     fn receipt(&self, txid: &Hash32) -> Result<ReceiptInfo, BackendError> {
         let c = lock(&self.node.chain);
         let loc = c.tx(txid).ok_or(BackendError::NotFound)?;
+        let network = c.params().network;
+        // Events come from the block's events file, authenticated against the header's
+        // receipts root (`ChainManager::block_events`); the txid must sit at the indexed
+        // position of that block (HoS N6).
+        let events = c.block_events(&loc.block).and_then(|per_tx| {
+            let i = usize::try_from(loc.index).ok()?;
+            let b = c.store().get_block(&loc.block)?;
+            (b.txs.get(i)?.body.txid() == *txid).then(|| per_tx.into_iter().nth(i))?
+        });
         Ok(ReceiptInfo {
             txid: txid.to_hex(),
             status: loc.receipt.status.as_str().to_string(),
             gas_used: loc.receipt.gas_used,
-            fees: TxFees::from_receipt(&loc.receipt.to_receipt(*txid), c.params().network),
-            events: Vec::new(),
+            fees: TxFees::from_receipt(&loc.receipt.to_receipt(*txid), network),
+            events_available: events.is_some(),
+            events: events
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .map(|(i, e)| EventInfo::from_event(i, e, network))
+                .collect(),
         })
+    }
+
+    fn logs(&self, q: &LogQuery) -> Result<LogsPage, BackendError> {
+        let c = lock(&self.node.chain);
+        let best = c.tip_height();
+        let mut col = LogCollector::new(q.clone(), c.params().network);
+        let mut scanned = q.from_height.min(best);
+        let mut h = q.start.height.max(1);
+        while h <= q.to_height.min(best) {
+            let id = c.active_at(h).ok_or(BackendError::Unavailable)?;
+            let b = c.store().get_block(&id).ok_or(BackendError::Unavailable)?;
+            // Never serve unauthenticated or partial logs: a block whose events cannot
+            // be verified fails the whole call.
+            let per_tx = c.block_events(&id).ok_or(BackendError::Unavailable)?;
+            let view: Vec<(Hash32, &[bbc_runtime::Event])> = b
+                .txs
+                .iter()
+                .zip(&per_tx)
+                .map(|(t, e)| (t.body.txid(), e.as_slice()))
+                .collect();
+            scanned = h;
+            if !col.push_block(h, &id, &view) {
+                break;
+            }
+            h = h.saturating_add(1);
+        }
+        Ok(col.finish(scanned))
     }
 
     fn account(&self, addr: &Address) -> AccountInfo {

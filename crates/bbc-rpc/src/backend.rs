@@ -92,12 +92,195 @@ pub struct TxInfo {
 /// Event in a receipt. `data` is chain-sourced and untrusted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EventInfo {
+    /// Position of the event in its transaction (emission order, 0-based).
+    pub index: u32,
     /// Emitting contract (address).
     pub contract: String,
     /// Topic (hex).
     pub topic: String,
     /// Data (hex).
     pub data: String,
+}
+
+impl EventInfo {
+    /// API form of a runtime event.
+    pub fn from_event(index: usize, e: &bbc_runtime::Event, network: bbc_types::Network) -> Self {
+        EventInfo {
+            index: u32::try_from(index).unwrap_or(u32::MAX),
+            contract: e.contract.encode(network),
+            topic: e.topic.to_hex(),
+            data: hex::encode(&e.data),
+        }
+    }
+}
+
+/// Max blocks one `bbc_getLogs` call may scan (`to_height - from_height + 1`).
+pub const MAX_LOG_BLOCK_RANGE: u64 = 1_000;
+/// Max logs per `bbc_getLogs` page (each at most 4 KiB of data, so ≤ ~2.2 MiB of JSON).
+pub const MAX_LOGS_PER_PAGE: usize = 256;
+/// Default `bbc_getLogs` page size.
+pub const DEFAULT_LOGS_PER_PAGE: usize = 100;
+
+/// Position of a log in the chain: block height, transaction index, event index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LogPos {
+    /// Block height.
+    pub height: u64,
+    /// Transaction index in the block.
+    pub tx: u32,
+    /// Event index in the transaction.
+    pub log: u32,
+}
+
+impl LogPos {
+    /// Opaque cursor text: `<height>-<tx>-<log>`.
+    pub fn to_cursor(self) -> String {
+        format!("{}-{}-{}", self.height, self.tx, self.log)
+    }
+    /// Parse a cursor produced by [`Self::to_cursor`] (strict decimal, no signs/spaces).
+    pub fn parse_cursor(s: &str) -> Option<LogPos> {
+        if s.len() > 64 {
+            return None;
+        }
+        let mut it = s.split('-');
+        let mut num = |max: u64| -> Option<u64> {
+            let p = it.next()?;
+            if p.is_empty() || p.len() > 20 || !p.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u64>().ok().filter(|v| *v <= max)
+        };
+        let height = num(u64::MAX)?;
+        let tx = u32::try_from(num(u64::from(u32::MAX))?).ok()?;
+        let log = u32::try_from(num(u64::from(u32::MAX))?).ok()?;
+        if it.next().is_some() {
+            return None;
+        }
+        Some(LogPos { height, tx, log })
+    }
+}
+
+/// A validated `bbc_getLogs` query (the API enforces the range and page caps).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogQuery {
+    /// First block height (inclusive).
+    pub from_height: u64,
+    /// Last block height (inclusive); `to_height - from_height < MAX_LOG_BLOCK_RANGE`.
+    pub to_height: u64,
+    /// Only events emitted by this contract.
+    pub contract: Option<Address>,
+    /// Only events with this topic.
+    pub topic: Option<Hash32>,
+    /// Page size, 1..=[`MAX_LOGS_PER_PAGE`].
+    pub limit: usize,
+    /// Resume position (from a previous page's `next_cursor`); within the range.
+    pub start: LogPos,
+}
+
+/// One log returned by `bbc_getLogs`. `data` is chain-sourced and untrusted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LogInfo {
+    /// Block height.
+    pub height: u64,
+    /// Block id (hex).
+    pub block_id: String,
+    /// Transaction id (hex).
+    pub txid: String,
+    /// Transaction index in the block.
+    pub tx_index: u32,
+    /// The event itself (`index` = position in the transaction).
+    #[serde(flatten)]
+    pub event: EventInfo,
+}
+
+/// A page of logs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LogsPage {
+    /// Matching logs in chain order.
+    pub items: Vec<LogInfo>,
+    /// Pass back as `cursor` (same range and filters) for the next page; `null` when the
+    /// range is exhausted.
+    pub next_cursor: Option<String>,
+    /// Scanned range (inclusive), clamped to the best height.
+    pub from_height: u64,
+    /// Last height scanned.
+    pub to_height: u64,
+}
+
+/// Shared pagination/filter logic for `bbc_getLogs`, so every backend pages identically.
+/// Feed blocks in increasing height order with [`Self::push_block`] until it returns
+/// `false`, then call [`Self::finish`].
+#[derive(Debug)]
+pub struct LogCollector {
+    q: LogQuery,
+    network: bbc_types::Network,
+    items: Vec<LogInfo>,
+    next: Option<LogPos>,
+}
+
+impl LogCollector {
+    /// Collector for `q`.
+    pub fn new(q: LogQuery, network: bbc_types::Network) -> Self {
+        LogCollector {
+            q,
+            network,
+            items: Vec::new(),
+            next: None,
+        }
+    }
+
+    /// Add one block's events (per transaction, in block order). Returns `false` once the
+    /// page is full (the position of the next match is remembered as the cursor).
+    pub fn push_block(
+        &mut self,
+        height: u64,
+        block_id: &Hash32,
+        txs: &[(Hash32, &[bbc_runtime::Event])],
+    ) -> bool {
+        for (ti, (txid, evs)) in txs.iter().enumerate() {
+            let tx = u32::try_from(ti).unwrap_or(u32::MAX);
+            for (li, e) in evs.iter().enumerate() {
+                let pos = LogPos {
+                    height,
+                    tx,
+                    log: u32::try_from(li).unwrap_or(u32::MAX),
+                };
+                if pos < self.q.start
+                    || self.q.contract.is_some_and(|c| c != e.contract)
+                    || self.q.topic.is_some_and(|t| t != e.topic)
+                {
+                    continue;
+                }
+                if self.items.len() >= self.q.limit {
+                    self.next = Some(pos);
+                    return false;
+                }
+                self.items.push(LogInfo {
+                    height,
+                    block_id: block_id.to_hex(),
+                    txid: txid.to_hex(),
+                    tx_index: tx,
+                    event: EventInfo::from_event(li, e, self.network),
+                });
+            }
+        }
+        true
+    }
+
+    /// The page; `scanned_to` is the last height actually examined.
+    pub fn finish(self, scanned_to: u64) -> LogsPage {
+        LogsPage {
+            items: self.items,
+            next_cursor: self.next.map(LogPos::to_cursor),
+            from_height: self.q.from_height,
+            to_height: scanned_to,
+        }
+    }
+
+    /// The query.
+    pub fn query(&self) -> &LogQuery {
+        &self.q
+    }
 }
 
 /// Execution receipt.
@@ -114,8 +297,12 @@ pub struct ReceiptInfo {
     /// `base_fee_to_miner_pool + base_fee_to_vault` equals the base fee; nothing is burned.
     #[serde(flatten)]
     pub fees: crate::fees::TxFees,
-    /// Events.
+    /// Contract events in emission order (empty on failure). Chain-sourced, untrusted.
     pub events: Vec<EventInfo>,
+    /// `false` when this node cannot serve the events (they were not stored, or the
+    /// stored copy failed the receipts-root check); `events` is then empty and is **not**
+    /// evidence that none were emitted.
+    pub events_available: bool,
 }
 
 /// Account record.
@@ -432,6 +619,12 @@ pub trait StateBackend: Send + Sync + 'static {
     ) -> Result<HoldingsPage, BackendError>;
     /// Dry-run `tx` on a sandbox copy of head state. Must never mutate real state.
     fn simulate(&self, tx: &SignedTx) -> Simulation;
+    /// Contract logs matching `q` (range and page size already validated by the API).
+    /// Backends without an event index answer `Unavailable`.
+    fn logs(&self, q: &LogQuery) -> Result<LogsPage, BackendError> {
+        let _ = q;
+        Err(BackendError::Unavailable)
+    }
     /// Read-only contract call on a sandbox copy. `gas_limit` is already capped.
     fn call(
         &self,

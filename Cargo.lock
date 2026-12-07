@@ -273,6 +273,7 @@ dependencies = [
  "bbc-runtime",
  "bbc-state",
  "bbc-types",
+ "bbc-vm",
  "getrandom 0.4.3",
  "hex",
  "quinn",

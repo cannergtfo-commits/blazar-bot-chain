@@ -210,3 +210,10 @@ name = "config_seed_redaction"
 path = "fuzz_targets/config_seed_redaction.rs"
 test = false
 doc = false
+
+# Added by wave3-features.
+[[bin]]
+name = "events_file"
+path = "fuzz_targets/events_file.rs"
+test = false
+doc = false

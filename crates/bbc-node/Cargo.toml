@@ -43,6 +43,7 @@ quinn.workspace = true
 tokio.workspace = true
 bbc-rpc.workspace = true
 bbc-pow.workspace = true
+bbc-vm.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 

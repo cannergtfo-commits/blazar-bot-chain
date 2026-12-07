@@ -1,0 +1,175 @@
+//! Wave 3 features on a live node: receipt events and logs (C6), view calls (C5),
+//! native-module holdings (I6) and MCP (I5).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic,
+    clippy::cast_possible_truncation
+)]
+
+mod common;
+
+use bbc_node::rpc::NodeBackend;
+use bbc_node::{Node, NodeConfig};
+use bbc_rpc::api::{Api, ApiConfig, Caller};
+use bbc_rpc::jsonrpc;
+use bbc_types::{Action, Address, Amount, Network};
+use common::*;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const TOKEN_WASM: &[u8] = include_bytes!("../../bbc-vm/tests/fixtures/token.wasm");
+
+fn api(n: &Arc<Node>) -> Api {
+    Api::new(Arc::new(NodeBackend::new(n.clone())), ApiConfig::default())
+}
+
+fn call(a: &Api, m: &str, params: Value) -> Value {
+    let body = json!({"jsonrpc":"2.0","id":1,"method":m,"params":params});
+    jsonrpc::handle(a, body.to_string().as_bytes(), Caller::default()).unwrap()
+}
+
+fn u128le(v: u128) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+/// Deploy the token example from user 1 and make `n` transfers, one block each.
+/// Returns (contract, transfer txids).
+async fn token_chain(node: &Node, n: usize) -> (Address, Vec<bbc_types::Hash32>) {
+    let alice = user(1);
+    let mut init = u128le(1_000_000);
+    init.extend(u128le(2_000_000));
+    node.submit_tx(
+        signed(
+            node,
+            &alice,
+            0,
+            Action::DeployContract {
+                code: TOKEN_WASM.to_vec(),
+                init_args: init,
+                salt: [3; 32],
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    mine(node, 1, 1).await;
+    let code_hash = bbc_vm::validate(TOKEN_WASM, &bbc_vm::VmLimits::default())
+        .unwrap()
+        .code_hash;
+    let contract = bbc_runtime::contract_address(&alice.addr, &[3; 32], &code_hash);
+    let mut ids = Vec::new();
+    for i in 0..n {
+        let mut args = vec![0xd0 + i as u8; 32];
+        args.extend(u128le(5 + i as u128));
+        let tx = signed(
+            node,
+            &alice,
+            1 + i as u64,
+            Action::CallContract {
+                contract,
+                value: Amount::ZERO,
+                entry: b"transfer".to_vec(),
+                args,
+            },
+        );
+        ids.push(tx.body.txid());
+        node.submit_tx(tx, None).unwrap();
+        mine(node, 1, 1).await;
+    }
+    (contract, ids)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipts_and_logs_are_served_and_authenticated() {
+    let dir = std::env::temp_dir().join(format!("bbc-w3-events-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let c = NodeConfig {
+        data_dir: Some(dir.clone()),
+        ..cfg(61)
+    };
+    let (contract, ids) = {
+        let n = Node::new(c.clone()).unwrap();
+        let (contract, ids) = token_chain(&n, 3).await;
+        let a = api(&n);
+        let r = call(&a, "bbc_getReceipt", json!([ids[0].to_hex()]))["result"].clone();
+        assert_eq!(r["events_available"], true, "{r}");
+        assert_eq!(r["events"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(
+            r["events"][0]["contract"],
+            contract.encode(Network::Regtest)
+        );
+        (contract, ids)
+    };
+    // Restart: events survive (stored per block) and are re-authenticated.
+    let n = Node::new(c.clone()).unwrap();
+    let a = api(&n);
+    let logs = call(
+        &a,
+        "bbc_getLogs",
+        json!({"from_height": 1, "to_height": 10, "contract": contract.encode(Network::Regtest)}),
+    )["result"]
+        .clone();
+    let got: Vec<String> = logs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["tx_index"] == 0)
+        .map(|l| l["txid"].as_str().unwrap().to_string())
+        .filter(|t| ids.iter().any(|i| i.to_hex() == *t))
+        .collect();
+    assert_eq!(
+        got,
+        ids.iter().map(|i| i.to_hex()).collect::<Vec<_>>(),
+        "{logs}"
+    );
+    assert_eq!(logs["to_height"], 4);
+
+    // Tamper with the stored events of the block holding ids[1]: one data byte flipped.
+    let blk = n.chain.lock().unwrap().tx(&ids[1]).unwrap().block;
+    let path = dir.join("events").join(format!("{}.evt", blk.to_hex()));
+    let mut raw = std::fs::read(&path).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 1;
+    std::fs::write(&path, &raw).unwrap();
+    let r = call(&a, "bbc_getReceipt", json!([ids[1].to_hex()]))["result"].clone();
+    assert_eq!(
+        r["events_available"], false,
+        "tampered events must not be served: {r}"
+    );
+    assert!(r["events"].as_array().unwrap().is_empty());
+    let e = call(
+        &a,
+        "bbc_getLogs",
+        json!({"from_height": 1, "to_height": 10}),
+    );
+    assert_eq!(e["error"]["code"], bbc_rpc::errors::UNAVAILABLE, "{e}");
+    // Deleting the file of a block that had events is also detected (not "no events").
+    std::fs::remove_file(&path).unwrap();
+    let r = call(&a, "bbc_getReceipt", json!([ids[1].to_hex()]))["result"].clone();
+    assert_eq!(r["events_available"], false, "{r}");
+    // Other blocks are unaffected.
+    let r = call(&a, "bbc_getReceipt", json!([ids[2].to_hex()]))["result"].clone();
+    assert_eq!(r["events_available"], true, "{r}");
+    drop(a);
+    drop(n);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocks_without_events_need_no_file() {
+    let n = node(62);
+    let alice = user(1);
+    let tx = transfer(&n, &alice, 0, payout(9), 5);
+    let id = tx.body.txid();
+    n.submit_tx(tx, None).unwrap();
+    mine(&n, 1, 1).await;
+    let a = api(&n);
+    let r = call(&a, "bbc_getReceipt", json!([id.to_hex()]))["result"].clone();
+    assert_eq!(r["events_available"], true, "{r}");
+    assert!(r["events"].as_array().unwrap().is_empty());
+    let l = call(&a, "bbc_getLogs", json!({"from_height": 0}))["result"].clone();
+    assert!(l["items"].as_array().unwrap().is_empty(), "{l}");
+}

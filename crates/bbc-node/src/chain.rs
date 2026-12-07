@@ -322,6 +322,39 @@ impl ChainManager {
     pub fn tx(&self, txid: &Hash32) -> Option<&TxLoc> {
         self.txs.get(txid)
     }
+    /// Contract events of the **active** block `id`, per transaction in block order.
+    ///
+    /// Authenticated, never trusted from disk: each receipt leaf is recomputed from the
+    /// transaction index plus the stored events and the Merkle root must equal the
+    /// header's `receipts_root` (consensus data). `None` if the block is not on the active
+    /// chain or its events are missing, corrupt or do not match.
+    pub fn block_events(&self, id: &Hash32) -> Option<Vec<Vec<bbc_runtime::Event>>> {
+        let b = self.store.get_block(id)?;
+        if self.active_at(b.header.height) != Some(*id) {
+            return None;
+        }
+        let mut per_tx = match self.store.get_events(id) {
+            Some(raw) => crate::events::decode(&raw)?,
+            None => vec![Vec::new(); b.txs.len()],
+        };
+        if per_tx.len() != b.txs.len() {
+            return None;
+        }
+        let mut leaves = Vec::with_capacity(b.txs.len());
+        for (t, evs) in b.txs.iter().zip(per_tx.iter_mut()) {
+            let txid = t.body.txid();
+            let loc = self.txs.get(&txid)?;
+            if loc.block != *id {
+                return None;
+            }
+            let mut r = loc.receipt.to_receipt(txid);
+            r.events = core::mem::take(evs);
+            leaves.push(bbc_runtime::block::receipt_leaf(&r));
+            *evs = r.events;
+        }
+        (bbc_crypto::hash::merkle_root(&leaves) == b.header.receipts_root).then_some(per_tx)
+    }
+
     /// Best header tip height.
     pub fn header_tip_height(&self) -> u64 {
         self.index.best_tip().map(|t| t.height).unwrap_or(0)
@@ -665,9 +698,20 @@ impl ChainManager {
         self.snapshots.retain(|h, _| *h <= height);
     }
 
-    fn after_connect(&mut self, b: &Block, receipts: Vec<Receipt>) {
+    fn after_connect(&mut self, b: &Block, mut receipts: Vec<Receipt>) {
         let id = b.id();
         let h = b.header.height;
+        // Contract events go to a per-block file (not the in-memory index); blocks
+        // without any event need no file (the reader verifies "all empty" instead).
+        let per_tx: Vec<Vec<bbc_runtime::Event>> = receipts
+            .iter_mut()
+            .map(|r| core::mem::take(&mut r.events))
+            .collect();
+        if per_tx.iter().any(|e| !e.is_empty())
+            && let Err(e) = self.store.put_events(&id, &crate::events::encode(&per_tx))
+        {
+            tracing::warn!(height = h, error = %e, "could not store block events");
+        }
         for (i, (t, r)) in b.txs.iter().zip(receipts).enumerate() {
             let txid = t.body.txid();
             self.mempool.remove(&txid);

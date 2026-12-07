@@ -295,7 +295,26 @@ fn check_pool<S: StateView>(s: &S, p: &MinerPool) -> Result<(), BlockError> {
     Ok(())
 }
 
-/// Receipt leaf: every field that moved value or changed status is committed.
+/// Leaf of one contract event: `H("BBC/v1/event", contract ‖ topic ‖ len u32 LE ‖ data)`.
+/// Event data is at most `abi::MAX_EVENT_DATA_BYTES` (4 KiB), so the length always fits.
+pub fn event_leaf(e: &crate::Event) -> Hash32 {
+    let len = u32::try_from(e.data.len()).unwrap_or(u32::MAX);
+    tagged_hash(
+        tags::EVENT,
+        &[&e.contract.0, &e.topic.0, &len.to_le_bytes(), &e.data],
+    )
+}
+
+/// Merkle root of a receipt's events, in emission order (wave 3). Committed by
+/// [`receipt_leaf`], so a node's stored logs can be checked against the header's
+/// `receipts_root` and light clients can prove a single event.
+pub fn events_root(events: &[crate::Event]) -> Hash32 {
+    let leaves: Vec<Hash32> = events.iter().map(event_leaf).collect();
+    merkle_root(&leaves)
+}
+
+/// Receipt leaf: every field that moved value or changed status is committed, plus the
+/// events (count and [`events_root`]; consensus-critical since wave 3).
 pub fn receipt_leaf(r: &Receipt) -> Hash32 {
     let status: u8 = match r.status {
         TxStatus::Success => 0,
@@ -306,6 +325,7 @@ pub fn receipt_leaf(r: &Receipt) -> Hash32 {
         None => (0u8, [0u8; 32]),
     };
     let n_events = u32::try_from(r.events.len()).unwrap_or(u32::MAX);
+    let ev_root = events_root(&r.events);
     tagged_hash(
         tags::RECEIPT,
         &[
@@ -321,6 +341,7 @@ pub fn receipt_leaf(r: &Receipt) -> Hash32 {
             &[has_c],
             &c,
             &n_events.to_le_bytes(),
+            &ev_root.0,
         ],
     )
 }

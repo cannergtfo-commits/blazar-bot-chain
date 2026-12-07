@@ -1121,6 +1121,49 @@ fn receipts_root_commits_to_receipts() {
 }
 
 #[test]
+fn receipt_leaf_commits_every_event_byte() {
+    let ev = |c: u8, t: u8, d: &[u8]| Event {
+        contract: Address([c; 32]),
+        topic: Hash32([t; 32]),
+        data: d.to_vec(),
+    };
+    let base = Receipt {
+        txid: Hash32([1; 32]),
+        status: TxStatus::Success,
+        gas_used: 1,
+        base_fee: 0,
+        base_fee_to_miner_pool: 0,
+        base_fee_to_vault: 0,
+        tip: 0,
+        storage_deposit_charged: 0,
+        storage_deposit_refunded: 0,
+        contract_address: None,
+        events: vec![ev(1, 2, b"ab"), ev(3, 4, b"")],
+    };
+    let leaf = block::receipt_leaf(&base);
+    let variants = [
+        vec![ev(1, 2, b"ac"), ev(3, 4, b"")], // data byte
+        vec![ev(1, 2, b"ab"), ev(3, 5, b"")], // topic
+        vec![ev(9, 2, b"ab"), ev(3, 4, b"")], // contract
+        vec![ev(3, 4, b""), ev(1, 2, b"ab")], // order
+        vec![ev(1, 2, b"a"), ev(3, 4, b"b")], // data boundary
+        vec![ev(1, 2, b"ab")],                // dropped event
+    ];
+    for v in variants {
+        let mut r = base.clone();
+        r.events = v;
+        assert_ne!(block::receipt_leaf(&r), leaf);
+    }
+    assert_eq!(
+        block::events_root(&base.events),
+        bbc_crypto::hash::merkle_root(&[
+            block::event_leaf(&base.events[0]),
+            block::event_leaf(&base.events[1])
+        ])
+    );
+}
+
+#[test]
 fn tx_gas_limit_must_fit_the_remaining_block_gas() {
     let p = params();
     let a = user(1);

@@ -35,6 +35,9 @@ struct Included {
     receipt: ReceiptInfo,
 }
 
+/// One mock block's id and per-tx `(txid, events)`.
+type BlockLogs = (Hash32, Vec<(Hash32, Vec<bbc_runtime::Event>)>);
+
 #[derive(Debug)]
 struct Inner {
     state: MemoryState,
@@ -45,6 +48,8 @@ struct Inner {
     raw: BTreeMap<Hash32, Vec<u8>>,
     contracts: MemoryHost,
     holdings: BTreeMap<Address, Vec<Holding>>,
+    /// Per block (index = height - 1): id and per-tx `(txid, events)`.
+    logs: Vec<BlockLogs>,
 }
 
 /// The mock backend.
@@ -149,6 +154,7 @@ impl MockBackend {
                 raw: BTreeMap::new(),
                 contracts: MemoryHost::new(),
                 holdings: BTreeMap::new(),
+                logs: Vec::new(),
             }),
         })
     }
@@ -250,6 +256,7 @@ impl MockBackend {
         };
         let mut tx_ids = Vec::new();
         let mut gas_used = 0u64;
+        let mut block_logs = Vec::new();
         if let Some((out, chosen)) = outcome {
             gas_used = out.gas_used;
             for ((txid, _), r) in chosen.into_iter().zip(out.receipts) {
@@ -259,8 +266,15 @@ impl MockBackend {
                     status: receipt_status(&r.status).to_string(),
                     gas_used: r.gas_used,
                     fees: TxFees::from_receipt(&r, self.params.network),
-                    events: Vec::new(),
+                    events: r
+                        .events
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| EventInfo::from_event(i, e, self.params.network))
+                        .collect(),
+                    events_available: true,
                 };
+                block_logs.push((txid, r.events));
                 g.included.insert(
                     txid,
                     Included {
@@ -294,6 +308,7 @@ impl MockBackend {
             timestamp: block.timestamp,
         };
         g.blocks.push(block.clone());
+        g.logs.push((id, block_logs));
         block
     }
 
@@ -453,6 +468,30 @@ impl StateBackend for MockBackend {
             .unwrap_or_default();
         let next_cursor = (end < all.len()).then(|| end.to_string());
         Ok(HoldingsPage { items, next_cursor })
+    }
+
+    fn logs(&self, q: &LogQuery) -> Result<LogsPage, BackendError> {
+        let g = self.lock();
+        let best = g.head.height;
+        let mut c = LogCollector::new(q.clone(), self.params.network);
+        let mut scanned = q.from_height.saturating_sub(1);
+        let mut h = q.start.height.max(1);
+        while h <= q.to_height.min(best) {
+            let Some((id, txs)) = usize::try_from(h.saturating_sub(1))
+                .ok()
+                .and_then(|i| g.logs.get(i))
+            else {
+                break;
+            };
+            let view: Vec<(Hash32, &[bbc_runtime::Event])> =
+                txs.iter().map(|(t, e)| (*t, e.as_slice())).collect();
+            scanned = h;
+            if !c.push_block(h, id, &view) {
+                break;
+            }
+            h = h.saturating_add(1);
+        }
+        Ok(c.finish(scanned.max(q.from_height.min(best))))
     }
 
     fn simulate(&self, tx: &SignedTx) -> Simulation {

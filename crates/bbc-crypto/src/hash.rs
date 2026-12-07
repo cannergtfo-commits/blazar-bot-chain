@@ -77,6 +77,9 @@ pub mod tags {
     pub const STATE_CODE: &str = "BBC/v1/state-code";
     /// Receipt leaf for the block receipts root.
     pub const RECEIPT: &str = "BBC/v1/receipt";
+    /// One contract event (log) inside a receipt: `H(EVENT, contract ‖ topic ‖ len u32 LE
+    /// ‖ data)`; a receipt commits the Merkle root of its event leaves (wave 3).
+    pub const EVENT: &str = "BBC/v1/event";
     /// Coinbase commitment `coinbase_id` (chain id, height, payout outputs): leaf 0 of
     /// the block `tx_root` (getwork v2 / R-T6-M3, adopted by T3; see `bbc_types::coinbase`).
     pub const COINBASE: &str = "BBC/v1/coinbase";
