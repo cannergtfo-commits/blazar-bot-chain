@@ -1,6 +1,10 @@
 //! N1 throttle / cool-down state machine (bbc-node net.rs @ 8c1ab00, updated for
 //! node-ops-r3 @ 5ea783a: solicited replies cost no bytes (R1), the IP cool-down key is
-//! IPv4 exact / IPv6 /64 (R2), mirrored here by `key`).
+//! IPv4 exact / IPv6 /64 (R2), mirrored here by `key`; updated for node-ops-r4 @ 079c3a6:
+//! IPv4-mapped addresses are canonicalized before keying cool-downs and bans and in the
+//! loopback checks (R2-a / R5-a); which replies are byte-free comes from the real
+//! `net::bytes_are_free` (R1-a / R1-b); the 1/s outside-IBD `get_headers` gate with its
+//! deferred retry is mirrored by `Ask` / `Tick`).
 //!
 //! Drives the real `bbc_p2p::policy::TokenBucket` pair exactly as `PeerLoop::charge` /
 //! `PeerLoop::refill_wait` use it (those two are private; their 6-line bodies are
@@ -13,17 +17,42 @@
 //! * cool-downs hold for exactly OVERRUN_COOLDOWN and loopback is never IP-cooled.
 #![no_main]
 use arbitrary::Arbitrary;
-use bbc_node::net::{NetState, OVERRUN_COOLDOWN};
+use bbc_node::net::{GETHEADERS_MIN, NetState, OVERRUN_COOLDOWN, TICK, bytes_are_free};
+use bbc_p2p::codec::{InvKind, Message};
 use bbc_p2p::policy::TokenBucket;
+use bbc_types::Hash32;
 use libfuzzer_sys::fuzz_target;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 #[derive(Arbitrary, Debug)]
 enum Op {
-    Msg { solicited: bool, bytes: u32, gap_us: u32 },
-    Cool { ip: [u8; 16], v4: bool, id: u8 },
-    Advance { ms: u16 },
+    Msg {
+        solicited: bool,
+        bytes: u32,
+        gap_us: u32,
+    },
+    Cool {
+        ip: [u8; 16],
+        v4: bool,
+        id: u8,
+    },
+    Ban {
+        ip: [u8; 16],
+        v4: bool,
+    },
+    Free {
+        kind: u8,
+        solicited: bool,
+        ibd: bool,
+    },
+    Ask {
+        ibd: bool,
+    },
+    Tick,
+    Advance {
+        ms: u16,
+    },
 }
 
 #[derive(Arbitrary, Debug)]
@@ -34,10 +63,9 @@ struct In {
     ops: Vec<Op>,
 }
 
-/// Mirror of `NetState::cool_key` (R2): IPv4 exact, IPv6 by /64 (incl. IPv4-mapped, which
-/// collapses to `::`; see the review finding R2-a).
+/// Mirror of `NetState::cool_key` (R2 + R2-a): canonicalize, then IPv4 exact, IPv6 by /64.
 fn key(ip: IpAddr) -> IpAddr {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V6(v) => {
             let mut o = v.octets();
             o[8..].fill(0);
@@ -53,7 +81,9 @@ const FRAME: f64 = bbc_p2p::codec::MAX_MESSAGE_BYTES as f64;
 fuzz_target!(|inp: In| {
     let mps = f64::from(inp.msgs_per_sec.max(1));
     let bps = f64::from(inp.bytes_per_sec).max(1e4);
-    let burst = (bps * 4.0).max(f64::from(inp.in_flight.max(1)) * MAX_BLOCK).max(FRAME);
+    let burst = (bps * 4.0)
+        .max(f64::from(inp.in_flight.max(1)) * MAX_BLOCK)
+        .max(FRAME);
     let t0 = Instant::now();
     let mut now = t0;
     let mut msgs = TokenBucket::new(mps, mps, now);
@@ -61,13 +91,88 @@ fuzz_target!(|inp: In| {
     let cfg = bbc_node::NodeConfig::default();
     let mut net = NetState::new(&cfg, 1);
     let mut cooled: Vec<(IpAddr, Instant)> = Vec::new();
+    // get_headers gate mirror (PeerLoop::get_headers / tick)
+    let mut last_gh = t0.checked_sub(GETHEADERS_MIN).unwrap_or(t0);
+    let mut deferred_since: Option<Instant> = None;
+    let mut sent: Vec<(Instant, bool)> = Vec::new();
+    let mut ibd_now = false;
+    let gh = |now: Instant,
+              ibd: bool,
+              last: &mut Instant,
+              def: &mut Option<Instant>,
+              sent: &mut Vec<(Instant, bool)>| {
+        if !ibd && now.duration_since(*last) < GETHEADERS_MIN {
+            def.get_or_insert(now);
+            return;
+        }
+        *def = None;
+        *last = now;
+        sent.push((now, ibd));
+    };
     for op in inp.ops.iter().take(256) {
         match op {
             Op::Advance { ms } => now += Duration::from_millis(u64::from(*ms)),
-            Op::Msg { solicited, bytes: n, gap_us } => {
+            Op::Ban { ip, v4 } => {
+                let ip: IpAddr = if *v4 {
+                    IpAddr::from([ip[0], ip[1], ip[2], ip[3]])
+                } else {
+                    IpAddr::from(*ip)
+                };
+                net.bans.ban(ip, None, now, Duration::from_secs(60));
+                assert!(net.bans.ip_banned(&ip, now));
+                let c = ip.to_canonical();
+                assert!(net.bans.ip_banned(&c, now));
+                if let IpAddr::V4(v) = c {
+                    assert!(net.bans.ip_banned(&IpAddr::V6(v.to_ipv6_mapped()), now));
+                }
+            }
+            Op::Free {
+                kind,
+                solicited,
+                ibd,
+            } => {
+                let m = match kind % 3 {
+                    0 => Message::Headers(Vec::new()),
+                    1 => Message::Ping(u64::from(*kind)),
+                    _ => Message::Inv {
+                        kind: InvKind::Block,
+                        ids: vec![Hash32([*kind; 32])],
+                    },
+                };
+                let free = bytes_are_free(&m, *solicited, *ibd);
+                let want = *solicited && *ibd && matches!(m, Message::Headers(_));
+                assert_eq!(free, want, "{}", m.name());
+            }
+            Op::Ask { ibd } => {
+                ibd_now = *ibd;
+                gh(now, *ibd, &mut last_gh, &mut deferred_since, &mut sent);
+            }
+            Op::Tick => {
+                // tick(): a deferred ask is retried
+                if deferred_since.is_some() {
+                    let d = deferred_since;
+                    gh(now, ibd_now, &mut last_gh, &mut deferred_since, &mut sent);
+                    if deferred_since.is_none() {
+                        let since = d.unwrap();
+                        // a deferral never outlives GETHEADERS_MIN by more than the tick
+                        // cadence the caller gave us (here: whenever Tick ran)
+                        assert!(now >= since);
+                    }
+                }
+                now += TICK;
+            }
+            Op::Msg {
+                solicited,
+                bytes: n,
+                gap_us,
+            } => {
                 now += Duration::from_micros(u64::from(*gap_us));
                 let msg = if *solicited { 0.0 } else { 1.0 };
-                let need_b = if *solicited { 0.0 } else { f64::from(*n).min(burst) };
+                let need_b = if *solicited {
+                    0.0
+                } else {
+                    f64::from(*n).min(burst)
+                };
                 let mut waits = 0u32;
                 let bound = ((need_b / bps).ceil() as u32)
                     .saturating_add((msg / mps).ceil() as u32)
@@ -109,22 +214,37 @@ fuzz_target!(|inp: In| {
                 let nid = bbc_p2p::handshake::NodeIdentity::from_seed(&[*id; 32]).id();
                 net.cool_down(ip, nid, now);
                 assert!(net.id_cooling(&nid, now));
-                if ip.is_loopback() {
+                if ip.to_canonical().is_loopback() {
                     // never IP-cooled by itself (a sibling cooled earlier can share the key only
                     // for IPv6, and ::1 is alone in its /64 key)
-                    assert!(!net.ip_cooling(&ip, now) || matches!(ip, IpAddr::V6(_)));
+                    assert!(
+                        !net.ip_cooling(&ip, now) || matches!(ip.to_canonical(), IpAddr::V6(_))
+                    );
                 } else {
                     assert!(net.ip_cooling(&ip, now));
                     // a native IPv4 address is never matched by an IPv6 key or another IPv4
                     if let IpAddr::V4(_) = ip {
                         for (j, t) in &cooled {
                             if now < *t + OVERRUN_COOLDOWN && *j != ip {
-                                assert!(matches!(j, IpAddr::V6(_)) || !net.ip_cooling(j, now) || key(*j) != key(ip));
+                                assert!(
+                                    matches!(j, IpAddr::V6(_))
+                                        || !net.ip_cooling(j, now)
+                                        || key(*j) != key(ip)
+                                );
                             }
                         }
                     }
                     cooled.push((ip, now));
                 }
+            }
+        }
+        // outside IBD, consecutive sends are >= GETHEADERS_MIN apart
+        for w in sent.windows(2) {
+            if !w[1].1 {
+                assert!(
+                    w[1].0.duration_since(w[0].0) >= GETHEADERS_MIN,
+                    "GetHeaders faster than 1/s"
+                );
             }
         }
         for (ip, at) in &cooled {
