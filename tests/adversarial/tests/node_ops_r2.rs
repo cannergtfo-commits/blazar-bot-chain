@@ -95,7 +95,8 @@ async fn raw_peer(
 // N1: request ledger / throttle
 // ---------------------------------------------------------------------------------------
 
-/// Gap (LOW-MEDIUM for public testnet): solicited replies skip the *message* bucket but
+/// Fixed (node-ops-r3, R1; was LOW-MEDIUM): solicited replies are now free (no message
+/// token, no bytes), so this sync completes. Original gap: solicited replies skip the *message* bucket but
 /// are still charged to the *byte* bucket, and a continuous byte overrun disconnects the
 /// peer (no ban) and cools it down for 60 s. An honest IBD peer that can serve more than
 /// `peer_bytes_per_sec` (default 4 MiB/s = two full 2 MiB blocks/s) keeps our request
@@ -119,14 +120,14 @@ async fn finding_bandwidth_bound_honest_sync_peer_is_disconnected() {
     let (_b_addr, eb) = net::start(b.clone()).unwrap();
     assert!(net::dial(b.clone(), &eb, a_addr).await);
     let y = b.clone();
-    let hit = wait_for(90, || y.net.lock().unwrap().overrun_disconnects > 0).await;
-    let (bans, h) = (b.net.lock().unwrap().bans_issued, b.tip().0);
-    eprintln!("overrun_disconnect={hit} bans={bans} synced_to={h}/{n}");
-    assert_eq!(bans, 0, "never a ban");
-    assert!(
-        hit && h < n,
-        "honest sync peer was not disconnected for bytes: fixed? (synced {h}/{n})"
-    );
+    let synced = wait_for(180, || y.tip().0 >= n).await;
+    let (bans, od, h) = {
+        let s = b.net.lock().unwrap();
+        (s.bans_issued, s.overrun_disconnects, b.tip().0)
+    };
+    eprintln!("overrun_disconnects={od} bans={bans} synced_to={h}/{n}");
+    assert_eq!((bans, od), (0, 0), "no ban, no overrun disconnect");
+    assert!(synced, "honest sync peer was throttled or dropped (synced {h}/{n})");
     a.shutdown();
     b.shutdown();
 }
@@ -209,7 +210,8 @@ async fn just_under_budget_peer_is_tolerated_not_scored() {
     a.shutdown();
 }
 
-/// Gap (LOW): the overrun cool-down (like bans) is keyed on the exact IP and node id.
+/// Fixed (node-ops-r3, R2): the IP cool-down is keyed by IPv6 /64 (IPv4 exact). Original
+/// gap: the overrun cool-down (like bans) was keyed on the exact IP and node id.
 /// A new node id is free, and an IPv6 peer can take any address in its /64, so the
 /// cool-down only slows churn; concurrent abuse stays bounded by the netgroup and
 /// pending-handshake caps (8 inbound per netgroup, 8 pending per IP, 64 pending total).
@@ -224,7 +226,12 @@ fn finding_cooldown_is_exact_ip_and_id() {
     let id2 = NodeIdentity::from_seed(&[2; 32]).id();
     n.cool_down(a, id1, now);
     assert!(n.ip_cooling(&a, now) && n.id_cooling(&id1, now));
-    assert!(!n.ip_cooling(&b, now), "same /64 is cooling: fixed?");
+    assert!(n.ip_cooling(&b, now), "same /64 is cooling (R2)");
+    let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+    assert!(!n.ip_cooling(&other, now), "a different /64 is not");
+    let v4: IpAddr = "192.0.2.10".parse().unwrap();
+    n.cool_down(v4, NodeIdentity::from_seed(&[3; 32]).id(), now);
+    assert!(n.ip_cooling(&v4, now) && !n.ip_cooling(&"192.0.2.11".parse().unwrap(), now));
     assert!(!n.id_cooling(&id2, now));
     // Loopback is never IP-cooled (local processes share it).
     let lo: IpAddr = "127.0.0.1".parse().unwrap();
@@ -319,7 +326,8 @@ fn parse_errors_never_echo_any_seed_fragment() {
     }
 }
 
-/// Gap (INFO): `is_deceptive` (logging.rs) is a hand list. Other invisible / format
+/// Fixed (node-ops-r3, R4): escape-by-category (non-alphanumeric non-ASCII, plus blank
+/// fillers). Original gap: `is_deceptive` (logging.rs) was a hand list. Other invisible / format
 /// characters still pass raw: combining grapheme joiner U+034F, variation selector
 /// U+FE0F, Hangul fillers U+115F / U+3164 / U+FFA0, Arabic number sign U+0600 (Cf),
 /// Mongolian free variation selector U+180B. Not exploitable today (no peer free text is
@@ -347,12 +355,13 @@ fn finding_logger_hand_list_misses_some_invisibles() {
         .iter()
         .filter(|c| out.contains(**c))
         .count();
-    assert!(raw > 0, "all escaped: fixed");
+    assert_eq!(raw, 0, "invisible characters escaped by category (R4)");
     // The fixed set is escaped.
     assert!(!out.contains('\u{202E}'));
 }
 
-/// Gap (INFO): a requested block's credit can be used twice. The first delivery removes
+/// Fixed (node-ops-r3, R3): the credit is single-use. Original gap: a requested block's
+/// credit could be used twice. The first delivery removes
 /// the `blocks_in_flight` entry but leaves the id in `asked_blocks` (net.rs:1296-1306),
 /// so a second copy is treated as a "late" solicited reply: no message token
 /// (`solicited`, net.rs:835) and no score. A third copy is `Unrequested`. Bounded to one
@@ -410,9 +419,11 @@ async fn finding_requested_block_credit_is_reusable_once() {
     assert_eq!(a.tip().0, 3, "synced from the raw peer");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let score = || x.net.lock().unwrap().peers.values().map(|p| p.score).max().unwrap_or(999);
-    assert_eq!(score(), 0, "second copy of each requested block was free");
-    let _ = est.send.send(&Message::Block(Box::new(blocks[0].clone()))).await;
-    assert!(wait_for(5, || score() == 10).await, "third copy is Unrequested");
+    assert!(
+        wait_for(5, || score() >= 10).await,
+        "the second copy of a requested block is Unrequested (R3), score {}",
+        score()
+    );
     a.shutdown();
     c.shutdown();
 }
