@@ -321,49 +321,88 @@ pub fn asert(c: &mut Ctx) -> Outcome {
 }
 
 pub fn coinbase_maturity(c: &mut Ctx) -> Outcome {
-    // SPEC §4.6: coinbase maturity 120 blocks (regtest: 10). A fresh wallet mines one block
-    // and immediately spends that coinbase in the next block.
+    // SPEC §4.6: a coinbase from block h is spendable from block h + coinbase_maturity
+    // (120; regtest 10). A fresh wallet mines one block, tries to spend it at once (must be
+    // refused with reason ImmatureCoinbase), is still refused one block early, and the
+    // same tx is admitted and mined exactly at maturity.
+    let maturity = c.params.coinbase_maturity;
+    ensure!(
+        maturity == 10,
+        "regtest coinbase_maturity is {maturity}, SPEC says 10"
+    );
     let fresh = tri!(c.wallet("fresh-miner"));
     let fa = c.addr(fresh);
     let sink = tri!(c.wallet("sink"));
     let sa = c.addr(sink);
+    let ma = c.kv_wallet("miner-a");
     let m = tri!(c.mine_checked(0, &fa));
+    let unlock = m.height + maturity;
     let o = tri!(c.opts(0, fresh));
     let to = tri!(
         bbc_types::Address::decode(&sa, bbc_types::Network::Regtest).map_err(|e| format!("{e:?}"))
     );
-    let res = c.send(
-        0,
+    let tx = tri!(c.sign(
         fresh,
         &o,
         bbc_types::Action::Transfer {
             to,
             amount: bbc_types::Amount(BBC),
-        },
+        }
+    ));
+    let raw = crate::wallet::hex_tx(&tx);
+    let refused = |c: &Ctx, when: &str| -> Result<String, String> {
+        match c.rpc(0).try_send_raw(&raw) {
+            Ok(id) => Err(format!(
+                "BUG-1: immature coinbase spend accepted {when} (txid {id})"
+            )),
+            Err(Err(t)) => Err(format!("transport: {t}")),
+            Err(Ok(e)) => {
+                let d = e.data.clone().unwrap_or_default();
+                if e.code == -32010
+                    && d["reason"] == "ImmatureCoinbase"
+                    && d["detail"]["spendable_from_height"] == unlock
+                {
+                    Ok(e.to_string())
+                } else {
+                    Err(format!("wrong refusal {when}: {e}"))
+                }
+            }
+        }
+    };
+    let first = tri!(refused(c, "in the next block"));
+    // Advance to tip = unlock - 2: the next block (unlock - 1) is still one block early.
+    loop {
+        let (tip, _) = tri!(c.rpc(0).tip());
+        if tip + 2 >= unlock {
+            break;
+        }
+        tri!(c.mine_checked(0, &ma));
+    }
+    tri!(refused(c, "one block before maturity"));
+    tri!(c.mine_checked(0, &ma)); // tip = unlock - 1: the next block is `unlock`
+    let txid = match c.rpc(0).try_send_raw(&raw) {
+        Ok(id) => id,
+        Err(e) => {
+            return Fail(format!(
+                "mature coinbase spend refused at height {unlock}: {:?}",
+                e
+            ));
+        }
+    };
+    let m2 = tri!(c.mine_checked(0, &ma));
+    let included = tri!(c.rpc(0).block(m2.height))["tx_ids"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x == txid.as_str()));
+    ensure!(
+        included && m2.height == unlock,
+        "spend not mined in block {unlock} (block {} included={included})",
+        m2.height
     );
-    let mut included = false;
-    if let Ok(txid) = &res {
-        let ma = c.kv_wallet("miner-a");
-        let m2 = tri!(c.mine_checked(0, &ma));
-        included = tri!(c.rpc(0).block(m2.height))["tx_ids"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|x| x == txid.as_str()));
-    }
-    if included {
-        return Fail(format!(
-            "BUG-1: coinbase from block {} was spent in block {} (maturity {} not enforced; `coinbase_maturity` is never read by the runtime/node)",
-            m.height,
-            m.height + 1,
-            c.params.coinbase_maturity
-        ));
-    }
-    match res {
-        Err(e) if e.contains("-32010") => Pass(format!("immature coinbase spend refused: {e}")),
-        Err(e) => Fail(format!(
-            "inconclusive: the spend failed for another reason: {e}"
-        )),
-        Ok(_) => Fail("spend accepted to the mempool but not mined".into()),
-    }
+    Pass(format!(
+        "coinbase of block {} refused until block {unlock} ({}), then mined in block {unlock}",
+        m.height,
+        crate::http::trunc(&first)
+    ))
 }
 
 pub fn cpu_miner(c: &mut Ctx) -> Outcome {

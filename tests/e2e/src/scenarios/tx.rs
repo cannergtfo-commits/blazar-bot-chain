@@ -148,9 +148,22 @@ pub fn rbf(c: &mut Ctx) -> Outcome {
             amount: Amount(BBC)
         }
     ));
-    let e = c.rpc(0).try_send_raw(&hex_tx(&tx_low));
-    ensure!(e.is_err(), "replacement with a 5% bump accepted");
-    let low_err = format!("{:?}", e.err());
+    // BUG-5: the refusal is TX_REJECTED with reason ReplacementUnderpriced (not the old
+    // reason-less -32007 unavailable).
+    let low_err = match c.rpc(0).try_send_raw(&hex_tx(&tx_low)) {
+        Ok(_) => return crate::report::Fail("replacement with a 5% bump accepted".into()),
+        Err(Err(t)) => return crate::report::Fail(format!("transport: {t}")),
+        Err(Ok(e)) => {
+            let d = e.data.clone().unwrap_or_default();
+            ensure!(
+                e.code == -32010
+                    && d["reason"] == "ReplacementUnderpriced"
+                    && d["detail"]["min_bump_percent"] == 10,
+                "BUG-5: 5% bump refused without the explicit reason: {e}"
+            );
+            e.to_string()
+        }
+    };
     // +100%: replaces
     let mut hi = o;
     hi.tip = 4 * GWEI;
