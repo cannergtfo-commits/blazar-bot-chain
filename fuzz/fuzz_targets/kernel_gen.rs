@@ -10,7 +10,7 @@
 //!   epoch, including zero cnt_cache / cnt_math and period seeds near u64 limits.
 use arbitrary::Arbitrary;
 use bbc_miner_gpu::emulate::{emulate_hash, parse_loop};
-use bbc_miner_gpu::kernel::{Backend, KernelConfig, kernel_source};
+use bbc_miner_gpu::kernel::{Backend, KernelConfig, build_kernel, kernel_source};
 use bbc_pow::progpow::{self, MAX_CNT, PROGPOW_BBC_PROPOSED, bbc_config};
 use libfuzzer_sys::fuzz_target;
 
@@ -40,16 +40,21 @@ fuzz_target!(|i: In| {
     p.period_length = 4;
     p.epoch_length = u64::MAX;
     assert!(progpow::check_params(&p).is_ok());
-    // R-T6-L: `opencl_group.max(16).next_multiple_of(16)` overflows for group > u32::MAX - 15
-    // (panic with overflow checks, wraps to 0 without); pinned in tests/adversarial t6_miner.rs.
+    // Full u32 range: the f98e0a7 group overflow (R-T6-L) is now clamped to 16..=1024.
     let kc = KernelConfig {
         max_results: i.max_results,
-        opencl_group: i.group % (1 << 16),
+        opencl_group: i.group,
     };
+    assert!((16..=1024).contains(&kc.group()) && kc.group().is_multiple_of(16));
+    assert!((1..=64).contains(&kc.max_results()));
     let mut loops = Vec::new();
     for b in [Backend::Cuda, Backend::OpenCl, Backend::HostC] {
-        let s = kernel_source(b, &p, i.seed, &kc);
-        assert_eq!(s, kernel_source(b, &p, i.seed, &kc), "non-deterministic");
+        let s = kernel_source(b, &p, i.seed, &kc).expect("in-range params must build");
+        assert_eq!(
+            s,
+            kernel_source(b, &p, i.seed, &kc).expect("build"),
+            "non-deterministic"
+        );
         assert!(!s.contains('@'), "unreplaced placeholder");
         assert!(s.contains(&format!(
             "cnt_dag={} cnt_cache={} cnt_math={}",
@@ -59,8 +64,21 @@ fuzz_target!(|i: In| {
             loops.push(parse_loop(&s).expect("generated loop must parse"));
         }
     }
-    let src_c = kernel_source(Backend::Cuda, &p, i.seed, &kc);
-    let src_o = kernel_source(Backend::OpenCl, &p, i.seed, &kc);
+    let src_c = kernel_source(Backend::Cuda, &p, i.seed, &kc).expect("build");
+    let src_o = kernel_source(Backend::OpenCl, &p, i.seed, &kc).expect("build");
+    // Every OpenCL DAG split (1..=16 buffers) also builds and keeps the same loop.
+    for parts in [2u32, 3, 16] {
+        let k = build_kernel(Backend::OpenCl, &p, i.seed, &kc, parts).expect("split build");
+        assert!(
+            !k.text().contains('@'),
+            "unreplaced placeholder ({parts} parts)"
+        );
+        assert_eq!(
+            parse_loop(k.text()).expect("parse"),
+            loops[1],
+            "split changes the loop"
+        );
+    }
     if !i.check_hash || i.seed > u64::MAX / 4 {
         return;
     }
