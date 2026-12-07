@@ -303,7 +303,7 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
         ticks = ticks.wrapping_add(1);
         let targets: Vec<(SocketAddr, bool)> = {
             let mut n = lock(&node.net);
-            if ticks % 120 == 0 {
+            if ticks.is_multiple_of(120) {
                 n.bans.expire(Instant::now());
             }
             let connected: HashSet<SocketAddr> = n.peers.values().map(|p| p.addr).collect();
