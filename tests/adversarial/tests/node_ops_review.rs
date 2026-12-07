@@ -277,7 +277,7 @@ fn logger_never_splits_a_line_on_controls() {
 /// Fixed (node-ops-r2, N7; was INFO): `clean()` also escapes bidi controls/isolates,
 /// zero-width/invisible format characters and U+2028/U+2029, in text and JSON.
 #[test]
-fn finding_logger_passes_bidi_and_unicode_line_separators() {
+fn logger_escapes_bidi_and_unicode_line_separators() {
     let v = "x\u{202E}y\u{2028}z";
     // Text: a value without whitespace is written unquoted, so the override stays raw
     // (with whitespace it is Debug-quoted and escaped).
@@ -312,7 +312,7 @@ fn seed_redacted_in_debug_and_validation_errors() {
 /// the parser message (no source snippet); a `node_key_seed` line is reported as
 /// "value redacted", and long hex runs are redacted.
 #[test]
-fn finding_toml_parse_error_echoes_the_seed_line() {
+fn toml_parse_error_redacts_the_seed_line() {
     let seed = test_seed(0xcd);
     let e =
         NodeConfig::from_toml(&format!("node_key_seed = \"{seed}\nlisten = true\n")).unwrap_err();
@@ -390,7 +390,7 @@ async fn finding_loopback_proxy_inherits_loopback_privileges() {
 /// and, past `OVERRUN_LIMIT`, disconnected with a cool-down but never banned. Bans stay for
 /// provably invalid data. Regression: bbc-node tests/net.rs `*_with_default_limits_bans_nobody`.
 #[test]
-fn finding_rate_limited_alone_bans() {
+fn rate_limited_is_not_scored() {
     use bbc_p2p::policy::{BAN_THRESHOLD, Violation, penalty};
     assert_eq!(
         penalty(Violation::RateLimited),
@@ -418,7 +418,7 @@ fn finding_rate_limited_alone_bans() {
 /// (or load one lazily in `state_at`), and keep `state_snapshots_kept *
 /// state_snapshot_interval >= max_reorg_depth` (validate it).
 #[tokio::test]
-async fn finding_restart_leaves_one_reorg_base() {
+async fn restart_seeds_older_reorg_bases() {
     let dir = test_dir("bases");
     let g = unix_now() - SPACING * 210;
     let mut c0 = conf(&dir, g, false);

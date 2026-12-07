@@ -1,6 +1,6 @@
 //! Review of node-ops-r5 @ 52a6a0c (`canonical_ip` / `ip_key`): NAT64 / IPv4-compatible
 //! mapping scope, the `::` / `::1` key collision, /64 ban reach. Defense-in-depth only.
-//! `finding_*` tests pass while the gap exists.
+//! Flipped `finding_*` names were renamed after the node-ops-r6 fixes (R5N-e).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use bbc_node::NodeConfig;
@@ -41,49 +41,44 @@ fn only_the_nat64_well_known_prefix_maps_to_ipv4() {
     }
 }
 
-/// FINDING R5N-a (LOW, new in r5): the embedded IPv4 is mapped whatever it is, so the
-/// NAT64 / compat forms of loopback (and of private ranges) become 127.0.0.1 / 10.x.
-/// RFC 6052 §3.1 forbids the WKP for non-global IPv4. A peer sourcing
-/// `64:ff9b::127.0.0.1` or `::127.0.0.1` gets loopback treatment: never IP-cooled, and
-/// banned by node id only (rotatable). Before r5 these stayed IPv6 and were keyed by /64.
-/// Reaching a node from such a source needs a local translator or a misrouted link, so
-/// this is defense-in-depth. Fix: map only when the IPv4 is global (else keep IPv6).
+/// FIXED (node-ops-r6, R5N-a): NAT64 / compat forms map to IPv4 only when the embedded
+/// address is global. Loopback and private stay IPv6, so they do not get loopback/private
+/// treatment. IPv4-mapped (`::ffff:…`) is unchanged (`to_canonical`).
 #[test]
-fn finding_nat64_and_compat_forms_of_loopback_get_loopback_treatment() {
+fn nat64_and_compat_non_global_ipv4_stay_ipv6() {
     for s in ["64:ff9b::127.0.0.1", "::127.0.0.1", "64:ff9b::127.9.9.9"] {
-        assert!(canonical_ip(ip(s)).is_loopback(), "{s}");
+        let c = canonical_ip(ip(s));
+        assert!(matches!(c, IpAddr::V6(_)), "{s} -> {c}");
+        assert!(!c.is_loopback(), "{s}");
         let now = Instant::now();
         let mut n = NetState::new(&NodeConfig::default(), 1);
         n.cool_down(ip(s), id(1), now);
-        assert!(
-            !n.ip_cooling(&ip(s), now),
-            "{s}: loopback is never IP-cooled"
-        );
+        assert!(n.ip_cooling(&ip(s), now), "{s}: keyed as IPv6, is cooled");
+        assert!(!n.ip_cooling(&ip("127.0.0.1"), now), "{s} must not cool loopback");
     }
-    assert_eq!(canonical_ip(ip("64:ff9b::10.1.2.3")), ip("10.1.2.3"));
-    assert_eq!(canonical_ip(ip("::192.168.0.1")), ip("192.168.0.1"));
+    assert!(matches!(canonical_ip(ip("64:ff9b::10.1.2.3")), IpAddr::V6(_)));
+    assert!(matches!(canonical_ip(ip("::192.168.0.1")), IpAddr::V6(_)));
+    assert_eq!(canonical_ip(ip("64:ff9b::198.51.100.7")), ip("198.51.100.7"));
+    assert!(canonical_ip(ip("::ffff:127.0.0.1")).is_loopback());
 }
 
-/// Known residual (confirmed) extended to bans: `ip_key(::) == ip_key(::1) == ::/64`, and
-/// `ip_banned` (unlike `ip_cooling`) has no loopback exemption. An IP ban on any
-/// non-loopback `::/64` address that does not canonicalize to IPv4 (e.g. `::1:0:0:1`)
-/// makes `::1` inbound banned (the accept loop checks `ip_banned` first). Unspecified
-/// `::` never completes a QUIC handshake (no return path), and `::/64` is not routed, so
-/// only a local process can trigger it. INFO.
+/// FIXED (node-ops-r6, R5N-b): `ip_banned` is false for loopback, so a ban in `::/64`
+/// (`::1:0:0:1`) does not refuse `::1`. The keys still collide; the exemption is on
+/// lookup. `ip_cooling` was already exempt (R4N-b).
 #[test]
-fn finding_ban_in_zero_64_covers_ipv6_loopback() {
+fn loopback_is_never_ip_banned() {
     assert_eq!(ip_key(ip("::")), ip_key(ip("::1")));
     assert_eq!(ip_key(ip("::1:0:0:1")), ip_key(ip("::1")));
     let now = Instant::now();
     let mut n = NetState::new(&NodeConfig::default(), 1);
     n.bans
         .ban(ip("::1:0:0:1"), None, now, Duration::from_secs(60));
+    assert!(n.bans.ip_banned(&ip("::1:0:0:1"), now));
     assert!(
-        n.bans.ip_banned(&ip("::1"), now),
-        "::1 banned via its /64 key"
+        !n.bans.ip_banned(&ip("::1"), now),
+        "::1 is not IP-banned via its /64 key"
     );
     assert!(!n.bans.ip_banned(&ip("127.0.0.1"), now));
-    // `ip_cooling` is exempt (R4N-b fixed).
     n.cool_down(ip("::1:0:0:1"), id(2), now);
     assert!(!n.ip_cooling(&ip("::1"), now));
 }
