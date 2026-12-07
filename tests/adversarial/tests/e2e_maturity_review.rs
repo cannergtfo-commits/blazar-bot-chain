@@ -478,7 +478,10 @@ mod node {
         let t0 = Instant::now();
         let evicted = x.chain.lock().unwrap().revalidate_senders(&senders);
         let dt = t0.elapsed();
-        assert_eq!(evicted, 0, "nothing changed for the sender: nothing evicted");
+        assert_eq!(
+            evicted, 0,
+            "nothing changed for the sender: nothing evicted"
+        );
         assert_eq!(
             x.chain.lock().unwrap().mempool.sender_txs(&a.addr).len(),
             k as usize,
