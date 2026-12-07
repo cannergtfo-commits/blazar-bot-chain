@@ -62,7 +62,9 @@ pub const KNOWN_BUGS: &[(&str, &str)] = &[("M6", "BUG-1"), ("A7", "BUG-6")];
 
 impl Report {
     pub fn wants(&self, area: &str) -> bool {
-        self.only.as_ref().is_none_or(|o| o.iter().any(|a| a.eq_ignore_ascii_case(area)))
+        self.only
+            .as_ref()
+            .is_none_or(|o| o.iter().any(|a| a.eq_ignore_ascii_case(area)))
     }
 
     pub fn run(&mut self, id: &str, area: &str, name: &str, f: impl FnOnce() -> Outcome) {
@@ -88,10 +90,26 @@ impl Report {
             Outcome::NotImpl(d) => (St::NotImpl, d),
             Outcome::Skip(d) => (St::Skip, d),
         };
-        let known = if st == St::Fail { KNOWN_BUGS.iter().find(|(k, _)| *k == id).map(|(_, b)| *b) } else { None };
+        let known = if st == St::Fail {
+            KNOWN_BUGS.iter().find(|(k, _)| *k == id).map(|(_, b)| *b)
+        } else {
+            None
+        };
         let secs = t.elapsed().as_secs_f64();
-        eprintln!("[e2e] {id} {} ({secs:.1}s) {}", st.label(), crate::http::trunc(&detail));
-        self.rows.push(Row { id: id.into(), area: area.into(), name: name.into(), st, detail, secs, known });
+        eprintln!(
+            "[e2e] {id} {} ({secs:.1}s) {}",
+            st.label(),
+            crate::http::trunc(&detail)
+        );
+        self.rows.push(Row {
+            id: id.into(),
+            area: area.into(),
+            name: name.into(),
+            st,
+            detail,
+            secs,
+            known,
+        });
     }
 
     pub fn count(&self, st: St) -> usize {
@@ -99,7 +117,10 @@ impl Report {
     }
 
     pub fn unexpected_failures(&self) -> usize {
-        self.rows.iter().filter(|r| r.st == St::Fail && r.known.is_none()).count()
+        self.rows
+            .iter()
+            .filter(|r| r.st == St::Fail && r.known.is_none())
+            .count()
     }
 
     pub fn table(&self) -> String {
@@ -111,8 +132,15 @@ impl Report {
                 None => r.st.label().to_string(),
             };
             let d = r.detail.replace('|', "\\|").replace('\n', " ");
-            let d = if d.len() > 400 { format!("{}...", &d[..400]) } else { d };
-            s.push_str(&format!("| {} | {} | {} | {} | {:.1}s | {} |\n", r.id, r.area, r.name, res, r.secs, d));
+            let d = if d.len() > 400 {
+                format!("{}...", &d[..400])
+            } else {
+                d
+            };
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {:.1}s | {} |\n",
+                r.id, r.area, r.name, res, r.secs, d
+            ));
         }
         s.push_str(&format!(
             "\nTotals: {} PASS, {} FAIL ({} known bug), {} NOT-IMPLEMENTED, {} SKIP\n",
@@ -126,7 +154,10 @@ impl Report {
     }
 
     pub fn print_plain(&self) {
-        println!("\n{:<5} {:<10} {:<58} {:<16} {:>7}", "ID", "AREA", "CHECK", "RESULT", "TIME");
+        println!(
+            "\n{:<5} {:<10} {:<58} {:<16} {:>7}",
+            "ID", "AREA", "CHECK", "RESULT", "TIME"
+        );
         println!("{}", "-".repeat(100));
         for r in &self.rows {
             let res = match r.known {
@@ -134,7 +165,10 @@ impl Report {
                 None => r.st.label().to_string(),
             };
             let name: String = r.name.chars().take(58).collect();
-            println!("{:<5} {:<10} {:<58} {:<16} {:>6.1}s", r.id, r.area, name, res, r.secs);
+            println!(
+                "{:<5} {:<10} {:<58} {:<16} {:>6.1}s",
+                r.id, r.area, name, res, r.secs
+            );
         }
         println!("{}", "-".repeat(100));
         println!(

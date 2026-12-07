@@ -23,7 +23,11 @@ impl std::fmt::Debug for Wallet {
 
 /// Cheap Argon2id parameters: these are throwaway regtest keys, the KDF cost is not the
 /// point of the test (the format and round trip are).
-const TEST_KDF: KdfParams = KdfParams { m_cost_kib: 8 * 1024, t_cost: 1, p_cost: 1 };
+const TEST_KDF: KdfParams = KdfParams {
+    m_cost_kib: 8 * 1024,
+    t_cost: 1,
+    p_cost: 1,
+};
 
 impl Wallet {
     /// Fresh random wallet; its seed is written encrypted to `dir/<name>.key` (0600).
@@ -32,25 +36,42 @@ impl Wallet {
         let addr = bbc_sdk::sign::address(&kp);
         let path = dir.join(format!("{name}.key"));
         let pw = password(name);
-        let blob = encrypt_seed(&kp.secret_seed(), pw.as_bytes(), TEST_KDF).map_err(|e| format!("keystore: {e:?}"))?;
+        let blob = encrypt_seed(&kp.secret_seed(), pw.as_bytes(), TEST_KDF)
+            .map_err(|e| format!("keystore: {e:?}"))?;
         write_private(&path, &blob)?;
-        Ok(Wallet { name: name.into(), kp, addr, keystore: Some(path) })
+        Ok(Wallet {
+            name: name.into(),
+            kp,
+            addr,
+            keystore: Some(path),
+        })
     }
 
     /// Re-open from the keystore file.
     pub fn open(name: &str, path: &Path) -> Result<Wallet, String> {
         let blob = std::fs::read(path).map_err(|e| format!("read keystore: {e}"))?;
-        let seed = decrypt_seed(&blob, password(name).as_bytes()).map_err(|e| format!("decrypt: {e:?}"))?;
+        let seed = decrypt_seed(&blob, password(name).as_bytes())
+            .map_err(|e| format!("decrypt: {e:?}"))?;
         let kp = MlDsa65Keypair::from_secret_seed(&seed);
         let addr = bbc_sdk::sign::address(&kp);
-        Ok(Wallet { name: name.into(), kp, addr, keystore: Some(path.to_path_buf()) })
+        Ok(Wallet {
+            name: name.into(),
+            kp,
+            addr,
+            keystore: Some(path.to_path_buf()),
+        })
     }
 
     pub fn address(&self) -> String {
         self.addr.encode(Network::Regtest)
     }
 
-    pub fn sign_body(&self, body: TxBody, genesis: &Hash32, include_pk: bool) -> Result<SignedTx, String> {
+    pub fn sign_body(
+        &self,
+        body: TxBody,
+        genesis: &Hash32,
+        include_pk: bool,
+    ) -> Result<SignedTx, String> {
         bbc_sdk::sign::sign(&self.kp, body, genesis, include_pk).map_err(|e| format!("sign: {e:?}"))
     }
 }
@@ -69,12 +90,17 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .mode(0o600)
         .open(path)
         .map_err(|e| format!("create keystore: {e}"))?;
-    f.write_all(bytes).map_err(|e| format!("write keystore: {e}"))
+    f.write_all(bytes)
+        .map_err(|e| format!("write keystore: {e}"))
 }
 
 pub fn private_dir(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(|e| format!("mkdir: {e}"))
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("mkdir: {e}"))
 }
 
 /// Everything a test needs to build a tx.
@@ -97,7 +123,11 @@ pub fn body(w: &Wallet, o: &TxOpts, action: Action) -> TxBody {
         o.valid_until,
         Address([0; 32]),
         Amount(0),
-        FeeParams { max_fee_per_gas: o.max_fee, max_priority_fee_per_gas: o.tip, gas_limit: o.gas_limit },
+        FeeParams {
+            max_fee_per_gas: o.max_fee,
+            max_priority_fee_per_gas: o.tip,
+            gas_limit: o.gas_limit,
+        },
     );
     b.action = action;
     b.max_storage_deposit = o.max_storage_deposit;
@@ -140,11 +170,16 @@ pub fn self_test(w: &Wallet, genesis: &Hash32) -> Result<(), String> {
     let msg = b"bbc e2e message";
     let sig = w.kp.sign(msg, contexts::TX).map_err(|e| format!("{e:?}"))?;
     let pk = w.kp.public_key();
-    if pk.len() != SigScheme::MlDsa65.public_key_len() || sig.len() != SigScheme::MlDsa65.signature_len() {
+    if pk.len() != SigScheme::MlDsa65.public_key_len()
+        || sig.len() != SigScheme::MlDsa65.signature_len()
+    {
         return Err("ML-DSA-65 sizes".into());
     }
-    bbc_crypto::verify_signature(SigScheme::MlDsa65, &pk, msg, contexts::TX, &sig).map_err(|e| format!("verify: {e:?}"))?;
-    if bbc_crypto::verify_signature(SigScheme::MlDsa65, &pk, msg, contexts::P2P_HANDSHAKE, &sig).is_ok() {
+    bbc_crypto::verify_signature(SigScheme::MlDsa65, &pk, msg, contexts::TX, &sig)
+        .map_err(|e| format!("verify: {e:?}"))?;
+    if bbc_crypto::verify_signature(SigScheme::MlDsa65, &pk, msg, contexts::P2P_HANDSHAKE, &sig)
+        .is_ok()
+    {
         return Err("signature valid under another context".into());
     }
     if bbc_crypto::verify_signature(SigScheme::MlDsa65, &pk, b"other", contexts::TX, &sig).is_ok() {
@@ -156,13 +191,39 @@ pub fn self_test(w: &Wallet, genesis: &Hash32) -> Result<(), String> {
         return Err("bit-flipped signature verified".into());
     }
     // tx signature binds chain id + genesis
-    let o = TxOpts { chain_id: 0xBBC0_0003, nonce: 0, valid_until: 10, gas_limit: 300_000, max_fee: 10, tip: 1, max_storage_deposit: 0 };
-    let tx = w.sign_body(body(w, &o, Action::Transfer { to: w.addr, amount: Amount(1) }), genesis, true)?;
-    tx.verify_with_key(o.chain_id, genesis, SigScheme::MlDsa65, &pk).map_err(|e| format!("tx verify: {e:?}"))?;
-    if tx.verify_with_key(o.chain_id, &Hash32([7; 32]), SigScheme::MlDsa65, &pk).is_ok() {
+    let o = TxOpts {
+        chain_id: 0xBBC0_0003,
+        nonce: 0,
+        valid_until: 10,
+        gas_limit: 300_000,
+        max_fee: 10,
+        tip: 1,
+        max_storage_deposit: 0,
+    };
+    let tx = w.sign_body(
+        body(
+            w,
+            &o,
+            Action::Transfer {
+                to: w.addr,
+                amount: Amount(1),
+            },
+        ),
+        genesis,
+        true,
+    )?;
+    tx.verify_with_key(o.chain_id, genesis, SigScheme::MlDsa65, &pk)
+        .map_err(|e| format!("tx verify: {e:?}"))?;
+    if tx
+        .verify_with_key(o.chain_id, &Hash32([7; 32]), SigScheme::MlDsa65, &pk)
+        .is_ok()
+    {
         return Err("tx signature valid under another genesis".into());
     }
-    if tx.verify_with_key(0xBBC0_0002, genesis, SigScheme::MlDsa65, &pk).is_ok() {
+    if tx
+        .verify_with_key(0xBBC0_0002, genesis, SigScheme::MlDsa65, &pk)
+        .is_ok()
+    {
         return Err("tx signature valid under another chain id".into());
     }
     // canonical encoding round trip

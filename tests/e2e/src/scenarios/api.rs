@@ -18,7 +18,11 @@ pub fn rpc_vs_rest(c: &mut Ctx) -> Outcome {
     let mut txid = None;
     for k in (1..=h).rev() {
         let b = tri!(c.rpc(0).block(k));
-        if let Some(t) = b["tx_ids"].as_array().and_then(|a| a.first()).and_then(Value::as_str) {
+        if let Some(t) = b["tx_ids"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+        {
             heights.push(k);
             txid = Some(t.to_string());
             break;
@@ -44,8 +48,13 @@ pub fn rpc_vs_rest(c: &mut Ctx) -> Outcome {
         for &k in &heights {
             let b = tri!(r.rest_json(&format!("/v1/blocks/{k}")));
             // by id too
-            let by_id = tri!(r.rest_json(&format!("/v1/blocks/{}", b["id"].as_str().unwrap_or(""))));
-            ensure!(by_id == b, "block {k} by id != by height on {}", c.net.nodes[i].name);
+            let by_id =
+                tri!(r.rest_json(&format!("/v1/blocks/{}", b["id"].as_str().unwrap_or(""))));
+            ensure!(
+                by_id == b,
+                "block {k} by id != by height on {}",
+                c.net.nodes[i].name
+            );
             rest.push(b);
         }
         rest.push(tri!(r.rest_json(&format!("/v1/txs/{txid}"))));
@@ -63,15 +72,26 @@ pub fn rpc_vs_rest(c: &mut Ctx) -> Outcome {
                     o.remove("confirmations");
                 }
             }
-            ensure!(a == b, "{} item {k}: REST {b} != node A JSON-RPC {a}", c.net.nodes[i].name);
+            ensure!(
+                a == b,
+                "{} item {k}: REST {b} != node A JSON-RPC {a}",
+                c.net.nodes[i].name
+            );
             compared += 1;
         }
-        ensure!(rpc_chain == reference[0], "chainInfo differs on {}", c.net.nodes[i].name);
+        ensure!(
+            rpc_chain == reference[0],
+            "chainInfo differs on {}",
+            c.net.nodes[i].name
+        );
         let tb = tri!(r.rest_json(&format!("/v1/accounts/{w1}/tokens")));
         ensure!(tb["items"].is_array(), "tokens page {tb}");
     }
     let bal = tri!(c.rpc(0).call("bbc_getBalance", json!([w1])));
-    ensure!(bal["ticker"] == "BBC" && u128_of(&bal["base_units"]) > 0, "balance shape {bal}");
+    ensure!(
+        bal["ticker"] == "BBC" && u128_of(&bal["base_units"]) > 0,
+        "balance shape {bal}"
+    );
     Pass(format!(
         "{compared} REST responses on {} nodes equal node A's JSON-RPC answers (chain, blocks by height and id, tx, receipt, account, balance, fees)",
         c.active.len()
@@ -83,8 +103,18 @@ pub fn simulate_matches(c: &mut Ctx) -> Outcome {
     let sink = c.kv_wallet("sim-sink");
     let r = c.rpc(0);
     let o = tri!(c.opts(0, w1));
-    let to = tri!(bbc_types::Address::decode(&sink, bbc_types::Network::Regtest).map_err(|e| format!("{e:?}")));
-    let t = tri!(c.sign(w1, &o, bbc_types::Action::Transfer { to, amount: bbc_types::Amount(BBC) }));
+    let to = tri!(
+        bbc_types::Address::decode(&sink, bbc_types::Network::Regtest)
+            .map_err(|e| format!("{e:?}"))
+    );
+    let t = tri!(c.sign(
+        w1,
+        &o,
+        bbc_types::Action::Transfer {
+            to,
+            amount: bbc_types::Amount(BBC)
+        }
+    ));
     let hexed = crate::wallet::hex_tx(&t);
     let sim = tri!(r.call("bbc_simulate", json!([hexed])));
     ensure!(sim["ok"] == true, "simulate {sim}");
@@ -94,15 +124,40 @@ pub fn simulate_matches(c: &mut Ctx) -> Outcome {
     let m = tri!(c.mine_checked(0, &ma));
     let rc = tri!(r.receipt(&id));
     let blk = tri!(r.block(m.height));
-    ensure!(sim["gas_used"] == rc["gas_used"], "simulated gas {} != executed {}", sim["gas_used"], rc["gas_used"]);
-    ensure!(sim["base_fee_to_vault"] == rc["base_fee_to_vault"] && sim["tip_to_miner"] == rc["tip_to_miner"], "simulated fees != executed: {sim} vs {rc}");
-    ensure!(crate::client::u128_of(&est["next_base_fee"]) == crate::client::u128_of(&blk["base_fee"]) && crate::client::u128_of(&blk["base_fee"]) > 0, "estimateFee next_base_fee {} != block base fee {}", est["next_base_fee"], blk["base_fee"]);
+    ensure!(
+        sim["gas_used"] == rc["gas_used"],
+        "simulated gas {} != executed {}",
+        sim["gas_used"],
+        rc["gas_used"]
+    );
+    ensure!(
+        sim["base_fee_to_vault"] == rc["base_fee_to_vault"]
+            && sim["tip_to_miner"] == rc["tip_to_miner"],
+        "simulated fees != executed: {sim} vs {rc}"
+    );
+    ensure!(
+        crate::client::u128_of(&est["next_base_fee"]) == crate::client::u128_of(&blk["base_fee"])
+            && crate::client::u128_of(&blk["base_fee"]) > 0,
+        "estimateFee next_base_fee {} != block base fee {}",
+        est["next_base_fee"],
+        blk["base_fee"]
+    );
     // a failing simulation explains itself and is not relayed
     let mut o2 = tri!(c.opts(0, w1));
     o2.nonce += 5;
-    let bad = tri!(c.sign(w1, &o2, bbc_types::Action::Transfer { to, amount: bbc_types::Amount(1) }));
+    let bad = tri!(c.sign(
+        w1,
+        &o2,
+        bbc_types::Action::Transfer {
+            to,
+            amount: bbc_types::Amount(1)
+        }
+    ));
     let sim2 = tri!(r.call("bbc_simulate", json!([crate::wallet::hex_tx(&bad)])));
-    ensure!(sim2["ok"] == false && sim2["error"]["reason"].is_string(), "failing simulate {sim2}");
+    ensure!(
+        sim2["ok"] == false && sim2["error"]["reason"].is_string(),
+        "failing simulate {sim2}"
+    );
     Pass(format!(
         "bbc_simulate gas/fees == executed receipt ({} gas); estimateFee next_base_fee == next block's base fee; failing simulation reports `{}`",
         rc["gas_used"],
@@ -112,10 +167,20 @@ pub fn simulate_matches(c: &mut Ctx) -> Outcome {
 
 pub fn sse(c: &mut Ctx) -> Outcome {
     let r = c.rpc(2);
-    let addr: std::net::SocketAddr = tri!(r.base.trim_start_matches("http://").parse::<std::net::SocketAddr>().map_err(|e| e.to_string()));
+    let addr: std::net::SocketAddr = tri!(
+        r.base
+            .trim_start_matches("http://")
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| e.to_string())
+    );
     let mut s = tri!(std::net::TcpStream::connect(addr).map_err(|e| e.to_string()));
     s.set_read_timeout(Some(Duration::from_secs(20))).ok();
-    tri!(s.write_all(b"GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n").map_err(|e| e.to_string()));
+    tri!(
+        s.write_all(
+            b"GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .map_err(|e| e.to_string())
+    );
     let mut rd = BufReader::new(s);
     let mut events: Vec<Value> = Vec::new();
     let mut mined = None;
@@ -126,21 +191,31 @@ pub fn sse(c: &mut Ctx) -> Outcome {
         if rd.read_line(&mut line).unwrap_or(0) == 0 {
             break;
         }
-        if let Some(d) = line.trim().strip_prefix("data:") {
-            if let Ok(v) = serde_json::from_str::<Value>(d.trim()) {
-                events.push(v);
-                if events.len() == 1 {
-                    let ma = c.kv_wallet("miner-a");
-                    mined = Some(tri!(c.mine_checked(0, &ma)));
-                }
+        if let Some(d) = line.trim().strip_prefix("data:")
+            && let Ok(v) = serde_json::from_str::<Value>(d.trim())
+        {
+            events.push(v);
+            if events.len() == 1 {
+                let ma = c.kv_wallet("miner-a");
+                mined = Some(tri!(c.mine_checked(0, &ma)));
             }
         }
     }
     let _ = rd.get_mut().read(&mut [0u8; 1]);
     let m = tri!(mined.ok_or("no first SSE event"));
     ensure!(events.len() == 2, "SSE gave {} events", events.len());
-    ensure!(events[1]["height"].as_u64() == Some(m.height) && events[1]["id"].as_str() == Some(m.block_id.as_str()), "SSE head {} != mined {} {}", events[1], m.height, m.block_id);
-    Pass(format!("GET /v1/events on node C streamed the current head, then head {} mined on node A (relayed)", m.height))
+    ensure!(
+        events[1]["height"].as_u64() == Some(m.height)
+            && events[1]["id"].as_str() == Some(m.block_id.as_str()),
+        "SSE head {} != mined {} {}",
+        events[1],
+        m.height,
+        m.block_id
+    );
+    Pass(format!(
+        "GET /v1/events on node C streamed the current head, then head {} mined on node A (relayed)",
+        m.height
+    ))
 }
 
 fn mcp_roundtrip(bin: &std::path::Path, reqs: &[Value]) -> Result<Vec<Value>, String> {
@@ -158,7 +233,10 @@ fn mcp_roundtrip(bin: &std::path::Path, reqs: &[Value]) -> Result<Vec<Value>, St
     }
     drop(child.stdin.take());
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect())
 }
 
 pub fn mcp(c: &mut Ctx) -> Outcome {
@@ -172,21 +250,59 @@ pub fn mcp(c: &mut Ctx) -> Outcome {
         json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"admin_peers","arguments":{}}}),
     ];
     let res = tri!(mcp_roundtrip(&bin, &reqs));
-    let by_id = |i: i64| res.iter().find(|v| v["id"].as_i64() == Some(i)).cloned().unwrap_or(Value::Null);
-    let tools: Vec<String> = by_id(2)["result"]["tools"].as_array().cloned().unwrap_or_default().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+    let by_id = |i: i64| {
+        res.iter()
+            .find(|v| v["id"].as_i64() == Some(i))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let tools: Vec<String> = by_id(2)["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
     ensure!(!tools.is_empty(), "no MCP tools: {res:?}");
-    for want in ["bbc_chain_info", "bbc_get_block", "bbc_get_balance", "bbc_simulate", "bbc_estimate_fee"] {
-        ensure!(tools.iter().any(|t| t == want), "MCP tool {want} missing from {tools:?}");
+    for want in [
+        "bbc_chain_info",
+        "bbc_get_block",
+        "bbc_get_balance",
+        "bbc_simulate",
+        "bbc_estimate_fee",
+    ] {
+        ensure!(
+            tools.iter().any(|t| t == want),
+            "MCP tool {want} missing from {tools:?}"
+        );
     }
-    ensure!(!tools.iter().any(|t| t.starts_with("admin") || t.contains("send_raw") || t.contains("submit_work") || t.contains("subscribe")), "MCP exposes admin/write/subscribe tools by default: {tools:?}");
+    ensure!(
+        !tools.iter().any(|t| t.starts_with("admin")
+            || t.contains("send_raw")
+            || t.contains("submit_work")
+            || t.contains("subscribe")),
+        "MCP exposes admin/write/subscribe tools by default: {tools:?}"
+    );
     let call = by_id(3);
-    ensure!(call["result"]["structuredContent"]["untrusted_chain_data"] == true, "chain data not marked untrusted: {call}");
+    ensure!(
+        call["result"]["structuredContent"]["untrusted_chain_data"] == true,
+        "chain data not marked untrusted: {call}"
+    );
     let text = call["result"]["content"][0]["text"].as_str().unwrap_or("");
-    ensure!(text.contains("<untrusted-chain-data>"), "MCP text not fenced: {text}");
+    ensure!(
+        text.contains("<untrusted-chain-data>"),
+        "MCP text not fenced: {text}"
+    );
     let w = by_id(4);
-    ensure!(w.get("error").is_some() || w["result"]["isError"] == true, "write tool callable without --allow-writes: {w}");
+    ensure!(
+        w.get("error").is_some() || w["result"]["isError"] == true,
+        "write tool callable without --allow-writes: {w}"
+    );
     let a = by_id(5);
-    ensure!(a.get("error").is_some() || a["result"]["isError"] == true, "admin tool callable: {a}");
+    ensure!(
+        a.get("error").is_some() || a["result"]["isError"] == true,
+        "admin tool callable: {a}"
+    );
     c.kv.insert("mcp_tools".into(), tools.len().to_string());
     Pass(format!(
         "bbc-mcp-dev (stdio, in-memory mock chain): {} read tools derived from the RPC table, no admin/write/subscribe tools by default, results fenced and marked untrusted_chain_data",

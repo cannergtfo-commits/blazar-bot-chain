@@ -21,7 +21,7 @@ MODE=local
 if [[ "${1:-}" == "remote" || "${1:-}" == "local" ]]; then MODE="$1"; shift; fi
 
 echo "[e2e] building harness ($HARNESS_TARGET)" >&2
-(cd "$ROOT/tests/e2e" && CARGO_TARGET_DIR="$HARNESS_TARGET" cargo build --quiet)
+(cd "$ROOT/tests/e2e" && CARGO_TARGET_DIR="$HARNESS_TARGET" cargo build --quiet --locked)
 HARNESS="$HARNESS_TARGET/debug/bbc-e2e"
 
 if [[ "$MODE" == remote ]]; then
@@ -29,7 +29,7 @@ if [[ "$MODE" == remote ]]; then
 fi
 
 echo "[e2e] building bbc-node, bbc-miner, bbc-mcp-dev (release, $CARGO_TARGET_DIR)" >&2
-(cd "$ROOT" && cargo build --quiet --release -p bbc-node -p bbc-miner -p bbc-mcp)
+(cd "$ROOT" && cargo build --quiet --locked --release -p bbc-node -p bbc-miner -p bbc-mcp)
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bbc-e2e.XXXXXX")"
 chmod 700 "$WORK"

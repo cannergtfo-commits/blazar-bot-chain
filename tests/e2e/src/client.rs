@@ -48,7 +48,10 @@ pub fn calls_made() -> u64 {
 
 impl Client {
     pub fn new(base: &str) -> Self {
-        Client { base: base.trim_end_matches('/').to_string(), id: AtomicU64::new(1) }
+        Client {
+            base: base.trim_end_matches('/').to_string(),
+            id: AtomicU64::new(1),
+        }
     }
 
     /// Raw JSON-RPC call: Ok(result) or Err(Ok(rpc error)) / Err(Err(transport)).
@@ -61,11 +64,17 @@ impl Client {
         if let Some(e) = v.get("error") {
             return Err(Ok(RpcErr {
                 code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                message: e.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+                message: e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 data: e.get("data").cloned(),
             }));
         }
-        v.get("result").cloned().ok_or_else(|| Err(format!("no result: {}", http::trunc(&v.to_string()))))
+        v.get("result")
+            .cloned()
+            .ok_or_else(|| Err(format!("no result: {}", http::trunc(&v.to_string()))))
     }
 
     /// Call, mapping every failure to a string.
@@ -79,7 +88,10 @@ impl Client {
     /// Expect an RPC error and return it.
     pub fn call_err(&self, method: &str, params: Value) -> Result<RpcErr, String> {
         match self.try_call(method, params) {
-            Ok(v) => Err(format!("{method}: expected an error, got {}", http::trunc(&v.to_string()))),
+            Ok(v) => Err(format!(
+                "{method}: expected an error, got {}",
+                http::trunc(&v.to_string())
+            )),
             Err(Ok(e)) => Ok(e),
             Err(Err(t)) => Err(format!("{method}: transport: {t}")),
         }
@@ -92,7 +104,11 @@ impl Client {
     pub fn rest_json(&self, path: &str) -> Result<Value, String> {
         let r = self.rest(path)?;
         if r.status != 200 {
-            return Err(format!("GET {path}: HTTP {} {}", r.status, http::trunc(&r.text())));
+            return Err(format!(
+                "GET {path}: HTTP {} {}",
+                r.status,
+                http::trunc(&r.text())
+            ));
         }
         r.json()
     }
@@ -102,11 +118,16 @@ impl Client {
         self.call("bbc_chainInfo", json!([]))
     }
     pub fn height(&self) -> Result<u64, String> {
-        self.chain_info()?["best_height"].as_u64().ok_or("no best_height".into())
+        self.chain_info()?["best_height"]
+            .as_u64()
+            .ok_or("no best_height".into())
     }
     pub fn tip(&self) -> Result<(u64, String), String> {
         let c = self.chain_info()?;
-        Ok((c["best_height"].as_u64().unwrap_or(0), c["best_id"].as_str().unwrap_or("").to_string()))
+        Ok((
+            c["best_height"].as_u64().unwrap_or(0),
+            c["best_id"].as_str().unwrap_or("").to_string(),
+        ))
     }
     pub fn block(&self, h: u64) -> Result<Value, String> {
         self.call("bbc_getBlock", json!([h]))
@@ -116,25 +137,40 @@ impl Client {
     }
     pub fn balance(&self, addr: &str) -> Result<u128, String> {
         let a = self.account(addr)?;
-        a["balance"].as_str().and_then(|s| s.parse().ok()).ok_or(format!("bad balance {a}"))
+        a["balance"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or(format!("bad balance {a}"))
     }
     /// balance + storage deposit locked on the account.
     pub fn holdings_total(&self, addr: &str) -> Result<u128, String> {
         let a = self.account(addr)?;
-        let b: u128 = a["balance"].as_str().and_then(|s| s.parse().ok()).ok_or("bad balance")?;
-        let d: u128 = a["storage_deposit"].as_str().and_then(|s| s.parse().ok()).ok_or("bad deposit")?;
+        let b: u128 = a["balance"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("bad balance")?;
+        let d: u128 = a["storage_deposit"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("bad deposit")?;
         Ok(b + d)
     }
     pub fn nonce(&self, addr: &str) -> Result<(u64, u64), String> {
         let a = self.account(addr)?;
-        Ok((a["nonce"].as_u64().unwrap_or(0), a["next_nonce"].as_u64().unwrap_or(0)))
+        Ok((
+            a["nonce"].as_u64().unwrap_or(0),
+            a["next_nonce"].as_u64().unwrap_or(0),
+        ))
     }
     pub fn receipt(&self, txid: &str) -> Result<Value, String> {
         self.call("bbc_getReceipt", json!([txid]))
     }
     pub fn send_raw(&self, raw_hex: &str) -> Result<String, String> {
         let r = self.call("bbc_sendRawTransaction", json!([raw_hex]))?;
-        r["txid"].as_str().map(str::to_string).ok_or("no txid".into())
+        r["txid"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or("no txid".into())
     }
     pub fn try_send_raw(&self, raw_hex: &str) -> Result<String, Result<RpcErr, String>> {
         let r = self.try_call("bbc_sendRawTransaction", json!([raw_hex]))?;
@@ -142,10 +178,15 @@ impl Client {
     }
     pub fn peers(&self) -> Result<Vec<String>, String> {
         let r = self.call("admin_peers", json!([]))?;
-        Ok(r["peers"].as_array().map(|a| a.iter().map(|p| p.to_string()).collect()).unwrap_or_default())
+        Ok(r["peers"]
+            .as_array()
+            .map(|a| a.iter().map(|p| p.to_string()).collect())
+            .unwrap_or_default())
     }
     pub fn health(&self) -> bool {
-        self.rest("/health").map(|r| r.status == 200).unwrap_or(false)
+        self.rest("/health")
+            .map(|r| r.status == 200)
+            .unwrap_or(false)
     }
 }
 

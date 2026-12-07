@@ -4,7 +4,7 @@
 use crate::chain::{BBC, Ctx, hash_of, solve};
 use crate::client::codes;
 use crate::http;
-use crate::report::{Fail, Skip, Outcome, Pass};
+use crate::report::{Fail, Outcome, Pass, Skip};
 use crate::scenarios::tx::reason;
 use crate::wallet::{self, TxOpts, hex_tx};
 use crate::{ensure, tri};
@@ -26,7 +26,10 @@ pub fn forged_txs(c: &mut Ctx) -> Outcome {
     let to = tri!(Address::decode(&sink, Network::Regtest).map_err(|e| format!("{e:?}")));
     let r = c.rpc(0);
     let base = tri!(c.opts(0, w1));
-    let xfer = || Action::Transfer { to, amount: Amount(1000) };
+    let xfer = || Action::Transfer {
+        to,
+        amount: Amount(1000),
+    };
     let mut notes = Vec::new();
     let a1 = c.addr(w1);
     let (_, n_before) = tri!(r.nonce(&a1));
@@ -50,7 +53,10 @@ pub fn forged_txs(c: &mut Ctx) -> Outcome {
     let wl = &c.wallets[w1];
     let t = tri!(wl.sign_body(wallet::body(wl, &base, xfer()), &Hash32([7; 32]), false));
     let e = r.try_send_raw(&hex_tx(&t));
-    ensure!(rejected(&e), "signature over another genesis accepted: {e:?}");
+    ensure!(
+        rejected(&e),
+        "signature over another genesis accepted: {e:?}"
+    );
     notes.push(format!("other genesis: {}", reason(&e)));
     // key substitution: fresh sender address, signed by w2's key with w2's public key
     let fresh = tri!(c.wallet("never-funded"));
@@ -66,7 +72,12 @@ pub fn forged_txs(c: &mut Ctx) -> Outcome {
     let e = r.try_send_raw(&hex_tx(&t));
     ensure!(rejected(&e), "inactive scheme accepted: {e:?}");
     notes.push(format!("scheme 2 (SLH-DSA, inactive): {}", reason(&e)));
-    ensure!(SigScheme::from_id(2).map(|s| !s.is_active()).unwrap_or(true), "scheme 2 active?");
+    ensure!(
+        SigScheme::from_id(2)
+            .map(|s| !s.is_active())
+            .unwrap_or(true),
+        "scheme 2 active?"
+    );
     // expired
     let mut o = base;
     o.valid_until = tri!(r.height()).saturating_sub(1);
@@ -76,7 +87,14 @@ pub fn forged_txs(c: &mut Ctx) -> Outcome {
     notes.push(format!("expired: {}", reason(&e)));
     // insufficient funds
     let bal = tri!(r.balance(&a1));
-    let t = tri!(c.sign(w1, &base, Action::Transfer { to, amount: Amount(bal + 1) }));
+    let t = tri!(c.sign(
+        w1,
+        &base,
+        Action::Transfer {
+            to,
+            amount: Amount(bal + 1)
+        }
+    ));
     let e = r.try_send_raw(&hex_tx(&t));
     ensure!(rejected(&e), "overspend accepted: {e:?}");
     notes.push(format!("overspend: {}", reason(&e)));
@@ -92,34 +110,67 @@ pub fn forged_txs(c: &mut Ctx) -> Outcome {
     let mut raw = good.to_canonical_bytes();
     raw.push(0);
     let e = r.try_send_raw(&hex::encode(&raw));
-    ensure!(matches!(&e, Err(Ok(x)) if x.code == codes::INVALID_PARAMS), "trailing byte accepted: {e:?}");
+    ensure!(
+        matches!(&e, Err(Ok(x)) if x.code == codes::INVALID_PARAMS),
+        "trailing byte accepted: {e:?}"
+    );
     let raw = good.to_canonical_bytes();
     let e = r.try_send_raw(&hex::encode(&raw[..raw.len() - 1]));
-    ensure!(matches!(&e, Err(Ok(x)) if x.code == codes::INVALID_PARAMS), "truncated tx accepted: {e:?}");
+    ensure!(
+        matches!(&e, Err(Ok(x)) if x.code == codes::INVALID_PARAMS),
+        "truncated tx accepted: {e:?}"
+    );
     notes.push("trailing / truncated encodings: invalid params".into());
     // nothing above landed; the good one is still accepted
     let (_, n_mid) = tri!(r.nonce(&a1));
-    ensure!(n_mid == n_before, "a forged tx entered the mempool (next_nonce {n_before} -> {n_mid})");
+    ensure!(
+        n_mid == n_before,
+        "a forged tx entered the mempool (next_nonce {n_before} -> {n_mid})"
+    );
     let id = tri!(r.send_raw(&hex_tx(&good)));
     // duplicate of a pending tx: idempotent (same txid, backend contract / TRACKS T7)
     let e = r.try_send_raw(&hex_tx(&good));
-    ensure!(matches!(&e, Ok(x) if *x == id), "duplicate of a pending tx: {e:?} (want the same txid {id})");
+    ensure!(
+        matches!(&e, Ok(x) if *x == id),
+        "duplicate of a pending tx: {e:?} (want the same txid {id})"
+    );
     let (_, n_dup) = tri!(r.nonce(&a1));
-    ensure!(n_dup == n_before + 1, "duplicate entered the mempool twice (next_nonce {n_dup})");
+    ensure!(
+        n_dup == n_before + 1,
+        "duplicate entered the mempool twice (next_nonce {n_dup})"
+    );
     notes.push("duplicate submission: same txid, one mempool entry".into());
     let ma = c.kv_wallet("miner-a");
     let m = tri!(c.mine_checked(0, &ma));
-    ensure!(tri!(c.receipt_status(2, &id)) == "success", "good tx after forgeries");
+    ensure!(
+        tri!(c.receipt_status(2, &id)) == "success",
+        "good tx after forgeries"
+    );
     // replay of the mined tx, on every node: same txid back, never included twice
     for &i in &c.active {
         let e = c.rpc(i).try_send_raw(&hex_tx(&good));
-        ensure!(matches!(&e, Ok(x) if *x == id) || matches!(&e, Err(Ok(x)) if x.code == codes::TX_REJECTED), "mined tx replay on {}: {e:?}", c.net.nodes[i].name);
+        ensure!(
+            matches!(&e, Ok(x) if *x == id)
+                || matches!(&e, Err(Ok(x)) if x.code == codes::TX_REJECTED),
+            "mined tx replay on {}: {e:?}",
+            c.net.nodes[i].name
+        );
     }
     let m2 = tri!(c.mine_checked(0, &ma));
     let b2 = tri!(r.block(m2.height));
-    ensure!(!b2["tx_ids"].as_array().is_some_and(|a| a.iter().any(|x| x == id.as_str())), "replayed tx included again in block {}", m2.height);
+    ensure!(
+        !b2["tx_ids"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == id.as_str())),
+        "replayed tx included again in block {}",
+        m2.height
+    );
     let (n_after, _) = tri!(r.nonce(&a1));
-    ensure!(n_after == n_before + 1, "nonce advanced twice ({n_before} -> {n_after}) after block {}", m.height);
+    ensure!(
+        n_after == n_before + 1,
+        "nonce advanced twice ({n_before} -> {n_after}) after block {}",
+        m.height
+    );
     notes.push("in-chain replay on all nodes: answered with the same txid, not re-included, nonce advanced once".into());
     Pass(notes.join("; "))
 }
@@ -138,10 +189,20 @@ pub fn oversized(c: &mut Ctx) -> Outcome {
     // the client maps a non-JSON 413 body to a transport error
     let raw413 = http::request("POST", &format!("{}/rpc", r.base), Some(format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bbc_sendRawTransaction\",\"params\":[\"{big}\"]}}").as_bytes()), Duration::from_secs(20));
     let st = raw413.as_ref().map(|x| x.status).unwrap_or(0);
-    ensure!(ok1 || st == 413 || st == 400, "oversized tx not refused: {res:?} / HTTP {st}");
+    ensure!(
+        ok1 || st == 413 || st == 400,
+        "oversized tx not refused: {res:?} / HTTP {st}"
+    );
     // 2. a 1 MiB body
     let huge = vec![b' '; 1024 * 1024];
-    let st2 = http::request("POST", &format!("{}/rpc", r.base), Some(&huge), Duration::from_secs(20)).map(|x| x.status).unwrap_or(0);
+    let st2 = http::request(
+        "POST",
+        &format!("{}/rpc", r.base),
+        Some(&huge),
+        Duration::from_secs(20),
+    )
+    .map(|x| x.status)
+    .unwrap_or(0);
     ensure!(st2 == 413, "1 MiB body: HTTP {st2}, want 413");
     // 3. a deploy with code past MAX_CODE_BYTES but under MAX_TX_BYTES is refused (contracts test)
     // 4. a block never exceeds the gas / byte limits: flood the mempool with 60 deploys of
@@ -159,7 +220,9 @@ pub fn oversized(c: &mut Ctx) -> Outcome {
     let n0 = o.nonce;
     let mut sent = 0;
     let filler = {
-        let mut v = wat::parse_str(r#"(module (memory (export "memory") 1 1) (func (export "f")))"#).unwrap_or_default();
+        let mut v =
+            wat::parse_str(r#"(module (memory (export "memory") 1 1) (func (export "f")))"#)
+                .unwrap_or_default();
         // a custom section padding the module to ~150 KiB (valid wasm, under MAX_CODE_BYTES)
         let pad = 150 * 1024;
         v.push(0);
@@ -184,7 +247,15 @@ pub fn oversized(c: &mut Ctx) -> Outcome {
         o.nonce = n0 + k;
         let mut salt = [0u8; 32];
         salt[..8].copy_from_slice(&k.to_le_bytes());
-        let t = tri!(c.sign(w5, &o, Action::DeployContract { code: filler.clone(), init_args: vec![], salt }));
+        let t = tri!(c.sign(
+            w5,
+            &o,
+            Action::DeployContract {
+                code: filler.clone(),
+                init_args: vec![],
+                salt
+            }
+        ));
         match r.try_send_raw(&hex_tx(&t)) {
             Ok(_) => sent += 1,
             Err(e) => {
@@ -201,8 +272,15 @@ pub fn oversized(c: &mut Ctx) -> Outcome {
     let gas = blk["gas_used"].as_u64().unwrap_or(0);
     let bytes_est = ntx * (filler.len() + 4000);
     ensure!(gas <= c.params.block_gas_limit, "block gas {gas} > limit");
-    ensure!(bytes_est <= c.params.max_block_bytes + 64 * 1024, "block carries ~{bytes_est} bytes > {}", c.params.max_block_bytes);
-    ensure!(ntx < sent, "all {sent} large txs fit one block (limits not exercised)");
+    ensure!(
+        bytes_est <= c.params.max_block_bytes + 64 * 1024,
+        "block carries ~{bytes_est} bytes > {}",
+        c.params.max_block_bytes
+    );
+    ensure!(
+        ntx < sent,
+        "all {sent} large txs fit one block (limits not exercised)"
+    );
     // drain the rest so later tests start clean
     for _ in 0..12 {
         let (_, next) = tri!(r.nonce(&a5));
@@ -225,55 +303,168 @@ pub fn malformed_rpc(c: &mut Ctx) -> Outcome {
     let post = |body: &[u8]| http::request("POST", &url, Some(body), Duration::from_secs(20));
     let mut notes = Vec::new();
     let v = tri!(tri!(post(b"{not json")).json());
-    ensure!(v["error"]["code"].as_i64() == Some(codes::PARSE_ERROR), "bad json: {v}");
+    ensure!(
+        v["error"]["code"].as_i64() == Some(codes::PARSE_ERROR),
+        "bad json: {v}"
+    );
     let deep = format!("{}{}", "[".repeat(20_000), "]".repeat(20_000));
     let rr = tri!(post(deep.as_bytes()));
-    ensure!(rr.status == 200 || rr.status == 400, "deeply nested json: HTTP {}", rr.status);
-    let v = tri!(tri!(post(br#"{"jsonrpc":"2.0","id":1,"method":"bbc_noSuchMethod","params":[]}"#)).json());
-    ensure!(v["error"]["code"].as_i64() == Some(codes::METHOD_NOT_FOUND), "unknown method: {v}");
-    let v = tri!(tri!(post(br#"{"jsonrpc":"2.0","id":1,"method":"bbc_getBlock","params":[{"x":1}]}"#)).json());
-    ensure!(v["error"]["code"].as_i64() == Some(codes::INVALID_PARAMS), "wrong param type: {v}");
-    let v = tri!(tri!(post(br#"{"jsonrpc":"2.0","id":1,"method":"bbc_chainInfo","params":[1,2,3]}"#)).json());
-    ensure!(v["error"]["code"].as_i64() == Some(codes::INVALID_PARAMS), "too many params: {v}");
-    let v = tri!(tri!(post(br#"{"jsonrpc":"2.0","id":1,"method":"bbc_getBalance","params":["tbbc1qqqq"]}"#)).json());
-    ensure!(v["error"]["code"].as_i64() == Some(codes::INVALID_PARAMS), "bad address: {v}");
-    let v = tri!(tri!(post(br#"{"jsonrpc":"2.0","id":1,"method":"bbc_getBlock","params":[99999999]}"#)).json());
-    ensure!(v["error"]["code"].as_i64() == Some(codes::NOT_FOUND), "missing block: {v}");
-    let v = tri!(tri!(post(br#"{"jsonrpc":"1.0","id":1,"method":"bbc_chainInfo"}"#)).json());
+    ensure!(
+        rr.status == 200 || rr.status == 400,
+        "deeply nested json: HTTP {}",
+        rr.status
+    );
+    let v = tri!(
+        tri!(post(
+            br#"{"jsonrpc":"2.0","id":1,"method":"bbc_noSuchMethod","params":[]}"#
+        ))
+        .json()
+    );
+    ensure!(
+        v["error"]["code"].as_i64() == Some(codes::METHOD_NOT_FOUND),
+        "unknown method: {v}"
+    );
+    let v = tri!(
+        tri!(post(
+            br#"{"jsonrpc":"2.0","id":1,"method":"bbc_getBlock","params":[{"x":1}]}"#
+        ))
+        .json()
+    );
+    ensure!(
+        v["error"]["code"].as_i64() == Some(codes::INVALID_PARAMS),
+        "wrong param type: {v}"
+    );
+    let v = tri!(
+        tri!(post(
+            br#"{"jsonrpc":"2.0","id":1,"method":"bbc_chainInfo","params":[1,2,3]}"#
+        ))
+        .json()
+    );
+    ensure!(
+        v["error"]["code"].as_i64() == Some(codes::INVALID_PARAMS),
+        "too many params: {v}"
+    );
+    let v = tri!(
+        tri!(post(
+            br#"{"jsonrpc":"2.0","id":1,"method":"bbc_getBalance","params":["tbbc1qqqq"]}"#
+        ))
+        .json()
+    );
+    ensure!(
+        v["error"]["code"].as_i64() == Some(codes::INVALID_PARAMS),
+        "bad address: {v}"
+    );
+    let v = tri!(
+        tri!(post(
+            br#"{"jsonrpc":"2.0","id":1,"method":"bbc_getBlock","params":[99999999]}"#
+        ))
+        .json()
+    );
+    ensure!(
+        v["error"]["code"].as_i64() == Some(codes::NOT_FOUND),
+        "missing block: {v}"
+    );
+    let v = tri!(
+        tri!(post(
+            br#"{"jsonrpc":"1.0","id":1,"method":"bbc_chainInfo"}"#
+        ))
+        .json()
+    );
     ensure!(v.get("error").is_some(), "jsonrpc 1.0 accepted: {v}");
-    let v = tri!(tri!(post(br#"{"jsonrpc":"2.0","id":1,"method":"admin_peers","params":[]}"#)).json());
-    notes.push(format!("admin_peers to loopback with rpc_peer_list: {}", if v.get("result").is_some() { "served" } else { "hidden" }));
+    let v = tri!(
+        tri!(post(
+            br#"{"jsonrpc":"2.0","id":1,"method":"admin_peers","params":[]}"#
+        ))
+        .json()
+    );
+    notes.push(format!(
+        "admin_peers to loopback with rpc_peer_list: {}",
+        if v.get("result").is_some() {
+            "served"
+        } else {
+            "hidden"
+        }
+    ));
     // batches: a normal one works, an oversized one is refused, never a crash
-    let batch: Vec<serde_json::Value> = (0..5).map(|i| json!({"jsonrpc":"2.0","id":i,"method":"bbc_chainInfo"})).collect();
-    let v = tri!(tri!(post(serde_json::to_string(&batch).unwrap_or_default().as_bytes())).json());
-    ensure!(v.as_array().is_some_and(|a| a.len() == 5), "batch of 5: {v}");
-    let batch: Vec<serde_json::Value> = (0..2000).map(|i| json!({"jsonrpc":"2.0","id":i,"method":"bbc_chainInfo"})).collect();
-    let rr = tri!(post(serde_json::to_string(&batch).unwrap_or_default().as_bytes()));
-    notes.push(format!("2000-call batch: HTTP {} {}", rr.status, http::trunc(&rr.text()).chars().take(80).collect::<String>()));
+    let batch: Vec<serde_json::Value> = (0..5)
+        .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"bbc_chainInfo"}))
+        .collect();
+    let v = tri!(
+        tri!(post(
+            serde_json::to_string(&batch).unwrap_or_default().as_bytes()
+        ))
+        .json()
+    );
+    ensure!(
+        v.as_array().is_some_and(|a| a.len() == 5),
+        "batch of 5: {v}"
+    );
+    let batch: Vec<serde_json::Value> = (0..2000)
+        .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"bbc_chainInfo"}))
+        .collect();
+    let rr = tri!(post(
+        serde_json::to_string(&batch).unwrap_or_default().as_bytes()
+    ));
+    notes.push(format!(
+        "2000-call batch: HTTP {} {}",
+        rr.status,
+        http::trunc(&rr.text()).chars().take(80).collect::<String>()
+    ));
     // wrong content type
-    let addr: std::net::SocketAddr = tri!(r.base.trim_start_matches("http://").parse::<std::net::SocketAddr>().map_err(|e| e.to_string()));
-    let rr = tri!(http::raw(addr, "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 2", b"{}", Duration::from_secs(10)));
+    let addr: std::net::SocketAddr = tri!(
+        r.base
+            .trim_start_matches("http://")
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| e.to_string())
+    );
+    let rr = tri!(http::raw(
+        addr,
+        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 2",
+        b"{}",
+        Duration::from_secs(10)
+    ));
     ensure!(rr.status == 415, "text/plain body: HTTP {}", rr.status);
     // DNS-rebinding guard: a foreign Host header is refused before any work
-    let rr = tri!(http::raw(addr, "POST /rpc HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2", b"{}", Duration::from_secs(10)));
+    let rr = tri!(http::raw(
+        addr,
+        "POST /rpc HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2",
+        b"{}",
+        Duration::from_secs(10)
+    ));
     ensure!(rr.status == 403, "foreign Host header: HTTP {}", rr.status);
     notes.push("foreign Host header: 403 (DNS-rebinding guard)".into());
     // REST: unknown path, bad address, bad height
     ensure!(tri!(r.rest("/v1/nope")).status == 404, "unknown REST path");
-    ensure!(tri!(r.rest("/v1/accounts/notanaddress")).status == 400, "bad REST address");
-    ensure!(tri!(r.rest("/v1/blocks/-1")).status == 400, "bad REST height");
+    ensure!(
+        tri!(r.rest("/v1/accounts/notanaddress")).status == 400,
+        "bad REST address"
+    );
+    ensure!(
+        tri!(r.rest("/v1/blocks/-1")).status == 400,
+        "bad REST height"
+    );
     // garbage request line
     let rr = http::raw(addr, "GARBAGE\r\n\r\n", b"", Duration::from_secs(5));
-    notes.push(format!("garbage request line: {}", rr.map(|x| x.status.to_string()).unwrap_or_else(|e| e)));
+    notes.push(format!(
+        "garbage request line: {}",
+        rr.map(|x| x.status.to_string()).unwrap_or_else(|e| e)
+    ));
     ensure!(r.health(), "node unhealthy after malformed input");
     tri!(c.sync());
-    Pass(format!("parse error, 40k-deep nesting, unknown method, wrong types, extra params, bad address, missing block, jsonrpc 1.0, 415, REST 404/400 all answered correctly and the node stayed healthy; {}", notes.join("; ")))
+    Pass(format!(
+        "parse error, 40k-deep nesting, unknown method, wrong types, extra params, bad address, missing block, jsonrpc 1.0, 415, REST 404/400 all answered correctly and the node stayed healthy; {}",
+        notes.join("; ")
+    ))
 }
 
 /// Edge node: RPC on a non-loopback interface, writes off, default rate limits.
 pub fn edge_node(c: &mut Ctx, _ext_ip: &str) -> Outcome {
     // a writes-off relay node with the default RPC limits (loopback: the only bind allowed)
-    let opts = crate::net::NodeOpts { writes: false, rpc_limits: None, ..Default::default() };
+    let opts = crate::net::NodeOpts {
+        writes: false,
+        rpc_limits: None,
+        ..Default::default()
+    };
     let e = c.net.add("E-edge", opts);
     tri!(c.net.start(e, &[0]));
     c.kv.insert("edge".into(), e.to_string());
@@ -284,7 +475,10 @@ pub fn edge_node(c: &mut Ctx, _ext_ip: &str) -> Outcome {
         if r.tip().ok() == Some(want.clone()) {
             break;
         }
-        ensure!(std::time::Instant::now() < deadline, "edge node did not sync");
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "edge node did not sync"
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     let mut notes = Vec::new();
@@ -292,31 +486,77 @@ pub fn edge_node(c: &mut Ctx, _ext_ip: &str) -> Outcome {
     let w1 = tri!(c.wallet("w1"));
     let sink = c.kv_wallet("edge-sink");
     let o = tri!(c.opts(0, w1));
-    let t = tri!(c.sign(w1, &o, Action::Transfer { to: tri!(Address::decode(&sink, Network::Regtest).map_err(|e| format!("{e:?}"))), amount: Amount(1) }));
+    let t = tri!(c.sign(
+        w1,
+        &o,
+        Action::Transfer {
+            to: tri!(Address::decode(&sink, Network::Regtest).map_err(|e| format!("{e:?}"))),
+            amount: Amount(1)
+        }
+    ));
     let er = tri!(r.call_err("bbc_sendRawTransaction", json!([hex_tx(&t)])));
-    ensure!(er.code == codes::WRITES_DISABLED, "writes-off sendRawTransaction: {er}");
-    let er = tri!(r.call_err("bbc_submitWork", json!(["00".repeat(32), 1, "00".repeat(32)])));
-    ensure!(er.code == codes::WRITES_DISABLED || er.code == codes::METHOD_NOT_FOUND, "writes-off submitWork: {er}");
-    let rest = tri!(crate::http::post_json(&format!("{}/v1/txs", r.base), &json!({"tx": hex_tx(&t)})));
-    ensure!(rest.status == 403, "writes-off REST POST /v1/txs: HTTP {}", rest.status);
+    ensure!(
+        er.code == codes::WRITES_DISABLED,
+        "writes-off sendRawTransaction: {er}"
+    );
+    let er = tri!(r.call_err(
+        "bbc_submitWork",
+        json!(["00".repeat(32), 1, "00".repeat(32)])
+    ));
+    ensure!(
+        er.code == codes::WRITES_DISABLED || er.code == codes::METHOD_NOT_FOUND,
+        "writes-off submitWork: {er}"
+    );
+    let rest = tri!(crate::http::post_json(
+        &format!("{}/v1/txs", r.base),
+        &json!({"tx": hex_tx(&t)})
+    ));
+    ensure!(
+        rest.status == 403,
+        "writes-off REST POST /v1/txs: HTTP {}",
+        rest.status
+    );
     let er = r.try_call("bbc_getWork", json!([sink]));
-    notes.push(format!("getWork (loopback) with writes off: {}", match &er { Ok(_) => "template served (submitWork refused)".to_string(), Err(Ok(x)) => format!("{} {}", x.code, x.message), Err(Err(t)) => t.clone() }));
+    notes.push(format!(
+        "getWork (loopback) with writes off: {}",
+        match &er {
+            Ok(_) => "template served (submitWork refused)".to_string(),
+            Err(Ok(x)) => format!("{} {}", x.code, x.message),
+            Err(Err(t)) => t.clone(),
+        }
+    ));
     // reads still work
-    ensure!(tri!(r.balance(&c.addr(w1))) > 0, "read failed on the edge node");
+    ensure!(
+        tri!(r.balance(&c.addr(w1))) > 0,
+        "read failed on the edge node"
+    );
     // default limits (burst 100, 20/s per client)
     let mut limited = 0;
     for _ in 0..250 {
-        if let Err(Ok(x)) = r.try_call("bbc_chainInfo", json!([])) {
-            if x.code == codes::RATE_LIMITED {
-                limited += 1;
-            }
+        if let Err(Ok(x)) = r.try_call("bbc_chainInfo", json!([]))
+            && x.code == codes::RATE_LIMITED
+        {
+            limited += 1;
         }
     }
-    let rr = crate::http::post_json(&format!("{}/rpc", r.base), &json!({"jsonrpc":"2.0","id":1,"method":"bbc_chainInfo"}));
-    let retry_after = rr.ok().and_then(|x| x.header("retry-after").map(str::to_string));
-    ensure!(limited >= 100, "only {limited} of 250 rapid calls rate limited (burst 100, 20/s)");
-    notes.push(format!("{limited}/250 rapid calls → RATE_LIMITED (Retry-After {retry_after:?})"));
-    Pass(format!("writes-off edge node (default limits) synced; sendRawTransaction / submitWork → WRITES_DISABLED, REST POST /v1/txs → 403; reads served; {}", notes.join("; ")))
+    let rr = crate::http::post_json(
+        &format!("{}/rpc", r.base),
+        &json!({"jsonrpc":"2.0","id":1,"method":"bbc_chainInfo"}),
+    );
+    let retry_after = rr
+        .ok()
+        .and_then(|x| x.header("retry-after").map(str::to_string));
+    ensure!(
+        limited >= 100,
+        "only {limited} of 250 rapid calls rate limited (burst 100, 20/s)"
+    );
+    notes.push(format!(
+        "{limited}/250 rapid calls → RATE_LIMITED (Retry-After {retry_after:?})"
+    ));
+    Pass(format!(
+        "writes-off edge node (default limits) synced; sendRawTransaction / submitWork → WRITES_DISABLED, REST POST /v1/txs → 403; reads served; {}",
+        notes.join("; ")
+    ))
 }
 
 /// A non-loopback `rpc_bind` is refused at start-up (exit 2, config error, before the
@@ -327,17 +567,24 @@ pub fn public_bind_refused(c: &mut Ctx, ext_ip: &str) -> Outcome {
     }
     let dir = c.net.root.join("public-bind");
     tri!(crate::wallet::private_dir(&dir));
-    let port = tri!(std::net::TcpListener::bind((ext_ip, 0)).and_then(|l| l.local_addr()).map_err(|e| e.to_string())).port();
+    let port = tri!(
+        std::net::TcpListener::bind((ext_ip, 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| e.to_string())
+    )
+    .port();
     let cfg = dir.join("node.toml");
     tri!(std::fs::write(&cfg, format!("network = \"regtest\"\np2p_bind = \"127.0.0.1:{}\"\nrpc_bind = \"{ext_ip}:{port}\"\n", crate::net::free_udp())).map_err(|e| e.to_string()));
-    let mut child = tri!(std::process::Command::new(&c.net.bin)
-        .arg("--config")
-        .arg(&cfg)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string()));
+    let mut child = tri!(
+        std::process::Command::new(&c.net.bin)
+            .arg("--config")
+            .arg(&cfg)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let code = loop {
         if let Ok(Some(st)) = child.try_wait() {
@@ -361,8 +608,14 @@ pub fn public_bind_refused(c: &mut Ctx, ext_ip: &str) -> Outcome {
     }
     let last = err.lines().last().unwrap_or("").to_string();
     ensure!(code == Some(2), "exit {code:?}: {last}");
-    ensure!(out.trim().is_empty(), "node printed its status line and started before refusing the public RPC bind: `{}` then `{last}`", crate::http::trunc(out.trim()));
-    Pass(format!("rpc_bind = {ext_ip}:{port} refused at start-up, exit 2, no status line: {last}"))
+    ensure!(
+        out.trim().is_empty(),
+        "node printed its status line and started before refusing the public RPC bind: `{}` then `{last}`",
+        crate::http::trunc(out.trim())
+    );
+    Pass(format!(
+        "rpc_bind = {ext_ip}:{port} refused at start-up, exit 2, no status line: {last}"
+    ))
 }
 
 /// A transparent TCP proxy on a non-loopback address in front of a node's loopback RPC
@@ -402,9 +655,15 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
             }
         }
     });
-    let call = |host: &str, method: &str, params: serde_json::Value| -> Result<crate::http::Resp, String> {
+    let call = |host: &str,
+                method: &str,
+                params: serde_json::Value|
+     -> Result<crate::http::Resp, String> {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-        let head = format!("POST /rpc HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}", body.len());
+        let head = format!(
+            "POST /rpc HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}",
+            body.len()
+        );
         http::raw(front, &head, body.as_bytes(), Duration::from_secs(10))
     };
     let pay = c.kv_wallet("miner-a");
@@ -416,7 +675,11 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
     let foreign = tri!(foreign);
     let gw = tri!(gw);
     let ap = tri!(ap);
-    ensure!(foreign.status == 403, "proxied call with the public Host header: HTTP {}", foreign.status);
+    ensure!(
+        foreign.status == 403,
+        "proxied call with the public Host header: HTTP {}",
+        foreign.status
+    );
     let gw_served = gw.json().ok().is_some_and(|v| v.get("result").is_some());
     let ap_served = ap.json().ok().is_some_and(|v| v.get("result").is_some());
     if gw_served || ap_served {
@@ -426,7 +689,9 @@ pub fn behind_proxy(c: &mut Ctx, ext_ip: &str) -> Outcome {
             if ap_served { "SERVED" } else { "hidden" }
         ));
     }
-    Pass(format!("via a TCP proxy on {front}: public Host → 403; getWork / admin_peers hidden"))
+    Pass(format!(
+        "via a TCP proxy on {front}: public Host → 403; getWork / admin_peers hidden"
+    ))
 }
 
 pub fn bad_pow(c: &mut Ctx) -> Outcome {
@@ -437,38 +702,67 @@ pub fn bad_pow(c: &mut Ctx) -> Outcome {
     let tpl = w["template"].as_str().unwrap_or("").to_string();
     let pre = tri!(hash_of(w["pow_preimage"].as_str().unwrap_or("")));
     let height = w["height"].as_u64().unwrap_or(0);
-    let target = U256::from_be_bytes::<32>(tri!(hex::decode(w["target"].as_str().unwrap_or("")).map_err(|e| e.to_string())).try_into().unwrap_or([0; 32]));
+    let target = U256::from_be_bytes::<32>(
+        tri!(hex::decode(w["target"].as_str().unwrap_or("")).map_err(|e| e.to_string()))
+            .try_into()
+            .unwrap_or([0; 32]),
+    );
     // a nonce that misses the target, with its true mix
     let mut bad = None;
     for n in 0..1_000_000u64 {
-        let o = tri!(DevSha3.evaluate(&pre, height, n).map_err(|e| format!("{e:?}")));
+        let o = tri!(
+            DevSha3
+                .evaluate(&pre, height, n)
+                .map_err(|e| format!("{e:?}"))
+        );
         if o.value > target {
             bad = Some((n, o.mix_hash.to_hex()));
             break;
         }
     }
-    let Some((bn, bmix)) = bad else { return crate::report::Skip("target too easy to find a failing nonce".into()) };
+    let Some((bn, bmix)) = bad else {
+        return crate::report::Skip("target too easy to find a failing nonce".into());
+    };
     let s1 = tri!(r.call("bbc_submitWork", json!([tpl, bn, bmix])));
     // a winning nonce with a forged mix
     let (gn, _) = tri!(solve(&w));
     let s2 = tri!(r.call("bbc_submitWork", json!([tpl, gn, "11".repeat(32)])));
     // unknown template
-    let s3 = r.call("bbc_submitWork", json!(["22".repeat(32), gn, "11".repeat(32)]));
-    ensure!(s1["status"] != "accepted" && s2["status"] != "accepted", "bad PoW accepted: {s1} {s2}");
-    ensure!(tri!(r.tip()) == (h0, id0.clone()), "tip moved after bad PoW");
+    let s3 = r.call(
+        "bbc_submitWork",
+        json!(["22".repeat(32), gn, "11".repeat(32)]),
+    );
+    ensure!(
+        s1["status"] != "accepted" && s2["status"] != "accepted",
+        "bad PoW accepted: {s1} {s2}"
+    );
+    ensure!(
+        tri!(r.tip()) == (h0, id0.clone()),
+        "tip moved after bad PoW"
+    );
     // getWork pinned to the wrong chain / genesis is refused
     let e1 = tri!(r.call_err("bbc_getWork", json!([pay, "testnet"])));
     let e2 = tri!(r.call_err("bbc_getWork", json!([pay, null, 1])));
     let e3 = tri!(r.call_err("bbc_getWork", json!([pay, null, null, "33".repeat(32)])));
-    ensure!(e1.code == codes::INVALID_PARAMS && e2.code == codes::INVALID_PARAMS && e3.code == codes::INVALID_PARAMS, "getWork chain pinning: {e1} {e2} {e3}");
+    ensure!(
+        e1.code == codes::INVALID_PARAMS
+            && e2.code == codes::INVALID_PARAMS
+            && e3.code == codes::INVALID_PARAMS,
+        "getWork chain pinning: {e1} {e2} {e3}"
+    );
     // stale: mine on top, then submit the old (valid) solution
     let ma = c.kv_wallet("miner-b");
     tri!(c.mine_checked(0, &ma));
     let (gn2, gmix2) = tri!(solve(&w));
     let s4 = tri!(r.call("bbc_submitWork", json!([tpl, gn2, gmix2])));
-    ensure!(s4["status"] == "stale", "old template after a new tip: {s4}");
+    ensure!(
+        s4["status"] == "stale",
+        "old template after a new tip: {s4}"
+    );
     Pass(format!(
         "submitWork: nonce above target → {}, forged mix → {}, unknown template → {}, old template after a new tip → stale; tip unchanged by bad work; getWork with wrong network / chain_id / genesis refused",
-        s1["status"], s2["status"], s3.map(|v| v["status"].to_string()).unwrap_or_else(|e| e)
+        s1["status"],
+        s2["status"],
+        s3.map(|v| v["status"].to_string()).unwrap_or_else(|e| e)
     ))
 }

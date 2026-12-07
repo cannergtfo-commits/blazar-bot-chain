@@ -18,8 +18,13 @@ impl Resp {
         String::from_utf8_lossy(&self.body).into_owned()
     }
     pub fn json(&self) -> Result<serde_json::Value, String> {
-        serde_json::from_slice(&self.body)
-            .map_err(|e| format!("bad json (status {}): {e}: {}", self.status, trunc(&self.text())))
+        serde_json::from_slice(&self.body).map_err(|e| {
+            format!(
+                "bad json (status {}): {e}: {}",
+                self.status,
+                trunc(&self.text())
+            )
+        })
     }
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -30,7 +35,11 @@ impl Resp {
 }
 
 pub fn trunc(s: &str) -> String {
-    if s.len() > 300 { format!("{}...", &s[..300]) } else { s.to_string() }
+    if s.len() > 300 {
+        format!("{}...", &s[..300])
+    } else {
+        s.to_string()
+    }
 }
 
 fn resolve(base: &str) -> Result<(SocketAddr, String), String> {
@@ -49,7 +58,8 @@ fn resolve(base: &str) -> Result<(SocketAddr, String), String> {
 
 /// Send one raw request (`head` without the trailing blank line) to `addr`.
 pub fn raw(addr: SocketAddr, head: &str, body: &[u8], timeout: Duration) -> Result<Resp, String> {
-    let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
+    let mut s =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect {addr}: {e}"))?;
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(timeout)).ok();
     let mut req = Vec::with_capacity(head.len() + body.len() + 4);
@@ -83,7 +93,9 @@ pub fn raw(addr: SocketAddr, head: &str, body: &[u8], timeout: Duration) -> Resu
     try_parse_eof(&buf).ok_or_else(|| format!("malformed response from {addr}"))
 }
 
-fn split_head(buf: &[u8]) -> Option<(u16, Vec<(String, String)>, usize)> {
+type Head = (u16, Vec<(String, String)>, usize);
+
+fn split_head(buf: &[u8]) -> Option<Head> {
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&buf[..end]).ok()?;
     let mut lines = head.split("\r\n");
@@ -96,7 +108,9 @@ fn split_head(buf: &[u8]) -> Option<(u16, Vec<(String, String)>, usize)> {
 }
 
 fn hget<'a>(h: &'a [(String, String)], n: &str) -> Option<&'a str> {
-    h.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str())
+    h.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(n))
+        .map(|(_, v)| v.as_str())
 }
 
 fn dechunk(b: &[u8]) -> Option<Vec<u8>> {
@@ -123,12 +137,20 @@ fn try_parse(buf: &[u8]) -> Option<Resp> {
     let body = &buf[start..];
     if let Some(cl) = hget(&headers, "content-length").and_then(|v| v.parse::<usize>().ok()) {
         if body.len() >= cl {
-            return Some(Resp { status, headers, body: body[..cl].to_vec() });
+            return Some(Resp {
+                status,
+                headers,
+                body: body[..cl].to_vec(),
+            });
         }
         return None;
     }
     if hget(&headers, "transfer-encoding").is_some_and(|v| v.contains("chunked")) {
-        return dechunk(body).map(|b| Resp { status, headers, body: b });
+        return dechunk(body).map(|b| Resp {
+            status,
+            headers,
+            body: b,
+        });
     }
     None
 }
@@ -136,16 +158,29 @@ fn try_parse(buf: &[u8]) -> Option<Resp> {
 fn try_parse_eof(buf: &[u8]) -> Option<Resp> {
     try_parse(buf).or_else(|| {
         let (status, headers, start) = split_head(buf)?;
-        Some(Resp { status, headers, body: buf[start..].to_vec() })
+        Some(Resp {
+            status,
+            headers,
+            body: buf[start..].to_vec(),
+        })
     })
 }
 
-pub fn request(method: &str, url: &str, body: Option<&[u8]>, timeout: Duration) -> Result<Resp, String> {
+pub fn request(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Resp, String> {
     let (addr, path) = resolve(url)?;
     let body = body.unwrap_or(&[]);
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: */*");
+    let mut head =
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: */*");
     if method == "POST" {
-        head.push_str(&format!("\r\nContent-Type: application/json\r\nContent-Length: {}", body.len()));
+        head.push_str(&format!(
+            "\r\nContent-Type: application/json\r\nContent-Length: {}",
+            body.len()
+        ));
     }
     raw(addr, &head, body, timeout)
 }

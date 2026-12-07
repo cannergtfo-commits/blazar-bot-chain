@@ -45,7 +45,9 @@ pub fn solve(work: &Value) -> Result<(u64, String), String> {
     let t: [u8; 32] = t.try_into().map_err(|_| "target len")?;
     let target = U256::from_be_bytes(t);
     for nonce in 0u64..50_000_000 {
-        let out = DevSha3.evaluate(&pre, height, nonce).map_err(|e| format!("{e:?}"))?;
+        let out = DevSha3
+            .evaluate(&pre, height, nonce)
+            .map_err(|e| format!("{e:?}"))?;
         if out.value <= target {
             return Ok((nonce, out.mix_hash.to_hex()));
         }
@@ -79,7 +81,12 @@ pub fn mine_block(c: &Client, payout: &str) -> Result<Mined, String> {
                     .unwrap_or(0);
                 let height = work["height"].as_u64().unwrap_or(0);
                 let block_id = c.block(height)?["id"].as_str().unwrap_or("").to_string();
-                return Ok(Mined { height, block_id, coinbase, work });
+                return Ok(Mined {
+                    height,
+                    block_id,
+                    coinbase,
+                    work,
+                });
             }
             Some("stale") => continue,
             other => return Err(format!("submitWork: {other:?}")),
@@ -138,8 +145,14 @@ impl Ctx {
         for _ in 0..5 {
             let (h0, id0) = c.tip()?;
             let mut sum: u128 = 0;
-            for a in self.tracked.iter().chain([pool_addr(), vault_addr()].iter()) {
-                sum = sum.checked_add(c.holdings_total(a)?).ok_or("supply overflow")?;
+            for a in self
+                .tracked
+                .iter()
+                .chain([pool_addr(), vault_addr()].iter())
+            {
+                sum = sum
+                    .checked_add(c.holdings_total(a)?)
+                    .ok_or("supply overflow")?;
             }
             if c.tip()? == (h0, id0) {
                 return Ok((h0, sum));
@@ -176,8 +189,14 @@ impl Ctx {
             return Err(format!("mined height {} on top of {h0}", m.height));
         }
         let blk = c.block(m.height)?;
-        let txids: Vec<String> =
-            blk["tx_ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let txids: Vec<String> = blk["tx_ids"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         let base_fee: u128 = u128_of(&blk["base_fee"]);
         let (mut pool_in, mut vault_in, mut tips) = (0u128, 0u128, 0u128);
         let mut vault_ops = false;
@@ -195,17 +214,27 @@ impl Ctx {
                 return Err("deprecated alias base_fee_to_miner != base_fee_to_miner_pool".into());
             }
             if p + v != gas * base_fee {
-                return Err(format!("tx {t}: pool {p} + vault {v} != gas {gas} × base fee {base_fee} (something burned or minted)"));
+                return Err(format!(
+                    "tx {t}: pool {p} + vault {v} != gas {gas} × base fee {base_fee} (something burned or minted)"
+                ));
             }
             if p != (gas * base_fee) / 2 {
-                return Err(format!("tx {t}: miner half {p} != floor(base fee total / 2)"));
+                return Err(format!(
+                    "tx {t}: miner half {p} != floor(base fee total / 2)"
+                ));
             }
             let raw = c.call("bbc_getTransaction", json!([t]))?;
-            let bytes = hex::decode(raw["raw"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+            let bytes =
+                hex::decode(raw["raw"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
             let tx = SignedTx::decode_untrusted(&bytes).map_err(|e| format!("decode tx: {e:?}"))?;
-            let eff_tip = tx.body.max_priority_fee_per_gas.min(tx.body.max_fee_per_gas.saturating_sub(base_fee));
+            let eff_tip = tx
+                .body
+                .max_priority_fee_per_gas
+                .min(tx.body.max_fee_per_gas.saturating_sub(base_fee));
             if tip != gas * eff_tip {
-                return Err(format!("tx {t}: tip {tip} != gas {gas} × effective tip {eff_tip}"));
+                return Err(format!(
+                    "tx {t}: tip {tip} != gas {gas} × effective tip {eff_tip}"
+                ));
             }
             if matches!(tx.body.action, Action::Native { module: 5, .. }) {
                 vault_ops = true;
@@ -217,7 +246,11 @@ impl Ctx {
             vault_in += v;
             tips += tip;
         }
-        let release = if pool0 < u128::from(self.params.pool_release_blocks) { pool0 } else { pool0 / u128::from(self.params.pool_release_blocks) };
+        let release = if pool0 < u128::from(self.params.pool_release_blocks) {
+            pool0
+        } else {
+            pool0 / u128::from(self.params.pool_release_blocks)
+        };
         let reward = block_reward(&self.params, m.height);
         if m.coinbase != reward + release + tips {
             return Err(format!(
@@ -227,18 +260,27 @@ impl Ctx {
         }
         let pool1 = c.balance(&pool_addr())?;
         if pool1 != pool0 - release + pool_in {
-            return Err(format!("block {}: pool {pool0} -> {pool1}, expected -{release} +{pool_in}", m.height));
+            return Err(format!(
+                "block {}: pool {pool0} -> {pool1}, expected -{release} +{pool_in}",
+                m.height
+            ));
         }
         if !vault_ops {
             let vault1 = c.balance(&vault_addr())?;
             if vault1 != vault0 + vault_in {
-                return Err(format!("block {}: vault {vault0} -> {vault1}, expected +{vault_in}", m.height));
+                return Err(format!(
+                    "block {}: vault {vault0} -> {vault1}, expected +{vault_in}",
+                    m.height
+                ));
             }
         }
         if payout_spent == 0 {
             let pay1 = c.holdings_total(payout)?;
             if pay1 != pay0 + m.coinbase {
-                return Err(format!("block {}: payout {pay0} -> {pay1}, coinbase {}", m.height, m.coinbase));
+                return Err(format!(
+                    "block {}: payout {pay0} -> {pay1}, coinbase {}",
+                    m.height, m.coinbase
+                ));
             }
         }
         self.tracked.insert(payout.to_string());
@@ -287,7 +329,10 @@ impl Ctx {
         let tx = self.sign(w, o, action)?;
         let id = self.rpc(i).send_raw(&wallet::hex_tx(&tx))?;
         if id != tx.body.txid().to_hex() {
-            return Err(format!("node returned txid {id}, expected {}", tx.body.txid().to_hex()));
+            return Err(format!(
+                "node returned txid {id}, expected {}",
+                tx.body.txid().to_hex()
+            ));
         }
         Ok(id)
     }
@@ -295,7 +340,15 @@ impl Ctx {
     pub fn transfer(&self, i: usize, w: usize, to: &str, amount: u128) -> Result<String, String> {
         let o = self.opts(i, w)?;
         let to = Address::decode(to, Net::Regtest).map_err(|e| format!("{e:?}"))?;
-        self.send(i, w, &o, Action::Transfer { to, amount: bbc_types::Amount(amount) })
+        self.send(
+            i,
+            w,
+            &o,
+            Action::Transfer {
+                to,
+                amount: bbc_types::Amount(amount),
+            },
+        )
     }
 
     /// Wait until node `i`'s mempool shows `n` pending txs from `addr` (via next_nonce).
@@ -307,13 +360,19 @@ impl Ctx {
                 return Ok(());
             }
             if Instant::now() > deadline {
-                return Err(format!("tx not relayed to {} (next_nonce {next} < {want_next})", self.net.nodes[i].name));
+                return Err(format!(
+                    "tx not relayed to {} (next_nonce {next} < {want_next})",
+                    self.net.nodes[i].name
+                ));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
     pub fn receipt_status(&self, i: usize, txid: &str) -> Result<String, String> {
-        Ok(self.rpc(i).receipt(txid)?["status"].as_str().unwrap_or("").to_string())
+        Ok(self.rpc(i).receipt(txid)?["status"]
+            .as_str()
+            .unwrap_or("")
+            .to_string())
     }
 }

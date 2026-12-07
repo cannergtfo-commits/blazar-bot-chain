@@ -51,11 +51,29 @@ pub fn partition_double_spend(c: &mut Ctx) -> Outcome {
     tri!(c.net.wait_peers(0, 1, 30));
     tri!(c.net.wait_peers(2, 1, 30));
     let pa = tri!(c.rpc(0).peers());
-    ensure!(pa.len() == 1, "A sees {} peers in the partition: {pa:?}", pa.len());
+    ensure!(
+        pa.len() == 1,
+        "A sees {} peers in the partition: {pa:?}",
+        pa.len()
+    );
     // double spend: same nonce, different recipients, one per side
     let o = tri!(c.opts(0, w1));
-    let tx_x = tri!(c.sign(w1, &o, Action::Transfer { to: tri!(Address::decode(&x, Net::Regtest).map_err(|e| format!("{e:?}"))), amount: Amount(5 * BBC) }));
-    let tx_y = tri!(c.sign(w1, &o, Action::Transfer { to: tri!(Address::decode(&y, Net::Regtest).map_err(|e| format!("{e:?}"))), amount: Amount(5 * BBC) }));
+    let tx_x = tri!(c.sign(
+        w1,
+        &o,
+        Action::Transfer {
+            to: tri!(Address::decode(&x, Net::Regtest).map_err(|e| format!("{e:?}"))),
+            amount: Amount(5 * BBC)
+        }
+    ));
+    let tx_y = tri!(c.sign(
+        w1,
+        &o,
+        Action::Transfer {
+            to: tri!(Address::decode(&y, Net::Regtest).map_err(|e| format!("{e:?}"))),
+            amount: Amount(5 * BBC)
+        }
+    ));
     let id_x = tri!(c.rpc(1).send_raw(&hex_tx(&tx_x)));
     let id_y = tri!(c.rpc(3).send_raw(&hex_tx(&tx_y)));
     tri!(c.wait_pending(0, &a1, o.nonce + 1));
@@ -63,24 +81,50 @@ pub fn partition_double_spend(c: &mut Ctx) -> Outcome {
     c.active = vec![0, 1];
     tri!(c.mine_n(0, &ma, 3));
     let ab_tip = tri!(c.rpc(1).tip());
-    ensure!(tri!(c.rpc(1).balance(&x)) == 5 * BBC, "AB side did not apply the X spend");
+    ensure!(
+        tri!(c.rpc(1).balance(&x)) == 5 * BBC,
+        "AB side did not apply the X spend"
+    );
     c.active = vec![2, 3];
     tri!(c.mine_n(2, &mc, 6));
     let cd_tip = tri!(c.rpc(3).tip());
-    ensure!(tri!(c.rpc(3).balance(&y)) == 5 * BBC, "CD side did not apply the Y spend");
+    ensure!(
+        tri!(c.rpc(3).balance(&y)) == 5 * BBC,
+        "CD side did not apply the Y spend"
+    );
     ensure!(ab_tip.1 != cd_tip.1, "sides did not diverge");
     // heal
     tri!(restart_mesh(c));
     let (h, tip) = tri!(c.net.wait_sync(&[0, 1, 2, 3], 90));
-    ensure!(tip == cd_tip.1 && h == cd_tip.0, "converged on {h}/{tip}, want the heavier CD tip {}", cd_tip.0);
+    ensure!(
+        tip == cd_tip.1 && h == cd_tip.0,
+        "converged on {h}/{tip}, want the heavier CD tip {}",
+        cd_tip.0
+    );
     for &i in &c.active {
         let r = c.rpc(i);
-        ensure!(tri!(r.balance(&x)) == 0, "{}: double-spend loser X still credited", c.net.nodes[i].name);
-        ensure!(tri!(r.balance(&y)) == 5 * BBC, "{}: Y missing", c.net.nodes[i].name);
-        ensure!(r.receipt(&id_x).is_err(), "{}: reorged-out tx still has a receipt", c.net.nodes[i].name);
+        ensure!(
+            tri!(r.balance(&x)) == 0,
+            "{}: double-spend loser X still credited",
+            c.net.nodes[i].name
+        );
+        ensure!(
+            tri!(r.balance(&y)) == 5 * BBC,
+            "{}: Y missing",
+            c.net.nodes[i].name
+        );
+        ensure!(
+            r.receipt(&id_x).is_err(),
+            "{}: reorged-out tx still has a receipt",
+            c.net.nodes[i].name
+        );
         ensure!(tri!(r.receipt(&id_y))["status"] == "success", "Y receipt");
         let (n, next) = tri!(r.nonce(&a1));
-        ensure!(n == o.nonce + 1 && next == n, "{}: w1 nonce {n} next {next} (conflicting tx must leave the mempool)", c.net.nodes[i].name);
+        ensure!(
+            n == o.nonce + 1 && next == n,
+            "{}: w1 nonce {n} next {next} (conflicting tx must leave the mempool)",
+            c.net.nodes[i].name
+        );
     }
     // the reorg was logged on the losing side
     let la = c.net.nodes[0].all_logs() + &c.net.nodes[1].all_logs();
@@ -100,12 +144,28 @@ pub fn kill9_restart(c: &mut Ctx) -> Outcome {
     // a CPU miner keeps producing blocks on A while C is killed
     let bin = c.bindir.join("bbc-miner");
     let rpc = format!("http://{}/rpc", c.net.nodes[0].rpc_addr);
-    let mut miner = tri!(std::process::Command::new(&bin)
-        .args(["mine", "--address", &pay, "--rpc", &rpc, "--threads", "1", "--max-blocks", "60", "--poll-ms", "100", "--genesis-hash", &c.genesis_hex])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string()));
+    let mut miner = tri!(
+        std::process::Command::new(&bin)
+            .args([
+                "mine",
+                "--address",
+                &pay,
+                "--rpc",
+                &rpc,
+                "--threads",
+                "1",
+                "--max-blocks",
+                "60",
+                "--poll-ms",
+                "100",
+                "--genesis-hash",
+                &c.genesis_hex
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())
+    );
     std::thread::sleep(Duration::from_millis(1500));
     let h_kill = tri!(c.rpc(victim).height());
     c.net.kill9(victim);
@@ -126,10 +186,16 @@ pub fn kill9_restart(c: &mut Ctx) -> Outcome {
     let (_, s_c) = tri!(c.supply_on(victim));
     ensure!(s_a == s_c, "victim state differs after catch-up");
     for a in c.tracked.iter().take(40) {
-        ensure!(tri!(c.rpc(0).holdings_total(a)) == tri!(c.rpc(victim).holdings_total(a)), "{a} differs on the restarted node");
+        ensure!(
+            tri!(c.rpc(0).holdings_total(a)) == tri!(c.rpc(victim).holdings_total(a)),
+            "{a} differs on the restarted node"
+        );
     }
     let log = c.net.nodes[victim].all_logs();
-    let snap = log.lines().filter(|l| l.contains("snapshot loaded")).count();
+    let snap = log
+        .lines()
+        .filter(|l| l.contains("snapshot loaded"))
+        .count();
     tri!(c.check_supply(victim));
     Pass(format!(
         "node C killed with SIGKILL at height {h_kill} while bbc-miner mined 60 blocks on A; restart (status line + RPC up in {start_ms} ms) recovered from its data dir (snapshot loaded lines: {snap}) and caught up to {h2}; all tracked balances equal node A"
@@ -147,26 +213,41 @@ pub fn late_join(c: &mut Ctx) -> Outcome {
         if r.tip().ok().is_some_and(|t| t.0 >= h) {
             break;
         }
-        ensure!(std::time::Instant::now() < deadline, "late node at {:?} of {h} after 120 s", r.tip().ok());
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "late node at {:?} of {h} after 120 s",
+            r.tip().ok()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     let secs = t0.elapsed().as_secs_f64();
-    ensure!(tri!(r.block(h))["id"].as_str() == Some(tip.as_str()), "late node has a different block at {h}");
+    ensure!(
+        tri!(r.block(h))["id"].as_str() == Some(tip.as_str()),
+        "late node has a different block at {h}"
+    );
     for k in [1, h / 3, h / 2] {
-        ensure!(tri!(r.block(k)) == tri!(c.rpc(0).block(k)), "block {k} differs on the late node");
+        ensure!(
+            tri!(r.block(k)) == tri!(c.rpc(0).block(k)),
+            "block {k} differs on the late node"
+        );
     }
     let (_, s_f) = tri!(c.supply_on(f));
     let (_, s_a) = tri!(c.supply_on(0));
     ensure!(s_f == s_a, "late node state differs");
     c.net.stop(f);
-    Pass(format!("fresh node F (empty data dir, one peer) synced {h} blocks headers-first in {secs:.1} s; blocks and every tracked balance equal node A"))
+    Pass(format!(
+        "fresh node F (empty data dir, one peer) synced {h} blocks headers-first in {secs:.1} s; blocks and every tracked balance equal node A"
+    ))
 }
 
 pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     // its own two-node network with max_reorg_depth = 16
     let root = c.net.root.join("reorg-cap");
     let mut n = Network::new(&c.net.bin, &root, unix_now() - 60);
-    let opts = NodeOpts { max_reorg_depth: 16, ..Default::default() };
+    let opts = NodeOpts {
+        max_reorg_depth: 16,
+        ..Default::default()
+    };
     let x = n.add("X", opts.clone());
     let y = n.add("Y", opts);
     tri!(n.start(x, &[]));
@@ -196,7 +277,10 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     n.stop(y);
     tri!(n.start(y, &[x]));
     let synced = n.wait_sync(&[x, y], 60);
-    ensure!(synced.as_ref().ok() == Some(&x_tip), "within-cap reorg (10 deep, cap 16) did not happen: {synced:?}");
+    ensure!(
+        synced.as_ref().ok() == Some(&x_tip),
+        "within-cap reorg (10 deep, cap 16) did not happen: {synced:?}"
+    );
     // beyond the cap: X mines 20 alone, Y mines 30 alone (more work); heal
     n.stop(x);
     n.stop(y);
@@ -218,9 +302,15 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
     let yt2 = tri!(n.rpc(y).tip());
     n.stop_all();
     if xt2 == yt {
-        return Fail(format!("X reorged 20 deep onto Y's heavier chain although max_reorg_depth = 16 (tip {} → {})", xt.0, xt2.0));
+        return Fail(format!(
+            "X reorged 20 deep onto Y's heavier chain although max_reorg_depth = 16 (tip {} → {})",
+            xt.0, xt2.0
+        ));
     }
-    ensure!(xt2 == xt && yt2 == yt, "unexpected tips X {xt2:?} (was {xt:?}) Y {yt2:?} (was {yt:?})");
+    ensure!(
+        xt2 == xt && yt2 == yt,
+        "unexpected tips X {xt2:?} (was {xt:?}) Y {yt2:?} (was {yt:?})"
+    );
     Pass(format!(
         "max_reorg_depth = 16: a 10-deep reorg to more work happened; a 20-deep fork with more work (Y {} vs X {}) was refused by X, which stays on its chain (relay rule, SPEC §4.6; a deliberate permanent split)",
         yt.0, xt.0
@@ -230,7 +320,14 @@ pub fn reorg_cap(c: &mut Ctx) -> Outcome {
 pub fn no_honest_bans(c: &mut Ctx) -> Outcome {
     let bans = c.net.ban_lines();
     if bans.is_empty() {
-        return Pass(format!("no `peer banned` line in any node log across {} node processes and all scenarios", c.net.nodes.len()));
+        return Pass(format!(
+            "no `peer banned` line in any node log across {} node processes and all scenarios",
+            c.net.nodes.len()
+        ));
     }
-    Fail(format!("{} ban lines between honest nodes: {}", bans.len(), bans.iter().take(3).cloned().collect::<Vec<_>>().join(" | ")))
+    Fail(format!(
+        "{} ban lines between honest nodes: {}",
+        bans.len(),
+        bans.iter().take(3).cloned().collect::<Vec<_>>().join(" | ")
+    ))
 }

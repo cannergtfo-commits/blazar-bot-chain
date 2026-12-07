@@ -22,7 +22,13 @@ pub struct NodeOpts {
 
 impl Default for NodeOpts {
     fn default() -> Self {
-        NodeOpts { writes: true, max_reorg_depth: 1000, rpc_limits: Some((10_000, 10_000)), rpc_ip: "127.0.0.1".into(), recovery_full_pow: false }
+        NodeOpts {
+            writes: true,
+            max_reorg_depth: 1000,
+            rpc_limits: Some((10_000, 10_000)),
+            rpc_ip: "127.0.0.1".into(),
+            recovery_full_pow: false,
+        }
     }
 }
 
@@ -70,11 +76,17 @@ pub struct Network {
 }
 
 pub fn free_udp() -> u16 {
-    UdpSocket::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(0)
+    UdpSocket::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(0)
 }
 
 pub fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn random_hex32() -> String {
@@ -90,7 +102,12 @@ fn random_hex32() -> String {
 impl Network {
     pub fn new(bin: &Path, root: &Path, genesis_ts: u64) -> Network {
         let _ = std::fs::create_dir_all(root);
-        Network { bin: bin.to_path_buf(), root: root.to_path_buf(), genesis_ts, nodes: Vec::new() }
+        Network {
+            bin: bin.to_path_buf(),
+            root: root.to_path_buf(),
+            genesis_ts,
+            nodes: Vec::new(),
+        }
     }
 
     /// Register a node (not started).
@@ -98,10 +115,15 @@ impl Network {
         let dir = self.root.join(name);
         let _ = crate::wallet::private_dir(&dir);
         let ip: std::net::IpAddr = opts.rpc_ip.parse().unwrap_or([127, 0, 0, 1].into());
-        let rpc_port = TcpListener::bind((ip, 0)).and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(0);
+        let rpc_port = TcpListener::bind((ip, 0))
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .unwrap_or(0);
         self.nodes.push(NodeProc {
             name: name.into(),
-            p2p: format!("127.0.0.1:{}", free_udp()).parse().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0))),
+            p2p: format!("127.0.0.1:{}", free_udp())
+                .parse()
+                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0))),
             rpc_addr: SocketAddr::new(ip, rpc_port),
             dir,
             opts,
@@ -115,7 +137,10 @@ impl Network {
 
     fn config(&self, i: usize, connect: &[usize]) -> String {
         let n = &self.nodes[i];
-        let peers: Vec<String> = connect.iter().map(|&j| format!("\"{}\"", self.nodes[j].p2p)).collect();
+        let peers: Vec<String> = connect
+            .iter()
+            .map(|&j| format!("\"{}\"", self.nodes[j].p2p))
+            .collect();
         let mut s = format!(
             "network = \"regtest\"\ndata_dir = \"{}\"\np2p_bind = \"{}\"\nrpc_bind = \"{}\"\n\
              rpc_allow_writes = {}\nrpc_peer_list = true\nconnect = [{}]\nseeds = []\n\
@@ -133,7 +158,9 @@ impl Network {
             n.opts.max_reorg_depth,
         );
         if let Some((burst, per_sec)) = n.opts.rpc_limits {
-            s.push_str(&format!("\n[rpc_limits]\nburst = {burst}\nper_sec = {per_sec}\n"));
+            s.push_str(&format!(
+                "\n[rpc_limits]\nburst = {burst}\nper_sec = {per_sec}\n"
+            ));
         }
         s.push_str("\n[log]\nfilter = \"info\"\nformat = \"json\"\n");
         s
@@ -184,8 +211,11 @@ impl Network {
                 sink.clear();
             }
         });
-        let line = rx.recv_timeout(Duration::from_secs(60)).map_err(|_| format!("{}: no status line", n.name))?;
-        let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| format!("{}: status line: {e}: {line}", n.name))?;
+        let line = rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| format!("{}: no status line", n.name))?;
+        let v: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("{}: status line: {e}: {line}", n.name))?;
         n.node_id = v["node_id"].as_str().unwrap_or("").to_string();
         n.child = Some(child);
         let c = n.rpc();
@@ -203,7 +233,10 @@ impl Network {
     pub fn stop(&mut self, i: usize) {
         let n = &mut self.nodes[i];
         if let Some(mut c) = n.child.take() {
-            let _ = Command::new("kill").arg("-TERM").arg(c.id().to_string()).status();
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(c.id().to_string())
+                .status();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if let Ok(Some(_)) = c.try_wait() {
@@ -246,7 +279,11 @@ impl Network {
                 return Ok(());
             }
             if Instant::now() > deadline {
-                return Err(format!("{}: {} peers, wanted {want}", self.nodes[i].name, p.len()));
+                return Err(format!(
+                    "{}: {} peers, wanted {want}",
+                    self.nodes[i].name,
+                    p.len()
+                ));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -256,11 +293,12 @@ impl Network {
     pub fn wait_sync(&self, set: &[usize], secs: u64) -> Result<(u64, String), String> {
         let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
-            let tips: Vec<Result<(u64, String), String>> = set.iter().map(|&i| self.rpc(i).tip()).collect();
-            if let Some(Ok(first)) = tips.first() {
-                if tips.iter().all(|t| t.as_ref().ok() == Some(first)) {
-                    return Ok(first.clone());
-                }
+            let tips: Vec<Result<(u64, String), String>> =
+                set.iter().map(|&i| self.rpc(i).tip()).collect();
+            if let Some(Ok(first)) = tips.first()
+                && tips.iter().all(|t| t.as_ref().ok() == Some(first))
+            {
+                return Ok(first.clone());
             }
             if Instant::now() > deadline {
                 let desc: Vec<String> = set
@@ -279,7 +317,10 @@ impl Network {
         let mut v = Vec::new();
         for n in &self.nodes {
             for l in n.all_logs().lines() {
-                if l.contains("\"peer banned\"") || l.contains("banned peer") || l.contains("\"ban\"") {
+                if l.contains("\"peer banned\"")
+                    || l.contains("banned peer")
+                    || l.contains("\"ban\"")
+                {
                     v.push(format!("{}: {}", n.name, crate::http::trunc(l)));
                 }
             }
