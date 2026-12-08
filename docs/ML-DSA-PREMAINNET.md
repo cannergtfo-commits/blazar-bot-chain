@@ -12,11 +12,19 @@ Mainnet is blocked until **every** box below is ticked, with evidence linked in 
 - [ ] **Independent audit** of the exact pinned `ml-dsa` version, **or** a switch to an
       audited implementation that supports context strings (re-assess `libcrux-ml-dsa`
       and `aws-lc-rs` each release; update SPEC §3.2 and docs/DEPENDENCIES.md).
-- [ ] Until the audit is done, **one** of:
-  - [ ] **Dual-verify in consensus**: a signature is valid only if both `ml-dsa` and
+- [x] Until the audit is done, **one** of: (pre-beta: dual-verify, below)
+  - [x] **Dual-verify in consensus**: a signature is valid only if both `ml-dsa` and
         `libcrux-ml-dsa` accept it. This puts libcrux in the node's normal graph, so first
         resolve RUSTSEC-2026-0173 (`proc-macro-error2`, currently ignored as dev-only), update
         `tests/adversarial/tests/supply_chain.rs`, and re-run `cargo deny`/`audit`; **or**
+        *Done on `pre-beta`:* `bbc_crypto::sig::verify_signature` requires both
+        (`libcrux-ml-dsa =0.0.12`, portable, `mldsa65` only). RUSTSEC-2026-0173:
+        `proc-macro-error2` is reached only through `cfg(hax)` (`hax-lib-macros`,
+        `core-models`), never in a shipped build; `deny.toml` `[graph] targets` lists the
+        shipped targets so `cargo deny` sees it absent and needs no ignore; `cargo audit`
+        reads `Cargo.lock` without cfg evaluation, so `.cargo/audit.toml` keeps a
+        re-justified ignore. `supply_chain.rs` asserts the hax crates are absent for every
+        shipped target and that the deny targets match.
   - [ ] **Long differential in release CI on every dependency bump and every release tag**:
         `cargo test --release -p bbc-crypto --all-features --test mldsa_conformance --
         --include-ignored` (10^5 cases vs libcrux) plus a fuzz run of
@@ -35,14 +43,20 @@ Mainnet is blocked until **every** box below is ticked, with evidence linked in 
       CPU, `-C target-cpu` as shipped), report archived. Rejection sampling is inherently
       variable-time in the *number of loops* but that count must not correlate with the
       key; the report must show that.
-- [ ] Hedged signing is the default everywhere (`MlDsa65Keypair::sign`); the deterministic
+- [x] Hedged signing is the default everywhere (`MlDsa65Keypair::sign`); the deterministic
       path is test/vector-only. A grep-based CI check or lint shows no production caller of
-      `sign_deterministic`.
+      `sign_deterministic`. *Pre-beta: stronger than a grep:* `sign_deterministic` only
+      exists under `cfg(test)` or the `deterministic-signing` feature, which only
+      dev-dependencies enable; `supply_chain.rs`
+      (`shipped_packages_never_enable_deterministic_signing`) asserts no shipped package
+      (node, miner, miner-ui, sdk, mcp) resolves the feature.
 - [ ] Zeroization evidence: seeds and expanded keys are wiped on drop (`ml-dsa` `zeroize`
       feature, `SecretSeed`); heap/stack inspection test on the release build or an
       auditor's statement.
 - [ ] Keystore: Argon2id defaults reviewed against the current OWASP minimums at release
-      time; wallets warn when loading a file below the default cost.
+      time; wallets warn when loading a file below the default cost. *Pre-beta: the warning
+      is done* (`KdfParams::below_default`; the miner app shows "weak key-file
+      protection"); the OWASP review at the release tag remains.
 
 ## C. Process
 - [ ] Bug-bounty scope covers signature verification (forgery, malleability, panic, and

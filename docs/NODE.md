@@ -11,7 +11,16 @@ in-flight set is bounded by `[limits]` in the TOML config.
 bbc-node --config node.toml          # or: bbc-node --network regtest
 ```
 
-Mainnet is refused (there is none). Example `node.toml` (every key optional):
+Mainnet is refused (`MainnetNotPinned`) until a release pins
+`params::MAINNET_GENESIS_TIMESTAMP` (DECISIONS P-1, docs/BETA-MAINNET-CHECKLIST.md).
+
+**Data dir and regenesis (P-1, HoS F6 / W3R3-a).** The node writes `CHAIN` in its data
+dir (`BBC chain v1`, network, genesis id) and refuses a dir whose `CHAIN` names another
+chain, or a dir without one whose blocks do not connect to this genesis. After a
+regenesis (the pre-beta testnet genesis is 2026-12-08T00:00:00Z) move the old dir aside
+and start with an empty one; nothing is deleted or rewritten automatically.
+
+Example `node.toml` (every key optional):
 
 ```toml
 network = "regtest"          # regtest | testnet
@@ -29,7 +38,7 @@ connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds
 checkpoint = [1000, "<block id hex>"]   # overrides the release checkpoint (node::RELEASE_CHECKPOINTS)
 min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)
-genesis_timestamp = 1767225600
+genesis_timestamp = 0          # 0 = the network's pinned genesis; non-zero: private devnet (regtest/testnet only)
 genesis_alloc = [["rbbc1...", "1000000000000000000000"]]   # regtest only (rbbc1 = regtest HRP)
 recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
 rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)

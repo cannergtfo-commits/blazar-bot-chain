@@ -187,6 +187,9 @@ overturn any of these before launch.
   rule set is defined from genesis. Deploying 09cbbdf (wave3-r2) means a **chain reset**
   of every long-lived devnet (new genesis, fresh data dirs); a network that must keep
   its history would need a fork height first, which is a new decision and a new review.
+  *Pre-beta (P-1):* the regenesis is made concrete: the testnet genesis timestamp moves to
+  `TESTNET_GENESIS_TIMESTAMP = 1_796_688_000` (2026-12-08T00:00:00Z), and the `CHAIN`
+  data-dir marker makes a node refuse an old data dir instead of replaying it.
 * Caps are **fixed windows** (`height / period_blocks`; the BBC cap, every `TokenCap`
   and every `ItemCap` reset together), so a session can spend up to **2× a cap** in two
   adjacent blocks across a boundary (review W3R3-e). Size caps for twice the per-period
@@ -334,6 +337,11 @@ overturn any of these before launch.
   below the block gas limit that the API allows. The call still runs under the chain lock
   and shares the simulation concurrency limit. Running it against a lock-free state
   snapshot comes with the JMT store.
+* *Pre-beta (HoS W3-C):* a node-wide view budget `rpc_view_gas_per_sec` (default
+  20,000,000, range 1M-300M, at least both caps) bounds the total gas that `bbc_call`,
+  `bbc_simulate` and estimate dry runs may execute under the chain lock per second,
+  whatever the number of callers or IPs. Over budget: `bbc_call` returns BUSY, simulate
+  returns `ViewGasBudgetExhausted`. The lock-free snapshot remains JMT work.
 
 ### W3M-1 Coinbase maturity covers native BBC moves (review 03e28a6, post-merge)
 * **Consensus-critical.** `native::Ctx::move_bbc` (NFT swap BBC legs, channel escrow)
@@ -341,3 +349,35 @@ overturn any of these before launch.
   state-dependent `InsufficientFunds`, so the tx is included as failed. The post-execution
   backstop in `apply_tx` now re-checks **every account whose balance fell** during
   execution (`Journaled::accounts_since(exec_mark)`), not only the sender.
+
+### P-1 Pre-beta: one testnet regenesis, mainnet gated by a genesis pin (HoS F6, W3R3-a)
+* **Consensus changes on `pre-beta` with no activation height:** coinbase maturity (F6),
+  session item caps (W3R3-a), channel dispute bound (W3-D: `close_start` in the channel
+  record) and ML-DSA dual-verify. All apply from genesis, so every existing regtest /
+  testnet data dir is history the new rules may reject.
+* Genesis timestamps are per network: regtest `1_767_225_600`, testnet `1_796_688_000`
+  (2026-12-08T00:00:00Z, the regenesis), mainnet `MAINNET_GENESIS_TIMESTAMP = None`.
+  `genesis_timestamp` in the config may override on regtest/testnet (private devnets),
+  never on mainnet. `network = "mainnet"` is refused (`MainnetNotPinned`) until a release
+  commit pins the mainnet timestamp; the miner refuses mainnet work the same way.
+* `CHAIN` marker in the data dir (`BBC chain v1`, network, genesis id). A dir whose
+  marker names another chain is refused with a "regenesis: move the old data dir aside"
+  message, never overwritten. A pre-marker dir is adopted only if its stored blocks
+  connect to this genesis; otherwise it is refused too.
+* **Anchors on a fresh network:** `bbc_getReorgAlerts.anchor` reports the block
+  `recommended_confirmations` deep with its chain work. Operators pin it as `checkpoint`
+  + `min_chain_work` (config) or in `RELEASE_CHECKPOINTS` / `RELEASE_MIN_CHAIN_WORK`
+  (release); until then the guard reports `unanchored` and stays off.
+* Beta mainnet economics are the existing constants (no change): no premine (genesis
+  refuses mainnet allocations), 2.5 BBC initial reward, halving every 4.2M blocks,
+  30-day slow start, hard cap 21M (≈ 20.89M ever minted), no tail, nothing burned (base
+  fee 50/50 miner pool / vault per tx, tips to the miner via the coinbase).
+  Pinned by `bbc-consensus` `beta_mainnet_profile_constants`.
+
+### P-2 Pre-beta: loopback privileges latch off behind a proxy (HoS E2R-a / E3-a residual)
+* Not a default flip (that would break every miner and PC config). A trust-loopback
+  listener that ever sees a forwarding header (`server::FORWARDING_HEADERS`: `Forwarded`,
+  `X-Forwarded-*`, `X-Real-IP`, `Via`, CDN client-IP headers) logs one ERROR
+  and stops treating any caller as local until restart. Residual: a proxy that strips or
+  never adds those headers is indistinguishable from a local client; the docs say to run
+  proxies only in front of an `rpc_trust_loopback = false` listener.

@@ -156,6 +156,33 @@ mod tests {
         assert_eq!(block_reward(&p, 4_200_000 * 200), 0);
     }
 
+    /// Beta-mainnet economic profile (docs/BETA-MAINNET-CHECKLIST.md): no premine
+    /// (genesis refuses mainnet allocations, `bbc_runtime` tests), ~21M cap, no tail,
+    /// nothing burned (base fee 50/50 miner pool / vault; tips to the miner).
+    #[test]
+    fn beta_mainnet_profile_constants() {
+        use bbc_types::params::{EMISSION_POLICY, EmissionPolicy, SUPPLY_CAP};
+        let p = ChainParams::mainnet();
+        assert_eq!(EMISSION_POLICY, EmissionPolicy::HardCap);
+        assert_eq!(p.tail_emission, 0);
+        assert_eq!(p.initial_reward, BASE_UNITS_PER_BBC * 5 / 2);
+        assert_eq!(p.halving_interval, 4_200_000);
+        assert_eq!(p.slow_start_blocks, 86_400);
+        assert_eq!(p.target_block_time_secs, 30);
+        assert_eq!(p.coinbase_maturity, 120);
+        // 2.5 × 4.2M × 2 = 21M; only the 30-day slow-start ramp (~108k BBC) is never minted.
+        let total = total_issued(&p, u64::MAX).unwrap();
+        assert!(total <= SUPPLY_CAP);
+        let missing = SUPPLY_CAP - total;
+        assert!(
+            missing > 107_000 * BASE_UNITS_PER_BBC && missing < 109_000 * BASE_UNITS_PER_BBC,
+            "{missing}"
+        );
+        // Nothing burned: the whole base fee is split, the odd unit to the vault.
+        let s = crate::fees::split_base_fee(1_000_000_001);
+        assert_eq!((s.miner, s.vault), (500_000_000, 500_000_001));
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
         // After the slow start the subsidy never increases, and never exceeds 2.5 BBC.
