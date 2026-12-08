@@ -16,9 +16,9 @@
 #[allow(dead_code)]
 mod http;
 
+use bbc_crypto::hash::tagged_hash;
 use bbc_crypto::keystore::{KdfParams, decrypt_seed, encrypt_seed};
 use bbc_crypto::sig::signing::MlDsa65Keypair;
-use bbc_crypto::hash::tagged_hash;
 use bbc_example_dex_math as m;
 use bbc_types::encode::Canonical;
 use bbc_types::{Action, Address, Amount, Hash32, Network};
@@ -42,7 +42,9 @@ fn main() {
         Some("fund") => opts(&args[1..]).and_then(|o| cmd_fund(&o)),
         Some("swap") => opts(&args[1..]).and_then(|o| cmd_swap(&o)),
         Some("state") => opts(&args[1..]).and_then(|o| cmd_state(&o)),
-        _ => Err("usage: bbc-dex-driver wallet|demo|fund|swap|state ... (see source header)".into()),
+        _ => {
+            Err("usage: bbc-dex-driver wallet|demo|fund|swap|state ... (see source header)".into())
+        }
     };
     if let Err(e) = r {
         eprintln!("error: {e}");
@@ -57,7 +59,9 @@ fn opts(a: &[String]) -> R<Opts> {
     let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut i = 0;
     while i < a.len() {
-        let k = a[i].strip_prefix("--").ok_or(format!("unexpected argument {}", a[i]))?;
+        let k = a[i]
+            .strip_prefix("--")
+            .ok_or(format!("unexpected argument {}", a[i]))?;
         let v = a.get(i + 1).ok_or(format!("--{k} needs a value"))?;
         m.entry(k.to_string()).or_default().push(v.clone());
         i += 2;
@@ -83,13 +87,19 @@ fn parse_units(s: &str) -> R<u128> {
     if f.len() > 18 {
         return Err(format!("too many decimals in {s}"));
     }
-    let w: u128 = if w.is_empty() { 0 } else { w.parse().map_err(|_| format!("bad amount {s}"))? };
+    let w: u128 = if w.is_empty() {
+        0
+    } else {
+        w.parse().map_err(|_| format!("bad amount {s}"))?
+    };
     let mut frac = f.to_string();
     while frac.len() < 18 {
         frac.push('0');
     }
     let f: u128 = frac.parse().map_err(|_| format!("bad amount {s}"))?;
-    w.checked_mul(E18).and_then(|x| x.checked_add(f)).ok_or(format!("amount overflow {s}"))
+    w.checked_mul(E18)
+        .and_then(|x| x.checked_add(f))
+        .ok_or(format!("amount overflow {s}"))
 }
 fn fmt_units(v: u128) -> String {
     let w = v / E18;
@@ -119,7 +129,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> R<()> {
         .create_new(true)
         .open(path)
         .map_err(|e| format!("create {}: {e}", path.display()))?;
-    f.write_all(bytes).map_err(|e| format!("write {}: {e}", path.display()))
+    f.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn open_wallet(dir: &Path, name: &str, create: bool) -> R<Wallet> {
@@ -182,13 +193,19 @@ fn rpc(base: &str, method: &str, params: Value) -> R<Value> {
             // rate limited: honour retry_after_ms and try again (bounded)
             if e["code"] == -32005 && tries < 60 {
                 tries += 1;
-                let ms = e["data"]["retry_after_ms"].as_u64().unwrap_or(500).clamp(50, 5_000);
+                let ms = e["data"]["retry_after_ms"]
+                    .as_u64()
+                    .unwrap_or(500)
+                    .clamp(50, 5_000);
                 std::thread::sleep(Duration::from_millis(ms));
                 continue;
             }
             return Err(format!("{method}: {e}"));
         }
-        return v.get("result").cloned().ok_or(format!("{method}: no result"));
+        return v
+            .get("result")
+            .cloned()
+            .ok_or(format!("{method}: no result"));
     }
 }
 
@@ -204,7 +221,8 @@ impl Node {
     fn connect(base: &str) -> R<Node> {
         let base = base.trim_end_matches('/').to_string();
         let host = base.trim_start_matches("http://");
-        if !(host.starts_with("127.") || host.starts_with("localhost") || host.starts_with("[::1]")) {
+        if !(host.starts_with("127.") || host.starts_with("localhost") || host.starts_with("[::1]"))
+        {
             return Err("RPC must be loopback (use an SSH tunnel for a remote node)".into());
         }
         let ci = rpc(&base, "bbc_chainInfo", json!([]))?;
@@ -213,7 +231,10 @@ impl Node {
             Some("regtest") => Network::Regtest,
             other => return Err(format!("refusing network {other:?}: test networks only")),
         };
-        let genesis_hex = ci["genesis_id"].as_str().ok_or("no genesis_id")?.to_string();
+        let genesis_hex = ci["genesis_id"]
+            .as_str()
+            .ok_or("no genesis_id")?
+            .to_string();
         let g = hex::decode(&genesis_hex).map_err(|e| e.to_string())?;
         let genesis = Hash32(g.try_into().map_err(|_| "genesis not 32 bytes")?);
         Ok(Node {
@@ -229,7 +250,10 @@ impl Node {
     }
     fn tip(&self) -> R<(u64, String)> {
         let ci = self.call("bbc_chainInfo", json!([]))?;
-        Ok((ci["best_height"].as_u64().unwrap_or(0), ci["best_id"].as_str().unwrap_or("").into()))
+        Ok((
+            ci["best_height"].as_u64().unwrap_or(0),
+            ci["best_id"].as_str().unwrap_or("").into(),
+        ))
     }
     fn account(&self, a: &Address) -> R<Value> {
         self.call("bbc_getAccount", json!([a.encode(self.net)]))
@@ -246,7 +270,12 @@ impl Node {
     }
     fn view_u128(&self, c: &Address, entry: &str, args: &[u8]) -> R<u128> {
         let b = self.view(c, entry, args)?;
-        Ok(u128::from_le_bytes(b.get(..16).ok_or("short output")?.try_into().map_err(|_| "len")?))
+        Ok(u128::from_le_bytes(
+            b.get(..16)
+                .ok_or("short output")?
+                .try_into()
+                .map_err(|_| "len")?,
+        ))
     }
     fn addr(&self, s: &str) -> R<Address> {
         Address::decode(s, self.net).map_err(|e| format!("address {s}: {e:?}"))
@@ -266,11 +295,16 @@ impl Node {
             h + 300,
             Address([0; 32]),
             Amount(0),
-            bbc_sdk::FeeParams { max_fee_per_gas: base * 4 + GWEI, max_priority_fee_per_gas: GWEI, gas_limit: gas },
+            bbc_sdk::FeeParams {
+                max_fee_per_gas: base * 4 + GWEI,
+                max_priority_fee_per_gas: GWEI,
+                gas_limit: gas,
+            },
         );
         body.action = action;
         body.max_storage_deposit = deposit;
-        let tx = bbc_sdk::sign::sign(&w.kp, body, &self.genesis, nonce == 0).map_err(|e| format!("sign: {e:?}"))?;
+        let tx = bbc_sdk::sign::sign(&w.kp, body, &self.genesis, nonce == 0)
+            .map_err(|e| format!("sign: {e:?}"))?;
         let txid = tx.body.txid().to_hex();
         let raw = hex::encode(tx.to_canonical_bytes());
         let sent = Instant::now();
@@ -280,7 +314,9 @@ impl Node {
         }
         loop {
             if let Ok(rc) = self.call("bbc_getReceipt", json!([txid])) {
-                let tx = self.call("bbc_getTransaction", json!([txid])).unwrap_or(Value::Null);
+                let tx = self
+                    .call("bbc_getTransaction", json!([txid]))
+                    .unwrap_or(Value::Null);
                 let mut out = json!({
                     "label": label,
                     "txid": txid,
@@ -293,7 +329,9 @@ impl Node {
                 }
                 eprintln!(
                     "{label}: {} gas {} in {:.1}s",
-                    rc["status"], rc["gas_used"], sent.elapsed().as_secs_f64()
+                    rc["status"],
+                    rc["gas_used"],
+                    sent.elapsed().as_secs_f64()
                 );
                 return Ok(out);
             }
@@ -329,7 +367,12 @@ fn path2(a: &Address, b: &Address) -> Vec<u8> {
 }
 
 fn call_action(c: &Address, entry: &str, args: Vec<u8>) -> Action {
-    Action::CallContract { contract: *c, value: Amount(0), entry: entry.as_bytes().to_vec(), args }
+    Action::CallContract {
+        contract: *c,
+        value: Amount(0),
+        entry: entry.as_bytes().to_vec(),
+        args,
+    }
 }
 
 // ---------- plan ----------
@@ -342,13 +385,22 @@ struct Plan {
 }
 
 fn load_plan(n: &Node, path: &str) -> R<Plan> {
-    let v: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("read plan: {e}"))?)
-        .map_err(|e| e.to_string())?;
+    let v: Value =
+        serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("read plan: {e}"))?)
+            .map_err(|e| e.to_string())?;
     if v["genesis"].as_str() != Some(n.genesis_hex.as_str()) {
-        return Err(format!("plan is for genesis {}, node is on {}", v["genesis"], n.genesis_hex));
+        return Err(format!(
+            "plan is for genesis {}, node is on {}",
+            v["genesis"], n.genesis_hex
+        ));
     }
     let g = |k: &str| n.addr(v[k].as_str().unwrap_or(""));
-    Ok(Plan { token_a: g("token_a")?, token_b: g("token_b")?, factory: g("factory")?, router: g("router")? })
+    Ok(Plan {
+        token_a: g("token_a")?,
+        token_b: g("token_b")?,
+        factory: g("factory")?,
+        router: g("router")?,
+    })
 }
 
 struct Pool {
@@ -362,7 +414,11 @@ fn pool(n: &Node, p: &Plan) -> R<Pool> {
         return Err("pair does not exist".into());
     }
     let u = |r: std::ops::Range<usize>| u128::from_le_bytes(o[r].try_into().unwrap_or([0; 16]));
-    Ok(Pool { ra: u(1..17), rb: u(17..33), total: u(33..49) })
+    Ok(Pool {
+        ra: u(1..17),
+        rb: u(17..33),
+        total: u(33..49),
+    })
 }
 
 // ---------- commands ----------
@@ -372,35 +428,75 @@ fn cmd_demo(o: &Opts) -> R<()> {
     let w = open_wallet(Path::new(o.get("wallet")?), o.get("name")?, false)?;
     let fx = PathBuf::from(o.get("fixtures")?);
     let read = |f: &str| std::fs::read(fx.join(f)).map_err(|e| format!("read {f}: {e}"));
-    let (token, factory, router) = (read("token.wasm")?, read("dex_factory.wasm")?, read("dex_router.wasm")?);
+    let (token, factory, router) = (
+        read("token.wasm")?,
+        read("dex_factory.wasm")?,
+        read("dex_router.wasm")?,
+    );
     let me = w.addr;
     let bal0 = u128_of(&n.account(&me)?["balance"]);
-    eprintln!("trader {} balance {} BBC", me.encode(n.net), fmt_units(bal0));
+    eprintln!(
+        "trader {} balance {} BBC",
+        me.encode(n.net),
+        fmt_units(bal0)
+    );
     let mut txs: Vec<Value> = Vec::new();
     let mut checks: Vec<Value> = Vec::new();
     let mut salt = [0u8; 32];
-    salt[..8].copy_from_slice(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs().to_le_bytes());
+    salt[..8].copy_from_slice(
+        &std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs()
+            .to_le_bytes(),
+    );
 
     // 1. two tokens, factory, router
     let supply = 1_000_000 * E18;
-    let deploy = |code: &Vec<u8>, init: Vec<u8>, tag: u8, label: &str, txs: &mut Vec<Value>| -> R<Address> {
-        let mut s = salt;
-        s[31] = tag;
-        let addr = contract_addr(&me, &s, code);
-        // deposit cap: code + account record + 2 KiB of init storage (SPEC 7.1, 1e13 per byte)
-        let cap = (code.len() as u128 + 128 + 2048) * 10_000_000_000_000;
-        let r = n.send(&w, Action::DeployContract { code: code.clone(), init_args: init, salt: s }, DEPLOY_GAS, cap, label)?;
-        ok_receipt(&r)?;
-        if let Some(ca) = r["receipt"]["contract_address"].as_str() {
-            if ca != addr.encode(n.net) {
-                return Err(format!("{label}: receipt contract {ca} != computed {}", addr.encode(n.net)));
+    let deploy =
+        |code: &Vec<u8>, init: Vec<u8>, tag: u8, label: &str, txs: &mut Vec<Value>| -> R<Address> {
+            let mut s = salt;
+            s[31] = tag;
+            let addr = contract_addr(&me, &s, code);
+            // deposit cap: code + account record + 2 KiB of init storage (SPEC 7.1, 1e13 per byte)
+            let cap = (code.len() as u128 + 128 + 2048) * 10_000_000_000_000;
+            let r = n.send(
+                &w,
+                Action::DeployContract {
+                    code: code.clone(),
+                    init_args: init,
+                    salt: s,
+                },
+                DEPLOY_GAS,
+                cap,
+                label,
+            )?;
+            ok_receipt(&r)?;
+            if let Some(ca) = r["receipt"]["contract_address"].as_str() {
+                if ca != addr.encode(n.net) {
+                    return Err(format!(
+                        "{label}: receipt contract {ca} != computed {}",
+                        addr.encode(n.net)
+                    ));
+                }
             }
-        }
-        txs.push(r);
-        Ok(addr)
-    };
-    let ta = deploy(&token, cat(&[&le(supply), &le(supply)]), 1, "deploy token A", &mut txs)?;
-    let tb = deploy(&token, cat(&[&le(supply), &le(supply)]), 2, "deploy token B", &mut txs)?;
+            txs.push(r);
+            Ok(addr)
+        };
+    let ta = deploy(
+        &token,
+        cat(&[&le(supply), &le(supply)]),
+        1,
+        "deploy token A",
+        &mut txs,
+    )?;
+    let tb = deploy(
+        &token,
+        cat(&[&le(supply), &le(supply)]),
+        2,
+        "deploy token B",
+        &mut txs,
+    )?;
     let f = deploy(&factory, vec![], 3, "deploy factory", &mut txs)?;
     let rt = deploy(&router, f.0.to_vec(), 4, "deploy router", &mut txs)?;
     let plan = json!({
@@ -408,13 +504,28 @@ fn cmd_demo(o: &Opts) -> R<()> {
         "token_a": ta.encode(n.net), "token_b": tb.encode(n.net),
         "factory": f.encode(n.net), "router": rt.encode(n.net), "trader": me.encode(n.net),
     });
-    std::fs::write(o.get("plan")?, serde_json::to_vec_pretty(&plan).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let p = Plan { token_a: ta, token_b: tb, factory: f, router: rt };
+    std::fs::write(
+        o.get("plan")?,
+        serde_json::to_vec_pretty(&plan).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let p = Plan {
+        token_a: ta,
+        token_b: tb,
+        factory: f,
+        router: rt,
+    };
     eprintln!("plan {plan}");
 
     // 2. approvals
     for (t, l) in [(ta, "approve A"), (tb, "approve B")] {
-        let r = n.send(&w, call_action(&t, "approve", cat(&[&rt.0, &le(u128::MAX)])), CALL_GAS, E18 / 20, l)?;
+        let r = n.send(
+            &w,
+            call_action(&t, "approve", cat(&[&rt.0, &le(u128::MAX)])),
+            CALL_GAS,
+            E18 / 20,
+            l,
+        )?;
         ok_receipt(&r)?;
         txs.push(r);
     }
@@ -424,7 +535,20 @@ fn cmd_demo(o: &Opts) -> R<()> {
     let (la, lb) = (100_000 * E18, 50_000 * E18);
     let r = n.send(
         &w,
-        call_action(&rt, "add_liquidity", cat(&[&ta.0, &tb.0, &le(la), &le(lb), &le(0), &le(0), &me.0, &(h + 300).to_le_bytes()])),
+        call_action(
+            &rt,
+            "add_liquidity",
+            cat(&[
+                &ta.0,
+                &tb.0,
+                &le(la),
+                &le(lb),
+                &le(0),
+                &le(0),
+                &me.0,
+                &(h + 300).to_le_bytes(),
+            ]),
+        ),
         CALL_GAS,
         E18 / 10,
         "add liquidity 100000 A + 50000 B",
@@ -440,25 +564,53 @@ fn cmd_demo(o: &Opts) -> R<()> {
 
     // 4. swaps both directions
     let trades: [(bool, &str); 8] = [
-        (true, "1000"), (false, "500"), (true, "2500"), (false, "1200.5"),
-        (true, "10"), (false, "7000"), (true, "0.001"), (false, "42"),
+        (true, "1000"),
+        (false, "500"),
+        (true, "2500"),
+        (false, "1200.5"),
+        (true, "10"),
+        (false, "7000"),
+        (true, "0.001"),
+        (false, "42"),
     ];
     for (a2b, amt) in trades {
         let amount = parse_units(amt)?;
         let (tin, tout) = if a2b { (ta, tb) } else { (tb, ta) };
         let before = pool(&n, &p)?;
-        let (rin, rout) = if a2b { (before.ra, before.rb) } else { (before.rb, before.ra) };
-        let q = n.view(&rt, "amounts_out", &cat(&[&le(amount), &path2(&tin, &tout)]))?;
+        let (rin, rout) = if a2b {
+            (before.ra, before.rb)
+        } else {
+            (before.rb, before.ra)
+        };
+        let q = n.view(
+            &rt,
+            "amounts_out",
+            &cat(&[&le(amount), &path2(&tin, &tout)]),
+        )?;
         let quote = u128::from_le_bytes(q.get(16..32).ok_or("quote")?.try_into().map_err(|_| "q")?);
         let expect = m::amount_out(amount, rin, rout).map_err(|e| format!("{e:?}"))?;
         let min_out = quote - quote / 200; // 0.5 % slippage limit
         let bal_out0 = n.view_u128(&tout, "balance_of", &me.0)?;
         let bal_in0 = n.view_u128(&tin, "balance_of", &me.0)?;
         let (h, _) = n.tip()?;
-        let label = format!("swap {amt} {} -> {}", if a2b { "A" } else { "B" }, if a2b { "B" } else { "A" });
+        let label = format!(
+            "swap {amt} {} -> {}",
+            if a2b { "A" } else { "B" },
+            if a2b { "B" } else { "A" }
+        );
         let r = n.send(
             &w,
-            call_action(&rt, "swap_exact_in", cat(&[&le(amount), &le(min_out), &me.0, &(h + 300).to_le_bytes(), &path2(&tin, &tout)])),
+            call_action(
+                &rt,
+                "swap_exact_in",
+                cat(&[
+                    &le(amount),
+                    &le(min_out),
+                    &me.0,
+                    &(h + 300).to_le_bytes(),
+                    &path2(&tin, &tout),
+                ]),
+            ),
             CALL_GAS,
             E18 / 20,
             &label,
@@ -466,7 +618,11 @@ fn cmd_demo(o: &Opts) -> R<()> {
         ok_receipt(&r)?;
         txs.push(r);
         let after = pool(&n, &p)?;
-        let (nin, nout) = if a2b { (after.ra, after.rb) } else { (after.rb, after.ra) };
+        let (nin, nout) = if a2b {
+            (after.ra, after.rb)
+        } else {
+            (after.rb, after.ra)
+        };
         let got = n.view_u128(&tout, "balance_of", &me.0)? - bal_out0;
         let paid = bal_in0 - n.view_u128(&tin, "balance_of", &me.0)?;
         let k_grew = m::mul_wide(nin, nout) > m::mul_wide(rin, rout);
@@ -485,13 +641,26 @@ fn cmd_demo(o: &Opts) -> R<()> {
     let shares = n.view_u128(&f, "shares_of", &cat(&[&ta.0, &tb.0, &me.0]))?;
     let burn = shares / 4;
     let before = pool(&n, &p)?;
-    let ea = bbc_contract_sdk::math::mul_div(burn, before.ra, before.total).map_err(|e| format!("{e:?}"))?;
-    let eb = bbc_contract_sdk::math::mul_div(burn, before.rb, before.total).map_err(|e| format!("{e:?}"))?;
+    let ea = bbc_contract_sdk::math::mul_div(burn, before.ra, before.total)
+        .map_err(|e| format!("{e:?}"))?;
+    let eb = bbc_contract_sdk::math::mul_div(burn, before.rb, before.total)
+        .map_err(|e| format!("{e:?}"))?;
     let a0 = n.view_u128(&ta, "balance_of", &me.0)?;
     let b0 = n.view_u128(&tb, "balance_of", &me.0)?;
     let r = n.send(
         &w,
-        call_action(&f, "remove_liquidity", cat(&[&ta.0, &tb.0, &le(burn), &le(ea - ea / 100), &le(eb - eb / 100), &me.0])),
+        call_action(
+            &f,
+            "remove_liquidity",
+            cat(&[
+                &ta.0,
+                &tb.0,
+                &le(burn),
+                &le(ea - ea / 100),
+                &le(eb - eb / 100),
+                &me.0,
+            ]),
+        ),
         CALL_GAS,
         E18 / 20,
         "remove 25% of liquidity",
@@ -522,8 +691,15 @@ fn cmd_demo(o: &Opts) -> R<()> {
     if let Ok(rp) = o.get("report") {
         std::fs::write(rp, &out).map_err(|e| e.to_string())?;
     }
-    println!("{}", json!({"all_checks_ok": all_ok, "plan": plan, "checks": report["checks"], "gas": report["gas"]}));
-    if all_ok { Ok(()) } else { Err("some checks failed".into()) }
+    println!(
+        "{}",
+        json!({"all_checks_ok": all_ok, "plan": plan, "checks": report["checks"], "gas": report["gas"]})
+    );
+    if all_ok {
+        Ok(())
+    } else {
+        Err("some checks failed".into())
+    }
 }
 
 fn cmd_fund(o: &Opts) -> R<()> {
@@ -533,9 +709,24 @@ fn cmd_fund(o: &Opts) -> R<()> {
     let to = n.addr(o.get("to")?)?;
     let bbc = parse_units(o.get("bbc")?)?;
     let tokens = parse_units(o.get("tokens")?)?;
-    let mut out = vec![n.send(&w, Action::Transfer { to, amount: Amount(bbc) }, 100_000, 0, "fund BBC")?];
+    let mut out = vec![n.send(
+        &w,
+        Action::Transfer {
+            to,
+            amount: Amount(bbc),
+        },
+        100_000,
+        0,
+        "fund BBC",
+    )?];
     for (t, l) in [(p.token_a, "fund token A"), (p.token_b, "fund token B")] {
-        out.push(n.send(&w, call_action(&t, "transfer", cat(&[&to.0, &le(tokens)])), CALL_GAS, E18 / 20, l)?);
+        out.push(n.send(
+            &w,
+            call_action(&t, "transfer", cat(&[&to.0, &le(tokens)])),
+            CALL_GAS,
+            E18 / 20,
+            l,
+        )?);
     }
     for r in &out {
         ok_receipt(r)?;
@@ -549,37 +740,78 @@ fn cmd_swap(o: &Opts) -> R<()> {
     let w = open_wallet(Path::new(o.get("wallet")?), o.get("name")?, false)?;
     let p = load_plan(&n, o.get("plan")?)?;
     let me = w.addr;
-    let a2b = match o.get("dir")? { "a2b" => true, "b2a" => false, d => return Err(format!("--dir {d}")) };
+    let a2b = match o.get("dir")? {
+        "a2b" => true,
+        "b2a" => false,
+        d => return Err(format!("--dir {d}")),
+    };
     let amount = parse_units(o.get("amount")?)?;
-    let (tin, tout) = if a2b { (p.token_a, p.token_b) } else { (p.token_b, p.token_a) };
+    let (tin, tout) = if a2b {
+        (p.token_a, p.token_b)
+    } else {
+        (p.token_b, p.token_a)
+    };
     let mut txs = Vec::new();
     let allow = n.view_u128(&tin, "allowance", &cat(&[&me.0, &p.router.0]))?;
     if allow < amount {
         if allow != 0 {
-            txs.push(n.send(&w, call_action(&tin, "approve", cat(&[&p.router.0, &le(0)])), CALL_GAS, E18 / 20, "approve reset")?);
+            txs.push(n.send(
+                &w,
+                call_action(&tin, "approve", cat(&[&p.router.0, &le(0)])),
+                CALL_GAS,
+                E18 / 20,
+                "approve reset",
+            )?);
         }
-        let r = n.send(&w, call_action(&tin, "approve", cat(&[&p.router.0, &le(u128::MAX)])), CALL_GAS, E18 / 20, "approve router")?;
+        let r = n.send(
+            &w,
+            call_action(&tin, "approve", cat(&[&p.router.0, &le(u128::MAX)])),
+            CALL_GAS,
+            E18 / 20,
+            "approve router",
+        )?;
         ok_receipt(&r)?;
         txs.push(r);
     }
     let before = pool(&n, &p)?;
-    let (rin, rout) = if a2b { (before.ra, before.rb) } else { (before.rb, before.ra) };
+    let (rin, rout) = if a2b {
+        (before.ra, before.rb)
+    } else {
+        (before.rb, before.ra)
+    };
     let expect = m::amount_out(amount, rin, rout).map_err(|e| format!("{e:?}"))?;
     let b0 = n.view_u128(&tout, "balance_of", &me.0)?;
     let (h, _) = n.tip()?;
     let r = n.send(
         &w,
-        call_action(&p.router, "swap_exact_in", cat(&[&le(amount), &le(expect - expect / 200), &me.0, &(h + 300).to_le_bytes(), &path2(&tin, &tout)])),
+        call_action(
+            &p.router,
+            "swap_exact_in",
+            cat(&[
+                &le(amount),
+                &le(expect - expect / 200),
+                &me.0,
+                &(h + 300).to_le_bytes(),
+                &path2(&tin, &tout),
+            ]),
+        ),
         CALL_GAS,
         E18 / 20,
-        &format!("swap {} {}", o.get("amount")?, if a2b { "A -> B" } else { "B -> A" }),
+        &format!(
+            "swap {} {}",
+            o.get("amount")?,
+            if a2b { "A -> B" } else { "B -> A" }
+        ),
     )?;
     ok_receipt(&r)?;
     let got = n.view_u128(&tout, "balance_of", &me.0)? - b0;
     txs.push(r);
-    println!("{}", json!({"trader": me.encode(n.net), "amount_in": amount.to_string(), "amount_out": got.to_string(),
+    println!(
+        "{}",
+        json!({"trader": me.encode(n.net), "amount_in": amount.to_string(), "amount_out": got.to_string(),
         "expected_at_submit": expect.to_string(), "ok": got >= expect - expect / 200,
-        "txs": txs.iter().map(|t| json!({"tx": t["label"], "txid": t["txid"], "status": t["receipt"]["status"], "gas_used": t["receipt"]["gas_used"]})).collect::<Vec<_>>()}));
+        "txs": txs.iter().map(|t| json!({"tx": t["label"], "txid": t["txid"], "status": t["receipt"]["status"], "gas_used": t["receipt"]["gas_used"]})).collect::<Vec<_>>()})
+    );
     Ok(())
 }
 
@@ -609,6 +841,9 @@ fn cmd_state(o: &Opts) -> R<()> {
         "supply_a": n.view_u128(&p.token_a, "total_supply", &[])?.to_string(),
         "accounts": who,
     });
-    println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
