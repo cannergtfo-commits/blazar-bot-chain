@@ -99,9 +99,14 @@ fn finding_lp17_launched_does_not_require_the_genesis_id() {
         .expect("fn mainnet_launched");
     let body = &src[at..src[at..].find("\n}\n").map(|e| at + e).unwrap()];
     println!("mainnet_launched body: {body}");
+    // Fixed (LP-17): mainnet_launched() also requires the genesis id.
     assert!(
-        !body.contains("MAINNET_GENESIS_ID"),
-        "LP-17 fixed? mainnet_launched() now looks at MAINNET_GENESIS_ID: flip this test"
+        body.contains("MAINNET_GENESIS_ID"),
+        "LP-17 fixed? mainnet_launched() now looks at MAINNET_GENESIS_ID"
+    );
+    // The gate is fail-closed: launched implies the id is present.
+    assert!(
+        !bbc_types::params::mainnet_launched() || bbc_types::params::mainnet_genesis_id().is_some()
     );
     // The unpinned build is fail-closed on every path (nothing launched, id None).
     if !bbc_types::params::mainnet_launched() {
@@ -116,10 +121,17 @@ fn finding_lp17_launched_does_not_require_the_genesis_id() {
 fn finding_lp19_genesis_check_runs_after_node_new() {
     let main =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
+    // Only `fn main` (not `--print-genesis`, which is always in memory).
+    let main = &main[main.find("fn main()").unwrap()..];
     let new_at = main.find("Node::new(cfg.clone())").unwrap();
     let chk_at = main.find("mainnet_genesis_id()").unwrap();
+    // The preflight node is created in memory before the check (no data dir).
+    let pre_at = main.find("Node::new(mem)").unwrap();
+    let got_at = main.find("let got = preflight").unwrap();
+    assert!(pre_at < got_at && main.contains("mem.data_dir = None;"));
+    // Fixed (LP-19): the id check precedes the real `Node::new` (it runs on an in-memory node).
     assert!(
-        new_at < chk_at,
+        chk_at < new_at,
         "LP-19 fixed? the id check now precedes Node::new"
     );
 }
@@ -181,12 +193,13 @@ fn lp08_lp09_release_script_without_eval_and_clean_env() {
         .unwrap();
     assert!(!o.status.success(), "stub cargo fails by design");
     let env = std::fs::read_to_string(&envdump).unwrap();
-    for bad in [
-        "RUSTC_WRAPPER",
-        "ENCODED",
-        "CARGO_BUILD_RUSTFLAGS",
-        "CFLAGS=-Dambient",
-    ] {
+    for l in env.lines().filter(|l| l.starts_with("RUSTC_")) {
+        assert!(
+            l == "RUSTC_WRAPPER=" || l == "RUSTC_WORKSPACE_WRAPPER=",
+            "wrapper leaked: {l}"
+        );
+    }
+    for bad in ["ENCODED", "CARGO_BUILD_RUSTFLAGS", "CFLAGS=-Dambient"] {
         assert!(
             !env.contains(bad),
             "{bad} leaked into the build env:\n{env}"
@@ -265,9 +278,13 @@ fn lp08_lp09_release_script_without_eval_and_clean_env() {
         "dotted-key rustc-wrapper config refused: {refused}; reached cargo: {}",
         envdump.exists()
     );
+    // Fixed (LP-18): the dotted key is refused too.
     assert!(
-        !refused && envdump.exists(),
-        "LP-18 fixed? the dotted key is now refused"
+        refused && !envdump.exists(),
+        "LP-18 fixed? the dotted key must be refused"
     );
+    // And the build env blanks the wrapper variables (empty = disabled).
+    let text = std::fs::read_to_string(&script).unwrap();
+    assert!(text.contains("\"RUSTC_WRAPPER=\"") && text.contains("\"RUSTC_WORKSPACE_WRAPPER=\""));
     let _ = std::fs::remove_dir_all(&root);
 }

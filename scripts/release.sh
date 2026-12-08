@@ -116,7 +116,8 @@ common=(--locked --release --config profile.release.strip=true)
 # Cargo / rustc configuration that could change the output: a rustc wrapper in a cargo config
 # file would run on every compile. (RUSTFLAGS from the environment overrides config rustflags.)
 for c in "$cargo_home/config" "$cargo_home/config.toml" "$HOME/.cargo/config" "$HOME/.cargo/config.toml"; do
-  if [[ -f "$c" ]] && grep -qE '^[[:space:]]*(rustc-wrapper|rustc-workspace-wrapper|rustflags)' "$c"; then
+  # Plain key at line start or the dotted form `build.rustc-wrapper = ...` (LP-18).
+  if [[ -f "$c" ]] && grep -qE '^[[:space:]]*(build\.)?(rustc-wrapper|rustc-workspace-wrapper|rustflags)[[:space:]]*=' "$c"; then
     echo "refusing: $c sets rustc-wrapper / rustflags; use a clean CARGO_HOME for release builds" >&2
     exit 1
   fi
@@ -127,7 +128,9 @@ build_commit="${commit:0:12}"
 [[ $allow_dirty == 1 ]] && build_commit="$build_commit-dirty"
 cleanenv=(env -i "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home"
   "SOURCE_DATE_EPOCH=$epoch" CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C ZERO_AR_DATE=1
-  "BBC_COMMIT=$build_commit")
+  "BBC_COMMIT=$build_commit"
+  # Empty = no wrapper, even if a cargo config in a parent directory of the work dir sets one.
+  "RUSTC_WRAPPER=" "RUSTC_WORKSPACE_WRAPPER=")
 
 cd "$src"
 echo "== musl static: bbc-node bbc-miner bbc-miner-ui ($commit)"

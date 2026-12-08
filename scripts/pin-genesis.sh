@@ -57,6 +57,10 @@ if [[ $have_msg == 0 || -z "$msg" ]]; then usage; exit 2; fi
 
 params=crates/bbc-types/src/params.rs
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "not a git work tree" >&2; exit 1; }
+if [[ $do_commit == 1 ]] && { [[ -z "$(git config user.name || true)" ]] || [[ -z "$(git config user.email || true)" ]]; }; then
+  echo "refusing: no git identity (user.name / user.email) is set, so the commit would fail; set it, or pass --no-commit" >&2
+  exit 1
+fi
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
   echo "refusing: tracked files have uncommitted changes (commit or stash first)" >&2
   exit 1
@@ -115,8 +119,9 @@ cleanup() {
   local rc=$?
   rm -rf "$tmpdir"
   if [[ $rc != 0 && $armed == 1 ]]; then
-    git checkout -- "$params" 2>/dev/null || true   # the tree was clean before the edit
-    echo "failed: $params restored to HEAD" >&2
+    git reset -q -- "$params" 2>/dev/null || true   # unstage (a failed git commit leaves it staged)
+    git checkout HEAD -- "$params" 2>/dev/null || true   # the tree was clean before the edit
+    echo "failed: $params restored to HEAD (unstaged)" >&2
   fi
 }
 trap cleanup EXIT
@@ -155,14 +160,14 @@ if [[ $do_test == 1 ]]; then
   cargo test --locked -p bbc-miner-ui --lib settings
 fi
 
-# 4. Commit.
-armed=0
+# 4. Commit. The restore trap stays armed until the commit succeeded (LP-21).
 if [[ $do_commit == 1 ]]; then
   git add "$params"
   git commit -q -m "launch: pin the mainnet genesis headline and id" \
     -m "MAINNET_GENESIS_MESSAGE = \"$msg\"" -m "MAINNET_GENESIS_ID = \"$id\"" -- "$params"
   echo "committed $(git rev-parse --short HEAD) (local only; not pushed)"
 fi
+armed=0
 
 if [[ $do_build == 1 ]]; then
   if [[ $do_commit == 1 ]]; then

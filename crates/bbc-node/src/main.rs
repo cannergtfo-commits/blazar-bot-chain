@@ -86,13 +86,16 @@ fn main() {
         .build()
         .unwrap_or_else(|_| fail("cannot start runtime"));
     rt.block_on(async move {
-        let node = Node::new(cfg.clone()).unwrap_or_else(|e| fail(&e.to_string()));
         // A mainnet build that pins its genesis id refuses any other genesis (a changed
-        // `genesis_timestamp`, a different headline, a tampered build).
-        if cfg.network == "mainnet"
-            && let Some(want) = bbc_types::params::mainnet_genesis_id()
-        {
-            let got = node
+        // headline, a tampered build). Checked on an in-memory node BEFORE the real
+        // `Node::new` creates the data dir and writes its CHAIN marker (LP-19): a refused
+        // start leaves nothing on disk.
+        if cfg.network == "mainnet" && bbc_types::params::mainnet_genesis_id().is_some() {
+            let mut mem = cfg.clone();
+            mem.data_dir = None;
+            let preflight = Node::new(mem).unwrap_or_else(|e| fail(&e.to_string()));
+            let want = bbc_types::params::mainnet_genesis_id().unwrap_or_default();
+            let got = preflight
                 .chain
                 .lock()
                 .map(|c| c.genesis().id())
@@ -105,6 +108,7 @@ fn main() {
                 ));
             }
         }
+        let node = Node::new(cfg.clone()).unwrap_or_else(|e| fail(&e.to_string()));
         let (p2p, _ep) = bbc_node::net::start(node.clone()).unwrap_or_else(|e| fail(&e));
         let (h, id) = node.tip();
         println!(

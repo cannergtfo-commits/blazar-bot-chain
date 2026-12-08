@@ -342,7 +342,9 @@ pub fn genesis_message_commitment(m: &str) -> crate::Hash32 {
 /// The beta mainnet is pinned in this build (timestamp and headline both set): nodes,
 /// the miner and the miner app accept `mainnet` / `bbc1...` addresses only then.
 pub const fn mainnet_launched() -> bool {
-    MAINNET_GENESIS_TIMESTAMP.is_some() && MAINNET_GENESIS_MESSAGE.is_some()
+    MAINNET_GENESIS_TIMESTAMP.is_some()
+        && MAINNET_GENESIS_MESSAGE.is_some()
+        && MAINNET_GENESIS_ID.is_some()
 }
 
 /// 2.5 BBC: era-0 reward. With 4,200,000-block eras the halving series sums to
@@ -480,7 +482,10 @@ mod tests {
         ] {
             assert!(!valid_genesis_message(bad), "{bad:?}");
         }
-        assert_eq!(mainnet_launched(), MAINNET_GENESIS_MESSAGE.is_some());
+        assert_eq!(
+            mainnet_launched(),
+            MAINNET_GENESIS_MESSAGE.is_some() && MAINNET_GENESIS_ID.is_some()
+        );
         // The expected genesis id: well formed when pinned, and a launch build has one
         // (scripts/pin-genesis.sh writes it; the node test checks it equals the real id).
         assert!(valid_genesis_id(&"ab".repeat(32)));
