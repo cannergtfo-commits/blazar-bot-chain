@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reproducible Linux release builds of bbc-node, bbc-miner and bbc-miner-ui.
 #
-#   scripts/release.sh [--out DIR] [--allow-dirty] [--sums-only] [--work DIR]
+#   scripts/release.sh [--out DIR] [--allow-dirty] [--sums-only] [--work DIR] [--keep-work]
 #
 # Output (DIR defaults to dist/release/<version>):
 #   linux-x86_64-musl/  bbc-node, bbc-miner, bbc-miner-ui   static (musl), CPU mining only
@@ -20,11 +20,12 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
 
-out=""; allow_dirty=0; sums_only=0; work="${BBC_RELEASE_WORK:-/var/tmp/bbc-release-work}"
+out=""; allow_dirty=0; sums_only=0; work="${BBC_RELEASE_WORK:-}"; keep_work=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out="${2:?}"; shift 2 ;;
     --work) work="${2:?}"; shift 2 ;;
+    --keep-work) keep_work=1; shift ;;
     --allow-dirty) allow_dirty=1; shift ;;
     --sums-only) sums_only=1; shift ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
@@ -52,6 +53,18 @@ fi
 toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
 epoch="$(git log -1 --format=%ct HEAD)"
 
+# 0. Work dir: a fresh private directory (mktemp -d, mode 0700, removed at the end unless
+# --keep-work), or --work DIR, which must be owned by us, not a symlink, and not group/
+# world writable. The path is remapped to /work in the binaries, so it does not matter.
+if [[ -z "$work" ]]; then
+  work="$(mktemp -d "${TMPDIR:-/var/tmp}/bbc-release.XXXXXX")"
+  [[ $keep_work == 1 ]] || trap 'rm -rf "$work"' EXIT
+else
+  [[ ! -L "$work" ]] || { echo "--work $work is a symlink" >&2; exit 1; }
+  mkdir -p "$work"; chmod 700 "$work"
+  [[ -O "$work" && -d "$work" ]] || { echo "--work $work is not a directory owned by you" >&2; exit 1; }
+fi
+
 # 1. Source at a fixed path.
 src="$work/src"
 rm -rf "$src"; mkdir -p "$src"
@@ -61,30 +74,38 @@ else
   git archive --format=tar HEAD | tar -xf - -C "$src"
 fi
 
-# 2. zig wrappers (C compiler, archiver, linker for musl).
+# 2. zig wrappers (C compiler, archiver, linker for musl). No eval: the wrapper keeps every
+# argument as one word ("$@"), so quotes, $ and backticks in a compiler argument stay data.
+# BBC_ZIG may be several words ("python3 -m ziglang"); each word is shell-quoted into the
+# wrapper.
 zig="${BBC_ZIG:-zig}"
+read -ra zig_words <<<"$zig"
+zig_q="$(printf '%q ' "${zig_words[@]}")"
 bin="$work/zig-bin"; mkdir -p "$bin"
-cat > "$bin/zcc" <<ZCC
-#!/bin/sh
+{
+  echo '#!/bin/sh'
+  cat <<'ZCC'
 # Drop flags zig does not take and rust's self-contained crt objects (zig brings its own).
-args=""
-for a in "\$@"; do
-  case "\$a" in
+n=$#
+while [ "$n" -gt 0 ]; do
+  a="$1"; shift; n=$((n - 1))
+  case "$a" in
     --target=*|-lgcc_s|-nostartfiles|-nostdlib) ;;
     */self-contained/*.o) ;;
-    *) args="\$args \\"\$a\\"";;
+    *) set -- "$@" "$a" ;;
   esac
 done
-eval exec $zig cc -target x86_64-linux-musl \$args
 ZCC
+  echo "exec $zig_q cc -target x86_64-linux-musl \"\$@\""
+} > "$bin/zcc"
 # glibc build: link against glibc 2.28 symbols (Debian 10 / Ubuntu 20.04 / RHEL 8 and
 # newer) instead of whatever the build host has. The host is also x86_64-linux-gnu, so
 # this linker also links build scripts (panic=unwind): keep -lgcc_s there.
 sed -e 's/-target x86_64-linux-musl/-target x86_64-linux-gnu.2.28/' \
     -e 's/--target=\*|-lgcc_s|/--target=*|/' "$bin/zcc" > "$bin/zcc-gnu"
-printf '#!/bin/sh\nexec %s ar "$@"\n' "$zig" > "$bin/zar"
+printf '#!/bin/sh\nexec %s ar "$@"\n' "$zig_q" > "$bin/zar"
 chmod +x "$bin/zcc" "$bin/zcc-gnu" "$bin/zar"
-zig_version="$($zig version)"
+zig_version="$("${zig_words[@]}" version)"
 
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -92,12 +113,24 @@ tgt="$work/target"
 # rustc applies the LAST matching prefix: general first, specific after.
 remap="--remap-path-prefix=$work=/work --remap-path-prefix=$src=/bbc --remap-path-prefix=$tgt=/target --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup"
 common=(--locked --release --config profile.release.strip=true)
-export SOURCE_DATE_EPOCH="$epoch" CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C
-export ZERO_AR_DATE=1
+# Cargo / rustc configuration that could change the output: a rustc wrapper in a cargo config
+# file would run on every compile. (RUSTFLAGS from the environment overrides config rustflags.)
+for c in "$cargo_home/config" "$cargo_home/config.toml" "$HOME/.cargo/config" "$HOME/.cargo/config.toml"; do
+  if [[ -f "$c" ]] && grep -qE '^[[:space:]]*(rustc-wrapper|rustc-workspace-wrapper|rustflags)' "$c"; then
+    echo "refusing: $c sets rustc-wrapper / rustflags; use a clean CARGO_HOME for release builds" >&2
+    exit 1
+  fi
+done
+# The build runs in an empty environment plus this allow-list: no ambient RUSTFLAGS,
+# CARGO_ENCODED_RUSTFLAGS, RUSTC_WRAPPER, CARGO_BUILD_*, CC/CFLAGS ... can leak in.
+build_commit="${commit:0:12}$( [[ $allow_dirty == 1 ]] && echo -dirty)"
+cleanenv=(env -i "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home"
+  "SOURCE_DATE_EPOCH=$epoch" CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C ZERO_AR_DATE=1
+  "BBC_COMMIT=$build_commit")
 
 cd "$src"
 echo "== musl static: bbc-node bbc-miner bbc-miner-ui ($commit)"
-env CARGO_TARGET_DIR="$tgt" \
+"${cleanenv[@]}" CARGO_TARGET_DIR="$tgt" \
   RUSTFLAGS="$remap -C target-feature=+crt-static" \
   CC_x86_64_unknown_linux_musl="$bin/zcc" AR_x86_64_unknown_linux_musl="$bin/zar" \
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$bin/zcc" \
@@ -106,7 +139,8 @@ env CARGO_TARGET_DIR="$tgt" \
     -p bbc-node --bin bbc-node -p bbc-miner --bin bbc-miner -p bbc-miner-ui --bin bbc-miner-ui
 
 echo "== glibc GPU: bbc-miner bbc-miner-ui (cuda, opencl)"
-env CARGO_TARGET_DIR="$tgt" RUSTFLAGS="$remap" \
+"${cleanenv[@]}" CARGO_TARGET_DIR="$tgt" \
+  RUSTFLAGS="$remap" \
   CC_x86_64_unknown_linux_gnu="$bin/zcc-gnu" AR_x86_64_unknown_linux_gnu="$bin/zar" \
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$bin/zcc-gnu" \
   cargo "+$toolchain" build "${common[@]}" --target x86_64-unknown-linux-gnu \
@@ -126,6 +160,7 @@ version  $version
 commit   $commit$( [[ $allow_dirty == 1 ]] && echo " (DIRTY working tree)")
 date     $(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ) (SOURCE_DATE_EPOCH)
 rustc    $(rustc "+$toolchain" --version)
+buildenv env -i + allow-list (PATH HOME CARGO_HOME RUSTUP_HOME SOURCE_DATE_EPOCH TZ LC_ALL BBC_COMMIT)
 zig      $zig_version
 musl     x86_64-unknown-linux-musl, +crt-static, zig cc as CC/linker; CPU mining only
 gnu      x86_64-unknown-linux-gnu (glibc >= 2.28, zig cc linker), features cuda+opencl (drivers loaded at run time)

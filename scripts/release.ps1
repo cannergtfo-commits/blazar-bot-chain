@@ -17,18 +17,21 @@ param(
     [string]$Out = "",
     [string]$Work = "$env:USERPROFILE\bbc-release-work"
 )
-$ErrorActionPreference = "Continue"
+# Any failing cmdlet (Copy-Item, Remove-Item, New-Item, ...) stops the script; native
+# commands (git, tar, cargo) are checked by exit code below. A stale .exe can never be hashed.
+$ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
+function Check($what) { if ($LASTEXITCODE -ne 0) { Write-Host "$what failed ($LASTEXITCODE)"; exit 1 } }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $repo
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
 $toolchain = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.*)"$').Matches[0].Groups[1].Value
 if (-not $Out) { $Out = Join-Path $repo "dist\release\$version" }
-$commit = (git rev-parse HEAD).Trim()
-$dirty = (git status --porcelain --untracked-files=no)
+$commit = (git rev-parse HEAD).Trim(); Check "git rev-parse"
+$dirty = (git status --porcelain --untracked-files=no); Check "git status"
 if ($dirty) { Write-Host "working tree has uncommitted changes; commit first"; exit 1 }
-$epoch = (git log -1 --format=%ct HEAD).Trim()
+$epoch = (git log -1 --format=%ct HEAD).Trim(); Check "git log"
 
 $src = Join-Path $Work "src"
 $tgt = Join-Path $Work "target"
@@ -36,14 +39,23 @@ if (Test-Path $src) { Remove-Item -Recurse -Force $src }
 New-Item -ItemType Directory -Force -Path $src, $tgt | Out-Null
 $tar = Join-Path $Work "src.tar"
 git -c core.autocrlf=false archive --format=tar -o $tar HEAD
-if ($LASTEXITCODE -ne 0) { Write-Host "git archive failed"; exit 1 }
-tar.exe -xf $tar -C $src
+Check "git archive"
+tar.exe -xf $tar -C $src; Check "tar"
 Remove-Item -Force $tar
 
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { "$env:USERPROFILE\.rustup" }
 # rustc applies the LAST matching prefix: general first, specific after.
 $env:RUSTFLAGS = "--remap-path-prefix=$Work=/work --remap-path-prefix=$src=/bbc --remap-path-prefix=$tgt=/target --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$rustupHome=/rustup -C link-arg=/Brepro"
+# Build with only our settings: no ambient flags / wrappers.
+foreach ($v in "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "RUSTDOCFLAGS", "CFLAGS", "CXXFLAGS", "_CL_", "CL") {
+    Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+}
+# C code (aws-lc-sys) embeds __FILE__ paths such as C:\Users\<you>\.cargo\registry\...:
+# /d1trimfile removes those prefixes from the object files (rustc's remap does not reach cl).
+$trim = @($Work, $cargoHome, $rustupHome) | ForEach-Object { "/d1trimfile:$_"; "/d1trimfile:" + ($_ -replace '\\', '/') }
+$env:CL = ($trim -join " ")
+$env:BBC_COMMIT = $commit.Substring(0, 12)   # shown by --version
 $env:CARGO_TARGET_DIR = $tgt
 $env:SOURCE_DATE_EPOCH = $epoch
 $env:CARGO_INCREMENTAL = "0"
@@ -54,8 +66,12 @@ cmd.exe /c "cargo +$toolchain build --locked --release --config profile.release.
 $rc = $LASTEXITCODE
 Set-Location $repo
 if ($rc -ne 0) { Write-Host "build failed ($rc)"; exit $rc }
+foreach ($b in "bbc-node", "bbc-miner", "bbc-miner-ui") {
+    if (-not (Test-Path (Join-Path $tgt "release\$b.exe"))) { Write-Host "missing $b.exe after the build"; exit 1 }
+}
 
 $dst = Join-Path $Out "windows-x86_64"
+if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }   # no stale exe from an earlier run
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 foreach ($b in "bbc-node", "bbc-miner", "bbc-miner-ui") {
     Copy-Item -Force (Join-Path $tgt "release\$b.exe") (Join-Path $dst "$b.exe")
@@ -76,7 +92,7 @@ try {
     "rustc    $rustc",
     "linker   $link",
     "target   x86_64-pc-windows-msvc, features cuda+opencl (drivers loaded at run time)",
-    "flags    --locked --release, strip=symbols, /Brepro, remapped paths (/bbc, /cargo, /rustup, /target)",
+    "flags    --locked --release, strip=symbols, /Brepro, remapped paths (/bbc, /cargo, /rustup, /target), cl /d1trimfile (C paths)",
     "signing  none (unsigned: SmartScreen warns)"
 ) | Set-Content -Encoding ascii (Join-Path $Out "BUILDINFO-windows.txt")
 $lines = foreach ($b in "bbc-node", "bbc-miner", "bbc-miner-ui") {

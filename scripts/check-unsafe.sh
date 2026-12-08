@@ -264,7 +264,7 @@ while IFS= read -r s; do
     # Release builds (not CI): path remapping for reproducible binaries, + static CRT for
     # musl. Exact lines only; $remap itself is pinned to its exact text below.
     [[ "$s" == ./scripts/release.sh && "$l" == '  RUSTFLAGS="$remap -C target-feature=+crt-static" \' ]] && continue
-    [[ "$s" == ./scripts/release.sh && "$l" == 'env CARGO_TARGET_DIR="$tgt" RUSTFLAGS="$remap" \' ]] && continue
+    [[ "$s" == ./scripts/release.sh && "$l" == '  RUSTFLAGS="$remap" \' ]] && continue
     bad "$s: RUSTFLAGS/RUSTDOCFLAGS set: $l"
   done < <(sed 's/#.*//' "$s" | grep -E '(RUSTFLAGS|RUSTDOCFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS)\s*[:=]' || true)
 done < <(find ./scripts ./.github -type f \( -name '*.sh' -o -name '*.yml' -o -name '*.yaml' \) 2>/dev/null)

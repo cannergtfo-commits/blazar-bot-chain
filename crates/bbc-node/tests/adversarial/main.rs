@@ -105,61 +105,147 @@ fn finding_lp01_network_override_depth() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Copy of scripts/pin-genesis.sh in a scratch tree with a fake params.rs (the real repo is
-/// never touched). `--no-test --no-commit --no-build`: only the rewrite and rustfmt run;
-/// the final `cargo run` has no workspace to run in and fails, which is ignored.
-fn pin(root: &Path, args: &[&str]) -> String {
+/// Copy of scripts/pin-genesis.sh in a scratch git repo with a fake params.rs (the real repo
+/// is never touched) and a stub `cargo` that answers `run` with a fixed genesis id.
+/// `--no-test --no-commit --no-build`: the rewrite, rustfmt and the diff guard run. The
+/// helper commits the result afterwards (the script itself is run with --no-commit), so the
+/// next call starts from a clean tree. Returns (exit success, params.rs after).
+fn pin(root: &Path, args: &[&str]) -> (bool, String) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/pin-genesis.sh");
     let sdir = root.join("scripts");
     let pdir = root.join("crates/bbc-types/src");
-    std::fs::create_dir_all(&sdir).unwrap();
-    std::fs::create_dir_all(&pdir).unwrap();
-    std::fs::copy(&script, sdir.join("pin-genesis.sh")).unwrap();
+    let bin = root.join("stub-bin");
     let params = pdir.join("params.rs");
+    let git = |a: &[&str]| {
+        let o = Command::new("git")
+            .current_dir(root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(a)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {a:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
     if !params.exists() {
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::copy(&script, sdir.join("pin-genesis.sh")).unwrap();
         std::fs::write(
             &params,
-            "// PIN-GENESIS-MESSAGE: the next statement is rewritten by scripts/pin-genesis.sh.\npub const MAINNET_GENESIS_MESSAGE: Option<&str> = None;\n",
+            "// PIN-GENESIS-MESSAGE: the next statement is rewritten by scripts/pin-genesis.sh.\npub const MAINNET_GENESIS_MESSAGE: Option<&str> = None;\n\n// PIN-GENESIS-ID: the next statement is rewritten by scripts/pin-genesis.sh.\npub const MAINNET_GENESIS_ID: Option<&str> = None;\n",
         )
         .unwrap();
+        let stub = bin.join("cargo");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho '{{\"genesis_id\":\"{}\"}}'\n",
+                "ab".repeat(32)
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
     }
-    let _ = Command::new("bash")
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let o = Command::new("bash")
+        .current_dir(root)
+        .env("PATH", path)
         .arg(sdir.join("pin-genesis.sh"))
         .args(args)
         .args(["--no-test", "--no-commit", "--no-build"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    std::fs::read_to_string(&params).unwrap()
+    let after = std::fs::read_to_string(&params).unwrap();
+    // Keep the next call's tree clean (only if the script left a change).
+    git(&["add", "-A"]);
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "step",
+        ])
+        .output();
+    (o.status.success(), after)
 }
 
-/// LP-06: the first argument is always the headline, so `--help` / `-h` / `--out` pin
-/// "--help". LP-07: a second run silently replaces an already pinned headline.
+/// LP-06 / LP-07 (fixed): a dash argument is never the headline, a pinned headline needs
+/// --force to change, and quoting stays inert.
 #[test]
 fn finding_lp06_lp07_pin_genesis_script() {
     let d = tmp("pin");
-    let s = pin(&d, &["--help"]);
-    println!(
-        "after `pin-genesis.sh --help`: {}",
-        s.lines().last().unwrap()
-    );
+    for dash in ["--help", "-h", "--out", "-x", "--force"] {
+        let (ok, s) = pin(&d, &[dash]);
+        println!(
+            "`pin-genesis.sh {dash}` ok={ok}: {}",
+            s.lines().nth(1).unwrap()
+        );
+        assert!(
+            s.contains("= None;") && !s.contains("Some("),
+            "{dash} must not pin"
+        );
+        if dash != "--help" && dash != "-h" {
+            assert!(!ok, "{dash} must be refused");
+        }
+    }
+    // A first pin works and sets both statements.
+    let (ok, s) = pin(&d, &["Real headline"]);
+    assert!(ok, "first pin");
+    assert!(s.contains("Some(\"Real headline\")"));
+    assert!(s.contains(&format!("\"{}\"", "ab".repeat(32))));
+    // Re-pin without --force is refused; with --force it is allowed.
+    let (ok, s) = pin(&d, &["Other headline"]);
+    assert!(!ok, "re-pin must need --force");
+    assert!(s.contains("Some(\"Real headline\")") && !s.contains("Other headline"));
+    let (ok, s) = pin(&d, &["Other headline", "--force"]);
+    assert!(ok && s.contains("Some(\"Other headline\")"));
+    // A dirty tree is refused, and the file is left as it was.
+    let params = d.join("crates/bbc-types/src/params.rs");
+    let before = std::fs::read_to_string(&params).unwrap();
+    std::fs::write(&params, format!("{before}// stray edit\n")).unwrap();
+    let o = Command::new("bash")
+        .current_dir(&d)
+        .arg(d.join("scripts/pin-genesis.sh"))
+        .args([
+            "Third headline",
+            "--force",
+            "--no-test",
+            "--no-commit",
+            "--no-build",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
     assert!(
-        s.contains("Some(\"--help\")"),
-        "LP-06 fixed? a dash argument must be refused"
-    );
-    let s = pin(&d, &["Real headline"]);
-    assert!(
-        s.contains("Some(\"Real headline\")"),
-        "LP-07 fixed? re-pin must need --force"
+        std::fs::read_to_string(&params)
+            .unwrap()
+            .ends_with("// stray edit\n")
     );
     // Quoting: quotes and backslashes are escaped into a valid Rust literal; no injection.
     let d2 = tmp("pin2");
     let nasty = "a \"quoted\" \\ back $(touch /tmp/lp-pwned) `id` ; x";
-    let s = pin(&d2, &[nasty]);
-    println!("nasty headline literal: {}", s.lines().last().unwrap());
+    let (ok, s) = pin(&d2, &[nasty]);
+    assert!(ok);
+    println!("nasty headline literal: {}", s.lines().nth(1).unwrap());
     assert!(s.contains(r#"Some("a \"quoted\" \\ back $(touch /tmp/lp-pwned) `id` ; x")"#));
     assert!(!Path::new("/tmp/lp-pwned").exists());
-    // Non-ASCII / control bytes / edge spaces are refused (params.rs stays None).
+    // Non-ASCII / control bytes / edge spaces / leading dash are refused (params.rs stays None).
     let d3 = tmp("pin3");
     for bad in [
         "caf\u{e9}",
@@ -168,8 +254,11 @@ fn finding_lp06_lp07_pin_genesis_script() {
         "tab\there",
         &"x".repeat(129),
     ] {
-        let s = pin(&d3, &[bad]);
-        assert!(s.contains("= None;"), "{bad:?} must be refused");
+        let (ok, s) = pin(&d3, &[bad]);
+        assert!(
+            !ok && s.contains("MESSAGE: Option<&str> = None;"),
+            "{bad:?} must be refused"
+        );
     }
     for x in [d, d2, d3] {
         let _ = std::fs::remove_dir_all(x);
