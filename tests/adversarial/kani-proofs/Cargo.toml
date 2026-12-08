@@ -1,0 +1,15 @@
+[package]
+name = "bbc-kani-proofs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Pre-beta audit (e6f8064): Kani proofs of small pure consensus functions."
+
+[dependencies]
+bbc-consensus = { path = "../../../crates/bbc-consensus" }
+bbc-types = { path = "../../../crates/bbc-types" }
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ["cfg(kani)"] }
