@@ -221,12 +221,11 @@ async fn r3_multiple_withholders_do_not_halt() {
     assert!(!f.v.catching_up());
 }
 
-/// FINDING (PB3-01): an honest announcer that serves the body, just later than BLOCK_STALL
-/// (20 s; e.g. a 2 MiB block queued behind others on a slow link), is scored exactly like a
-/// withholder (Violation::WithheldBody, 20 points). Scores never decay, so five such stalls
-/// over a connection's lifetime ban the peer (BAN_THRESHOLD 100).
+/// PB3-01 (fixed): an honest announcer that serves the body just later than BLOCK_STALL
+/// (20 s; e.g. a 2 MiB block queued on a slow link) is not scored: the stall timeout scales
+/// with the bytes queued to the peer, and a timeout never scores anyway.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_slow_honest_announcer_is_scored_as_withholder() {
+async fn pb3_01_slow_honest_announcer_is_not_scored() {
     let f = fx(0x3D, &[1], None);
     let blk = f.w[0][0].clone();
     let (v_addr, _ep) = net::start(f.v.clone()).unwrap();
@@ -284,10 +283,7 @@ async fn finding_slow_honest_announcer_is_scored_as_withholder() {
         (11, blk.id()),
         "the honest block was delivered and used"
     );
-    assert!(
-        score >= 20,
-        "FINDING: delivered-late body scored as withheld (score {score})"
-    );
+    assert_eq!(score, 0, "late but delivered body must not be scored");
     server.abort();
 }
 
@@ -382,7 +378,7 @@ fn r3_pb2_03_mainnet_refuses_older_rules_with_reason() {
 /// value is reported as "belongs to another chain" (regenesis advice), not as a damaged
 /// marker. Fail-closed, but misleading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finding_crlf_marker_reported_as_other_chain() {
+async fn pb3_04_damaged_marker_is_reported_as_unrecognised() {
     let dir = test_dir("crlf");
     let g = unix_now() - SP * 210;
     let a = Node::new(cfg(0x45, g, Some(dir.clone()))).unwrap();
@@ -399,7 +395,8 @@ async fn finding_crlf_marker_reported_as_other_chain() {
             .err()
             .unwrap()
             .to_string();
-        assert!(e.contains("belongs to another chain"), "{e}");
+        assert!(e.contains("unrecognised CHAIN marker"), "{e}");
+        assert!(!e.contains("another chain"), "{e}");
         std::fs::write(dir.join("CHAIN"), orig).unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -453,12 +450,11 @@ async fn finding_pow_skip_still_height_scoped_for_bodied_side_records() {
     );
 }
 
-/// FINDING (PB3-01), the batch case: an honest peer announces 5 blocks it really has and
+/// PB3-01 (fixed), the batch case: an honest peer announces 5 blocks it really has and
 /// answers the single GetBlocks for them 21 s later (one slow batch, as in IBD over a slow
-/// link with up to 16 bodies of up to 2 MiB in flight). All 5 requests stall together:
-/// 5 x 20 points = BAN_THRESHOLD, so the honest peer is banned on its first slow batch.
+/// link). It must not be banned or scored and all 5 blocks must connect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_one_slow_batch_bans_an_honest_peer() {
+async fn pb3_01_one_slow_batch_does_not_ban_an_honest_peer() {
     let f = fx(0x51, &[5], None);
     let blocks = f.w[0].clone();
     let (v_addr, _ep) = net::start(f.v.clone()).unwrap();
@@ -495,7 +491,7 @@ async fn finding_one_slow_batch_bans_an_honest_peer() {
     let end = tokio::time::Instant::now() + Duration::from_secs(40);
     let bans = loop {
         let bans = f.v.net.lock().unwrap().bans_issued;
-        if bans >= 1 || tokio::time::Instant::now() > end {
+        if bans >= 1 || f.v.tip().0 >= 15 || tokio::time::Instant::now() > end {
             break bans;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -505,10 +501,19 @@ async fn finding_one_slow_batch_bans_an_honest_peer() {
         "one slow batch: bans_issued={bans} victim tip={:?}",
         f.v.tip().0
     );
-    assert!(
-        bans >= 1,
-        "FINDING: honest peer banned after one 21 s batch of 5 bodies"
-    );
+    assert_eq!(bans, 0, "honest slow peer banned");
+    assert_eq!(f.v.tip().0, 15, "all 5 slow bodies connected");
+    let score = f
+        .v
+        .net
+        .lock()
+        .unwrap()
+        .peers
+        .values()
+        .map(|p| p.score)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(score, 0, "honest slow peer scored");
     server.abort();
 }
 

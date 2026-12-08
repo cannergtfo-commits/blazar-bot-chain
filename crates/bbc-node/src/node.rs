@@ -286,6 +286,14 @@ pub fn check_chain_file(
             _ => {}
         }
     }
+    // PB3-04: same network and genesis, but the rules line (or the line endings) is
+    // damaged: say so instead of blaming a regenesis. Still fails closed.
+    if got.replace('\r', "").starts_with(&prefix) {
+        return Err(NodeError::Config(format!(
+            "data dir {}: unrecognised {CHAIN_FILE} marker (it names this {network} chain, but its rules line or line endings are damaged; expected `rules=<number>` with LF line endings). Restore the file from a backup or move the data dir aside and start with an empty one",
+            dir.display()
+        )));
+    }
     Err(NodeError::Config(format!(
         "data dir {} belongs to another chain (its {CHAIN_FILE} file does not match {network} genesis {}); the chain was probably reset (regenesis). Move the old data dir aside and start with an empty one",
         dir.display(),

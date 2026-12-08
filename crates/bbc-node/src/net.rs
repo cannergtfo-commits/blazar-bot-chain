@@ -39,8 +39,13 @@ pub const PARKED_MEMO: Duration = Duration::from_secs(10 * 60);
 pub const TICK: Duration = Duration::from_millis(500);
 /// A requested block not delivered in this time is re-requested elsewhere.
 pub const BLOCK_STALL: Duration = Duration::from_secs(20);
-/// PB2-01: a header whose body request missed this many times (stall timeout, or NotFound
-/// from the peer that announced it) is dropped from the header tree.
+/// PB3-01: slowest link the stall timeout still tolerates, in bytes/s. A request's timeout is
+/// [`BLOCK_STALL`] plus the time to receive every block queued to that peer up to and
+/// including it, each assumed to be `MAX_BLOCK_BYTES`, at this rate.
+pub const STALL_MIN_RATE: u64 = 1_600_000;
+/// PB2-01: a header whose body request missed this many times (stall timeout or NotFound),
+/// with every connected peer having missed it at least once (PB3-02), is dropped from the
+/// header tree.
 pub const BODY_MISS_DROP: u32 = 3;
 /// Bound on the PB2-01 bookkeeping maps (cleared when exceeded; they only speed up drops).
 const MAX_BODY_TRACK: usize = 8_192;
@@ -118,6 +123,13 @@ pub struct NetState {
     /// PB2-01: body requests per header that stalled or that its announcer answered with
     /// NotFound. At [`BODY_MISS_DROP`] the header (and its subtree) is forgotten.
     pub body_misses: HashMap<Hash32, u32>,
+    /// PB3-02: the peers that missed a body request for each header. A peer in this set is
+    /// not asked for that body again while a connected peer outside it exists, and a header
+    /// is dropped only once every connected peer is in it.
+    pub body_miss_peers: HashMap<Hash32, HashSet<u64>>,
+    /// PB3-01: headers whose announcer was already scored for a NotFound (score once per
+    /// header). A plain stall timeout is never scored.
+    pub blamed: HashSet<Hash32>,
     /// Headers dropped because nobody served their body (metrics/tests).
     pub withheld_dropped: u64,
     /// Peers disconnected for a sustained rate overrun (metrics/tests; never a ban).
@@ -167,6 +179,8 @@ impl NetState {
             tip_announcements: 0,
             announcer: HashMap::new(),
             body_misses: HashMap::new(),
+            body_miss_peers: HashMap::new(),
+            blamed: HashSet::new(),
             withheld_dropped: 0,
             overrun_disconnects: 0,
             cooldown_ids: HashMap::new(),
@@ -370,22 +384,36 @@ fn byte_burst(l: &crate::config::Limits) -> f64 {
     (l.peer_bytes_per_sec * 4.0).max(window).max(frame)
 }
 
-/// PB2-01: a body request for `id` sent to `peer` was not served (stall timeout, or the
-/// announcer's NotFound). The announcer is scored when it is the one that failed; after
-/// [`BODY_MISS_DROP`] misses the header and its subtree are dropped.
-fn body_missed(node: &Node, id: &Hash32, peer: u64) {
+/// PB2-01 / PB3-01 / PB3-02: a body request for `id` sent to `peer` was not served.
+/// `refused` is an explicit `NotFound` from the peer; a plain stall timeout only reassigns
+/// the request (and is never scored: the peer may just be slow). Only the announcer's
+/// explicit refusal is scored, and at most once per header. A header is dropped (with its
+/// subtree) after [`BODY_MISS_DROP`] misses once every connected peer has missed it.
+fn body_missed(node: &Node, id: &Hash32, peer: u64, refused: bool) {
     let (blame, drop_it) = {
         let mut n = lock(&node.net);
-        if n.body_misses.len() >= MAX_BODY_TRACK {
+        if n.body_misses.len() >= MAX_BODY_TRACK || n.body_miss_peers.len() >= MAX_BODY_TRACK {
             n.body_misses.clear();
+            n.body_miss_peers.clear();
+        }
+        if n.blamed.len() >= MAX_BODY_TRACK {
+            n.blamed.clear();
         }
         let m = n.body_misses.entry(*id).or_insert(0);
         *m = m.saturating_add(1);
-        let drop_it = *m >= BODY_MISS_DROP;
-        let blame = n.announcer.get(id) == Some(&peer);
+        let total = *m;
+        n.body_miss_peers.entry(*id).or_default().insert(peer);
+        let all_missed = n
+            .body_miss_peers
+            .get(id)
+            .is_some_and(|missed| n.peers.keys().all(|k| missed.contains(k)));
+        let drop_it = total >= BODY_MISS_DROP && all_missed;
+        let blame = refused && n.announcer.get(id) == Some(&peer) && n.blamed.insert(*id);
         if drop_it {
             n.body_misses.remove(id);
+            n.body_miss_peers.remove(id);
             n.announcer.remove(id);
+            n.blamed.remove(id);
         }
         (blame, drop_it)
     };
@@ -396,6 +424,27 @@ fn body_missed(node: &Node, id: &Hash32, peer: u64) {
         let mut n = lock(&node.net);
         n.withheld_dropped = n.withheld_dropped.saturating_add(1);
     }
+}
+
+/// PB3-02: should `peer` be skipped when choosing who to ask for the body of `id`? Yes when
+/// it already missed that request and another connected peer has not.
+fn skip_for_peer(n: &NetState, id: &Hash32, peer: u64) -> bool {
+    match n.body_miss_peers.get(id) {
+        Some(missed) if missed.contains(&peer) => {
+            n.peers.keys().any(|k| *k != peer && !missed.contains(k))
+        }
+        _ => false,
+    }
+}
+
+/// PB3-01: stall deadline of the request sent at `t`, given the requests queued to the same
+/// peer (`times`): [`BLOCK_STALL`] plus the time to receive everything queued up to it.
+fn stall_timeout(times: &[Instant], t: Instant) -> Duration {
+    let queued = times.iter().filter(|x| **x <= t).count().max(1) as u64;
+    let bytes = queued.saturating_mul(bbc_types::block::MAX_BLOCK_BYTES as u64);
+    BLOCK_STALL.saturating_add(Duration::from_millis(
+        bytes.saturating_mul(1_000) / STALL_MIN_RATE,
+    ))
 }
 
 fn send(tx: &mpsc::Sender<Message>, m: Message) -> bool {
@@ -1075,7 +1124,9 @@ impl PeerLoop {
         let ids = {
             let n = lock(&self.node.net);
             let c = lock(&self.node.chain);
-            c.missing_bodies(want, &|id| n.blocks_in_flight.contains_key(id))
+            c.missing_bodies(want, &|id| {
+                n.blocks_in_flight.contains_key(id) || skip_for_peer(&n, id, self.key)
+            })
         };
         if ids.is_empty() {
             return;
@@ -1106,15 +1157,25 @@ impl PeerLoop {
         // Stalled body requests go back to the pool.
         let now = Instant::now();
         let mut expired = Vec::new();
-        lock(&self.node.net).blocks_in_flight.retain(|id, (p, t)| {
-            let keep = now.duration_since(*t) < BLOCK_STALL;
-            if !keep {
-                expired.push((*id, *p));
+        {
+            let mut n = lock(&self.node.net);
+            let mut by_peer: HashMap<u64, Vec<Instant>> = HashMap::new();
+            for (p, t) in n.blocks_in_flight.values() {
+                by_peer.entry(*p).or_default().push(*t);
             }
-            keep
-        });
+            n.blocks_in_flight.retain(|id, (p, t)| {
+                let limit = stall_timeout(by_peer.get(p).map_or(&[], Vec::as_slice), *t);
+                let keep = now.duration_since(*t) < limit;
+                if !keep {
+                    expired.push((*id, *p));
+                }
+                keep
+            });
+        }
+        // A timeout reassigns the request (and counts toward parking the header); it is
+        // never scored.
         for (id, p) in expired {
-            body_missed(&self.node, &id, p);
+            body_missed(&self.node, &id, p, false);
         }
         let tx_ttl = Duration::from_secs(self.node.cfg.limits.tx_request_secs);
         lock(&self.node.net)
@@ -1519,11 +1580,7 @@ impl PeerLoop {
                                 .is_some_and(|(p, _)| *p == self.key)
                             {
                                 n.blocks_in_flight.remove(&id);
-                                // Only the announcer's NotFound counts as a miss: another
-                                // peer may simply not have it yet.
-                                if n.announcer.get(&id) == Some(&self.key) {
-                                    missed.push(id);
-                                }
+                                missed.push(id);
                             }
                         }
                         InvKind::Tx => {
@@ -1538,7 +1595,7 @@ impl PeerLoop {
                 }
                 drop(n);
                 for id in missed {
-                    body_missed(&node, &id, self.key);
+                    body_missed(&node, &id, self.key, true);
                 }
             }
             Message::Ping(x) => {

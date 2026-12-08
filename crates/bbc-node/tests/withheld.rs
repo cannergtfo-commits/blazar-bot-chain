@@ -247,7 +247,7 @@ async fn restart_ignores_bodiless_headers_in_the_header_log() {
 
 /// Over the network: a peer announces a valid header and answers every request for its
 /// body with NotFound. The victim keeps mining on the honest chain, drops the header after
-/// `BODY_MISS_DROP` misses and scores the peer.
+/// `BODY_MISS_DROP` misses and scores the peer once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn networked_withholding_peer_is_dropped_and_scored() {
     let f = fx(0xBC, 1, None);
@@ -316,12 +316,123 @@ async fn networked_withholding_peer_is_dropped_and_scored() {
         .map(|p| p.score)
         .max()
         .unwrap_or(0);
-    assert!(
-        score >= 60,
-        "announcer scored for 3 withheld bodies: {score}"
-    );
+    // PB3-01: scored once per header for its explicit refusal, not once per request.
+    assert_eq!(score, 20, "announcer scored once for the withheld header");
     // The honest chain moves on.
     let b = mine_on(&v, 4, f.g + SP * 11 + 7);
     assert_eq!(v.tip(), (11, b.id()));
     server.abort();
+}
+
+/// Connect a raw peer to `v`; returns its send/recv halves (the endpoint is kept alive by
+/// the returned tuple).
+async fn raw_peer(
+    v: &Arc<Node>,
+    v_addr: std::net::SocketAddr,
+    seed: u8,
+) -> (
+    bbc_p2p::transport::FramedSend,
+    bbc_p2p::transport::FramedRecv,
+    quinn::Endpoint,
+) {
+    let id = NodeIdentity::from_seed(&[seed; 32]);
+    let mut hello = v.hello();
+    hello.nonce ^= 0xFFFF ^ u64::from(seed);
+    let ep = endpoint("127.0.0.1:0".parse().unwrap(), Duration::from_secs(60)).unwrap();
+    let conn = ep.connect(v_addr, SERVER_NAME).unwrap().await.unwrap();
+    let est = handshake(&conn, Role::Dialer, &id, &hello, Duration::from_secs(10))
+        .await
+        .unwrap();
+    (est.send, est.recv, ep)
+}
+
+fn max_score(v: &Node) -> u32 {
+    let n = v.net.lock().unwrap();
+    n.peers.values().map(|p| p.score).max().unwrap_or(0)
+}
+
+/// PB3-01: a peer that announces a header and stays silent (no reply, no NotFound) has its
+/// request reassigned after the stall timeout, but is never scored by a plain timeout. The
+/// chain keeps going on the honest branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_announcer_is_reassigned_not_scored() {
+    let f = fx(0xC0, 1, None);
+    let (v_addr, _ep) = net::start(f.v.clone()).unwrap();
+    let (mut tx, mut rx, _e) = raw_peer(&f.v, v_addr, 0x71).await;
+    assert!(
+        tx.send(&Message::Headers(vec![f.withheld[0].header.clone()]))
+            .await
+    );
+    let server = tokio::spawn(async move {
+        let mut asked = 0u32;
+        while let Ok(m) = rx.recv().await {
+            match m {
+                Message::GetBlocks(_) => asked += 1, // silence
+                Message::Ping(x) => {
+                    let _ = tx.send(&Message::Pong(x)).await;
+                }
+                _ => {}
+            }
+        }
+        asked
+    });
+    // Past one stall timeout (20 s + the queueing allowance), so the request was reissued.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(max_score(&f.v), 0, "a plain timeout must not score");
+    let h = f.honest(4);
+    assert_eq!(f.v.tip(), (11, h.id()), "honest chain not halted");
+    server.abort();
+}
+
+/// PB3-02: a peer that wins the race for a body request and then stalls does not get the
+/// header dropped while another peer can serve it: the stalled peer is skipped on the
+/// re-request, the other peer delivers, and the header connects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staller_cannot_drop_a_header_another_peer_serves() {
+    let f = fx(0xC4, 1, None);
+    let blk = f.withheld[0].clone();
+    let (v_addr, _ep) = net::start(f.v.clone()).unwrap();
+    // S: announces the header first, then stays silent.
+    let (mut stx, mut srx, _e1) = raw_peer(&f.v, v_addr, 0x72).await;
+    assert!(stx.send(&Message::Headers(vec![blk.header.clone()])).await);
+    let s_task = tokio::spawn(async move {
+        while let Ok(m) = srx.recv().await {
+            if let Message::Ping(x) = m {
+                let _ = stx.send(&Message::Pong(x)).await;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // H: connects later and serves the body when asked.
+    let (mut htx, mut hrx, _e2) = raw_peer(&f.v, v_addr, 0x73).await;
+    let b2 = blk.clone();
+    let h_task = tokio::spawn(async move {
+        while let Ok(m) = hrx.recv().await {
+            match m {
+                Message::GetBlocks(ids) if ids.contains(&b2.id()) => {
+                    if !htx.send(&Message::Block(Box::new(b2.clone()))).await {
+                        break;
+                    }
+                }
+                Message::Ping(x) => {
+                    let _ = htx.send(&Message::Pong(x)).await;
+                }
+                _ => {}
+            }
+        }
+    });
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
+    while f.v.tip().1 != blk.id() {
+        assert!(
+            tokio::time::Instant::now() < end,
+            "body from the second peer never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let n = f.v.net.lock().unwrap();
+    assert_eq!(n.withheld_dropped, 0, "header must not be dropped");
+    drop(n);
+    assert_eq!(max_score(&f.v), 0);
+    s_task.abort();
+    h_task.abort();
 }
