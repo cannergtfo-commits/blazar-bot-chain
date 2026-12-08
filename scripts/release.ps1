@@ -51,9 +51,13 @@ $env:RUSTFLAGS = "--remap-path-prefix=$Work=/work --remap-path-prefix=$src=/bbc 
 foreach ($v in "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "RUSTDOCFLAGS", "CFLAGS", "CXXFLAGS", "_CL_", "CL") {
     Remove-Item "Env:$v" -ErrorAction SilentlyContinue
 }
-# C code (aws-lc-sys) embeds __FILE__ paths such as C:\Users\<you>\.cargo\registry\...:
-# /d1trimfile removes those prefixes from the object files (rustc's remap does not reach cl).
-$trim = @($Work, $cargoHome, $rustupHome) | ForEach-Object { "/d1trimfile:$_"; "/d1trimfile:" + ($_ -replace '\\', '/') }
+# C code (aws-lc-sys) embeds __FILE__ paths such as C:\Users\<you>\CARGO~1\registry\... (cl
+# writes the 8.3 short form!): /d1trimfile removes those prefixes from the object files
+# (rustc's path remap does not reach cl). Every root in long, short and forward-slash form.
+$fso = New-Object -ComObject Scripting.FileSystemObject
+function ShortPath($p) { try { if (Test-Path $p) { $fso.GetFolder($p).ShortPath } else { $p } } catch { $p } }
+$roots = foreach ($r in @($Work, $cargoHome, $rustupHome, $env:USERPROFILE)) { $r; ShortPath $r }
+$trim = $roots | ForEach-Object { $_; ($_ -replace '\\', '/') } | Where-Object { $_ } | Select-Object -Unique | ForEach-Object { "/d1trimfile:$_" }
 $env:CL = ($trim -join " ")
 $env:BBC_COMMIT = $commit.Substring(0, 12)   # shown by --version
 $env:CARGO_TARGET_DIR = $tgt
@@ -92,7 +96,7 @@ try {
     "rustc    $rustc",
     "linker   $link",
     "target   x86_64-pc-windows-msvc, features cuda+opencl (drivers loaded at run time)",
-    "flags    --locked --release, strip=symbols, /Brepro, remapped paths (/bbc, /cargo, /rustup, /target), cl /d1trimfile (C paths)",
+    "flags    --locked --release, strip=symbols, /Brepro, remapped paths (/bbc, /cargo, /rustup, /target), cl /d1trimfile (C paths, long and 8.3 short forms)",
     "signing  none (unsigned: SmartScreen warns)"
 ) | Set-Content -Encoding ascii (Join-Path $Out "BUILDINFO-windows.txt")
 $lines = foreach ($b in "bbc-node", "bbc-miner", "bbc-miner-ui") {
