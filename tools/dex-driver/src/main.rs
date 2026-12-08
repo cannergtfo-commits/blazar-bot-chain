@@ -748,7 +748,7 @@ fn cmd_fund(o: &Opts) -> R<()> {
             to,
             amount: Amount(bbc),
         },
-        100_000,
+        300_000,
         0,
         "fund BBC",
     )?];
