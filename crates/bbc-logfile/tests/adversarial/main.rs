@@ -157,3 +157,59 @@ fn open_ranges_do_not_panic() {
     assert!(RotatingFile::open(d.join("a.log").join("x"), 1 << 20, 1).is_err());
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// LP-04 recheck: the 0600 mode is applied at creation only. A log file that already exists
+/// (for example from the pre-0.1.0-beta.1 builds, or created by hand) keeps its old mode,
+/// and rotation re-creates the live file 0600 but leaves an existing `.1`'s mode alone.
+/// INFO: harmless for new installs; operators upgrading in place should `chmod 600`.
+#[cfg(target_os = "linux")]
+#[test]
+fn finding_lp04_existing_file_mode_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp("premode");
+    let p = d.join("n.log");
+    std::fs::write(&p, b"old\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut f = RotatingFile::open_unchecked(&p, 100, 2).unwrap();
+    f.write_all(b"new line\n").unwrap();
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    println!("pre-existing 0644 file after open+write: {mode:03o}");
+    assert_eq!(
+        mode, 0o644,
+        "LP-04 residual fixed? existing files are now tightened"
+    );
+    // After a rotation the live file is recreated by this code: owner-only.
+    f.write_all(&[b'z'; 120]).unwrap();
+    let live = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    let one = std::fs::metadata(d.join("n.log.1"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    println!("after rotation: live {live:03o}, rotated (the old 0644 file) {one:03o}");
+    assert_eq!(live & 0o077, 0);
+    assert_eq!(one, 0o644);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// LP-03 recheck: the stuck-rotation bound also holds with many oversize lines, and logging
+/// continues (the newest line is always present).
+#[test]
+fn lp03_stuck_rotation_keeps_newest_lines_and_bound() {
+    let d = tmp("stuck2");
+    let p = d.join("n.log");
+    std::fs::create_dir_all(d.join("n.log.1")).unwrap();
+    std::fs::write(d.join("n.log.1").join("blocker"), b"x").unwrap();
+    let mut f = RotatingFile::open_unchecked(&p, 1000, 1).unwrap();
+    let mut peak = 0u64;
+    for i in 0..20_000u32 {
+        f.write_all(format!("line {i:08} {}\n", "y".repeat(180)).as_bytes())
+            .unwrap();
+        peak = peak.max(std::fs::metadata(&p).unwrap().len());
+    }
+    let last = std::fs::read_to_string(&p).unwrap();
+    println!("stuck rotation, 20k lines: peak live {peak} B (max 1000)");
+    assert!(peak <= 2 * 1000 + 1000 / 8 + 300, "peak {peak}");
+    assert!(last.contains("line 00019999"));
+    std::fs::remove_dir_all(&d).unwrap();
+}

@@ -265,3 +265,5 @@ fn finding_lp06_lp07_pin_genesis_script() {
     }
     let _ = Instant::now();
 }
+
+mod recheck;
