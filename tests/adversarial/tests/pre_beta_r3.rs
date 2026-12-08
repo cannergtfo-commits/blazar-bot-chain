@@ -503,16 +503,15 @@ async fn pb3_01_one_slow_batch_does_not_ban_an_honest_peer() {
     );
     assert_eq!(bans, 0, "honest slow peer banned");
     assert_eq!(f.v.tip().0, 15, "all 5 slow bodies connected");
-    let score = f
-        .v
-        .net
-        .lock()
-        .unwrap()
-        .peers
-        .values()
-        .map(|p| p.score)
-        .max()
-        .unwrap_or(0);
+    let score =
+        f.v.net
+            .lock()
+            .unwrap()
+            .peers
+            .values()
+            .map(|p| p.score)
+            .max()
+            .unwrap_or(0);
     assert_eq!(score, 0, "honest slow peer scored");
     server.abort();
 }

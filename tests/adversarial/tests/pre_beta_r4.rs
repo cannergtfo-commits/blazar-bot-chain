@@ -278,11 +278,9 @@ async fn finding_silent_withholder_timeline_and_zero_penalty() {
         "first-miss pause should be about 20 s + 3 x 1.31 s: {t_gate:?}"
     );
     assert!(t_drop.as_secs_f64() < 150.0, "{t_drop:?}");
-    assert_eq!(
-        (score, bans, peers),
-        (0, 0, 1),
-        "never scored, never banned"
-    );
+    // PB4-01: the third zero-delivery stall round also disconnects the silent peer (no ban).
+    assert_eq!((score, bans), (0, 0), "never scored, never banned");
+    assert!(peers <= 1, "peers={peers}");
     assert!(!in_index(&f.v, &f.w[0].id()));
     p.task.abort();
 }
@@ -455,13 +453,15 @@ async fn finding_silent_sybils_delay_every_honest_block_control() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_silent_sybils_delay_every_honest_block() {
+async fn pb4_01_silent_sybils_are_hedged_around() {
     let s: usize = std::env::var("BBC_SYBILS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
     let d = sybil_delay(s, 0x35).await;
-    assert!(d >= 20.0, "at least the first Sybil's stall: {d}");
+    // PB4-01 mitigation: hedged requests (3 s windows, 2 new peers each) instead of one full
+    // 21 s stall per Sybil. Was 106.7 s (5 Sybils) and 149.4 s (7) before.
+    assert!(d < 20.0, "hedging bounds the Sybil lag: {d}");
 }
 
 /// PB4-02: header kept alive by connection churn. Honest A is connected throughout (it does
@@ -471,7 +471,7 @@ async fn finding_silent_sybils_delay_every_honest_block() {
 /// it would be gone at about 64 s. After the churn stops, it is dropped once every
 /// remaining Sybil has stalled in turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_connection_churn_keeps_a_withheld_header_alive() {
+async fn pb4_02_connection_churn_cannot_park_a_withheld_header() {
     let g = unix_now() - SP * 15;
     let v = Node::new(cfg(0x41, g, None)).unwrap();
     let a = Node::new(cfg(0x42, g, None)).unwrap();
@@ -511,8 +511,12 @@ async fn finding_connection_churn_keeps_a_withheld_header_alive() {
     eprintln!(
         "t=100s with churn: dropped={dropped} header_alive={alive} misses={m} peers={npeers} (no churn: dropped at ~64 s)"
     );
-    assert_eq!(dropped, 0, "churn keeps it alive past the 3-miss point");
-    assert!(alive && m >= 3, "alive={alive} misses={m}");
+    // PB4-02 (fixed): hedged peers count as having had their chance, and a stalling peer
+    // is disconnected with its announcements, so churn no longer parks the header.
+    assert!(
+        dropped >= 1 && !alive,
+        "dropped={dropped} alive={alive} misses={m}"
+    );
     // The honest chain is unaffected throughout.
     let h11 = mine_on(&v, 4, g + SP * 11 + 7);
     assert_eq!(v.tip(), (11, h11.id()));
@@ -758,19 +762,19 @@ async fn pb3_04_marker_messages_are_distinguished_and_the_dir_is_untouched() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// PB4-03: a slow link plus our own re-requests. At half the modelled rate, 16 x 2 MiB bodies
+/// PB4-03 (fixed): a slow link plus our own re-requests. At 0.4 MB/s, 16 x 2 MiB bodies
 /// stall (the timeout shrinks as batch-mates complete), the stalled bodies are re-requested
 /// from the same peer, and a real node serves every request again: the second copy of a
 /// body that already arrived is `Unrequested` (10 points). The honest slow peer is scored
 /// for traffic we asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finding_slow_link_rerequest_duplicates_score_an_honest_peer() {
+async fn pb4_03_slow_link_rerequest_duplicates_are_not_scored() {
     let f = fx(0x5B, 16);
     let (v_addr, _ep) = net::start(f.v.clone()).unwrap();
     let rate: f64 = std::env::var("BBC_RATE")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(800_000.0);
+        .unwrap_or(400_000.0);
     let p = raw_peer(
         &f.v,
         v_addr,
@@ -812,8 +816,50 @@ async fn finding_slow_link_rerequest_duplicates_score_an_honest_peer() {
         t0.elapsed().as_secs_f64()
     );
     p.task.abort();
-    assert!(
-        peak >= 10 || bans >= 1,
-        "FINDING: duplicate copies after a re-request are scored (peak {peak})"
+    assert_eq!(
+        (peak, bans),
+        (0, 0),
+        "PB4-03: duplicate copies of requested bodies are credited, not scored (peak {peak})"
     );
+    assert_eq!(v.tip().1, last, "sync completed");
+}
+
+/// PB4-01: a peer whose body requests keep expiring with nothing delivered is disconnected
+/// (never banned) after `STALL_DISCONNECT` such stalls, and cools down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pb4_01_repeated_silent_stalls_disconnect_without_ban() {
+    let f = fx(0x6B, 3);
+    let (v_addr, _ep) = net::start(f.v.clone()).unwrap();
+    let p = raw_peer(&f.v, v_addr, 0xA1, Mode::Silent).await;
+    let t0 = Instant::now();
+    // One new header per stall round, so each request batch is separate.
+    let mut next = 0usize;
+    let mut next_at = 0u64;
+    loop {
+        let el = t0.elapsed().as_secs();
+        if el >= next_at && next < 3 {
+            p.send(Message::Headers(vec![f.w[next].header.clone()]));
+            next += 1;
+            next_at = el + 23;
+        }
+        {
+            let n = f.v.net.lock().unwrap();
+            if n.stall_disconnects >= 1 {
+                break;
+            }
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(150),
+            "never disconnected"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let n = f.v.net.lock().unwrap();
+    assert_eq!(n.bans_issued, 0, "stall disconnect is not a ban");
+    drop(n);
+    eprintln!(
+        "silent peer disconnected after {:.0}s",
+        t0.elapsed().as_secs_f64()
+    );
+    p.task.abort();
 }

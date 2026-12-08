@@ -43,6 +43,19 @@ pub const BLOCK_STALL: Duration = Duration::from_secs(20);
 /// [`BLOCK_STALL`] plus the time to receive every block queued to that peer up to and
 /// including it, each assumed to be `MAX_BLOCK_BYTES`, at this rate.
 pub const STALL_MIN_RATE: u64 = 1_600_000;
+/// PB4-01: a body request whose peer has made no delivery progress for this long is also
+/// sent to other peers (hedged).
+pub const HEDGE_AFTER: Duration = Duration::from_secs(3);
+/// PB4-01: new hedge peers per header per [`HEDGE_AFTER`] window.
+const HEDGE_FANOUT: u32 = 2;
+/// PB4-01: hedged headers examined per tick.
+const HEDGE_PER_TICK: usize = 4;
+/// PB4-01: a peer whose body requests expire this many times with nothing delivered since
+/// they were sent is disconnected (never banned; it cools down).
+pub const STALL_DISCONNECT: u32 = 3;
+/// PB4-02: a header with at least [`BODY_MISS_DROP`] misses is dropped after this long even
+/// if some connected peer has not missed it (churning silent peers cannot park it forever).
+pub const PARK_MAX: Duration = Duration::from_secs(300);
 /// PB2-01: a header whose body request missed this many times (stall timeout or NotFound),
 /// with every connected peer having missed it at least once (PB3-02), is dropped from the
 /// header tree.
@@ -102,7 +115,7 @@ pub struct NetState {
     /// Address manager.
     pub addrman: AddrMan,
     /// Blocks in flight: id -> (peer, since).
-    pub blocks_in_flight: HashMap<Hash32, (u64, Instant)>,
+    pub blocks_in_flight: HashMap<Hash32, (u64, Instant, Instant)>,
     /// Txs in flight: wtxid -> (peer, since). Expire after `tx_request_secs`, so a peer
     /// that announces a tx and never serves it cannot block its relay (withholding).
     pub txs_in_flight: HashMap<Hash32, (u64, Instant)>,
@@ -127,6 +140,19 @@ pub struct NetState {
     /// not asked for that body again while a connected peer outside it exists, and a header
     /// is dropped only once every connected peer is in it.
     pub body_miss_peers: HashMap<Hash32, HashSet<u64>>,
+    /// PB4-02: when each header first missed a body request (bounds how long it is parked).
+    pub miss_since: HashMap<Hash32, Instant>,
+    /// PB4-01: hedged body requests: header -> (window start, hedges this window, peers asked).
+    pub hedged: HashMap<Hash32, (Instant, u32, HashSet<u64>)>,
+    /// PB4-01: last time each peer delivered a requested body.
+    pub last_delivery: HashMap<u64, Instant>,
+    /// PB4-01: per peer, body requests that expired with nothing delivered since they were
+    /// sent (reset by any delivery).
+    pub stall_streak: HashMap<u64, (u32, Instant)>,
+    /// Hedged requests sent (metrics/tests).
+    pub hedges_sent: u64,
+    /// Peers disconnected (no ban) for repeated zero-delivery stalls (metrics/tests).
+    pub stall_disconnects: u64,
     /// PB3-01: headers whose announcer was already scored for a NotFound (score once per
     /// header). A plain stall timeout is never scored.
     pub blamed: HashSet<Hash32>,
@@ -180,6 +206,12 @@ impl NetState {
             announcer: HashMap::new(),
             body_misses: HashMap::new(),
             body_miss_peers: HashMap::new(),
+            miss_since: HashMap::new(),
+            hedged: HashMap::new(),
+            last_delivery: HashMap::new(),
+            stall_streak: HashMap::new(),
+            hedges_sent: 0,
+            stall_disconnects: 0,
             blamed: HashSet::new(),
             withheld_dropped: 0,
             overrun_disconnects: 0,
@@ -391,10 +423,13 @@ fn byte_burst(l: &crate::config::Limits) -> f64 {
 /// subtree) after [`BODY_MISS_DROP`] misses once every connected peer has missed it.
 fn body_missed(node: &Node, id: &Hash32, peer: u64, refused: bool) {
     let (blame, drop_it) = {
-        let mut n = lock(&node.net);
+        let mut guard = lock(&node.net);
+        let n = &mut *guard;
+        let now = Instant::now();
         if n.body_misses.len() >= MAX_BODY_TRACK || n.body_miss_peers.len() >= MAX_BODY_TRACK {
             n.body_misses.clear();
             n.body_miss_peers.clear();
+            n.miss_since.clear();
         }
         if n.blamed.len() >= MAX_BODY_TRACK {
             n.blamed.clear();
@@ -402,16 +437,25 @@ fn body_missed(node: &Node, id: &Hash32, peer: u64, refused: bool) {
         let m = n.body_misses.entry(*id).or_insert(0);
         *m = m.saturating_add(1);
         let total = *m;
-        n.body_miss_peers.entry(*id).or_default().insert(peer);
+        let since = *n.miss_since.entry(*id).or_insert(now);
+        let missed = n.body_miss_peers.entry(*id).or_default();
+        // PB4-02: peers that left no longer count.
+        missed.retain(|k| n.peers.contains_key(k));
+        missed.insert(peer);
+        // A peer that was hedged for this header has had its chance too.
+        let hedged = n.hedged.get(id).map(|h| &h.2);
         let all_missed = n
-            .body_miss_peers
-            .get(id)
-            .is_some_and(|missed| n.peers.keys().all(|k| missed.contains(k)));
-        let drop_it = total >= BODY_MISS_DROP && all_missed;
+            .peers
+            .keys()
+            .all(|k| missed.contains(k) || hedged.is_some_and(|h| h.contains(k)));
+        let aged = now.duration_since(since) >= PARK_MAX;
+        let drop_it = total >= BODY_MISS_DROP && (all_missed || aged);
         let blame = refused && n.announcer.get(id) == Some(&peer) && n.blamed.insert(*id);
         if drop_it {
             n.body_misses.remove(id);
             n.body_miss_peers.remove(id);
+            n.miss_since.remove(id);
+            n.hedged.remove(id);
             n.announcer.remove(id);
             n.blamed.remove(id);
         }
@@ -429,18 +473,19 @@ fn body_missed(node: &Node, id: &Hash32, peer: u64, refused: bool) {
 /// PB3-02: should `peer` be skipped when choosing who to ask for the body of `id`? Yes when
 /// it already missed that request and another connected peer has not.
 fn skip_for_peer(n: &NetState, id: &Hash32, peer: u64) -> bool {
-    match n.body_miss_peers.get(id) {
-        Some(missed) if missed.contains(&peer) => {
-            n.peers.keys().any(|k| *k != peer && !missed.contains(k))
-        }
-        _ => false,
-    }
+    let missed = n.body_miss_peers.get(id);
+    let asked = n.hedged.get(id).map(|h| &h.2);
+    let has =
+        |k: &u64| missed.is_some_and(|m| m.contains(k)) || asked.is_some_and(|m| m.contains(k));
+    has(&peer) && n.peers.keys().any(|k| *k != peer && !has(k))
 }
 
-/// PB3-01: stall deadline of the request sent at `t`, given the requests queued to the same
-/// peer (`times`): [`BLOCK_STALL`] plus the time to receive everything queued up to it.
-fn stall_timeout(times: &[Instant], t: Instant) -> Duration {
-    let queued = times.iter().filter(|x| **x <= t).count().max(1) as u64;
+/// PB3-01 / PB4-03: stall timeout of a request with `queued` bodies queued to the peer up
+/// to and including it: [`BLOCK_STALL`] plus the time to receive them at [`STALL_MIN_RATE`].
+/// Computed once when the request is sent (the deadline never shrinks as batch-mates
+/// arrive, so the tolerance really is [`STALL_MIN_RATE`]).
+fn stall_timeout(queued: usize) -> Duration {
+    let queued = u64::try_from(queued).unwrap_or(u64::MAX).max(1);
     let bytes = queued.saturating_mul(bbc_types::block::MAX_BLOCK_BYTES as u64);
     BLOCK_STALL.saturating_add(Duration::from_millis(
         bytes.saturating_mul(1_000) / STALL_MIN_RATE,
@@ -814,6 +859,7 @@ async fn run_connection(
         _ = stop.wait_for(|v| *v) => "shutdown",
     };
     let overrun = peer.overrun;
+    let stalled_out = peer.stalled_out;
     writer.abort();
     relay.abort();
     conn.close(0u32.into(), b"bye");
@@ -824,12 +870,50 @@ async fn run_connection(
         reason = "sustained rate overrun (no ban; cool-down)";
         n.overrun_disconnects = n.overrun_disconnects.saturating_add(1);
         n.cool_down(addr.ip(), node_id, Instant::now());
+    } else if stalled_out {
+        reason = "repeated body stalls with nothing delivered (no ban; cool-down)";
+        n.stall_disconnects = n.stall_disconnects.saturating_add(1);
+        n.cool_down(addr.ip(), node_id, Instant::now());
     }
+    // PB4-01: a peer disconnected for stalling takes its unserved announcements with it
+    // (re-learned from other peers if they are real).
+    let orphaned: Vec<Hash32> = if stalled_out {
+        n.announcer
+            .iter()
+            .filter(|(id, p)| **p == key && n.body_misses.contains_key(*id))
+            .map(|(id, _)| *id)
+            .collect()
+    } else {
+        Vec::new()
+    };
     n.peers.remove(&key);
-    n.blocks_in_flight.retain(|_, (p, _)| *p != key);
+    n.blocks_in_flight.retain(|_, (p, _, _)| *p != key);
+    // PB4-02: forget the departed peer in the per-header sets.
+    n.body_miss_peers.values_mut().for_each(|s| {
+        s.remove(&key);
+    });
+    n.hedged.values_mut().for_each(|h| {
+        h.2.remove(&key);
+    });
+    n.last_delivery.remove(&key);
+    n.stall_streak.remove(&key);
     n.txs_in_flight.retain(|_, (p, _)| *p != key);
     let peers = n.peers.len();
     drop(n);
+    for id in orphaned {
+        let mut n = lock(&node.net);
+        n.body_misses.remove(&id);
+        n.body_miss_peers.remove(&id);
+        n.miss_since.remove(&id);
+        n.hedged.remove(&id);
+        n.announcer.remove(&id);
+        n.blamed.remove(&id);
+        drop(n);
+        if !node.drop_unavailable(&id).is_empty() {
+            let mut n = lock(&node.net);
+            n.withheld_dropped = n.withheld_dropped.saturating_add(1);
+        }
+    }
     if let Some(suppressed) = crate::logging::PEER_BUDGET.allow() {
         info!(
             peer = key,
@@ -920,6 +1004,8 @@ struct PeerLoop {
     overrun_since: Option<Instant>,
     /// Disconnected for a sustained overrun (cool-down, no ban).
     overrun: bool,
+    /// Disconnected for repeated zero-delivery body stalls (cool-down, no ban).
+    stalled_out: bool,
     /// This peer recently served a parked (refused) branch: skip further GetHeaders
     /// until this instant (cleared if it later gives us a useful header).
     parked_until: Option<Instant>,
@@ -956,6 +1042,7 @@ impl PeerLoop {
             headers_asked: VecDeque::new(),
             overrun_since: None,
             overrun: false,
+            stalled_out: false,
             parked_until: None,
         }
     }
@@ -969,7 +1056,7 @@ impl PeerLoop {
                 lock(&self.node.net)
                     .blocks_in_flight
                     .get(&id)
-                    .is_some_and(|(p, _)| *p == self.key)
+                    .is_some_and(|(p, _, _)| *p == self.key)
                     || self.asked_blocks.contains(&id)
             }
             Message::Tx(t) => lock(&self.node.net)
@@ -1106,6 +1193,17 @@ impl PeerLoop {
         }
     }
 
+    /// Use one credit for a delivered body (PB4-03). `false` when there was none.
+    fn take_credit(&mut self, id: &Hash32) -> bool {
+        match self.asked_blocks.iter().position(|x| x == id) {
+            Some(i) => {
+                self.asked_blocks.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Request missing bodies from this peer (bounded in flight).
     fn request_blocks(&mut self) {
         let cap = self.node.cfg.limits.blocks_in_flight_per_peer;
@@ -1114,7 +1212,7 @@ impl PeerLoop {
             let mine = n
                 .blocks_in_flight
                 .values()
-                .filter(|(p, _)| *p == self.key)
+                .filter(|(p, _, _)| *p == self.key)
                 .count();
             cap.saturating_sub(mine).min(MAX_BLOCKS_PER_REQUEST)
         };
@@ -1134,9 +1232,86 @@ impl PeerLoop {
         {
             let mut n = lock(&self.node.net);
             let now = Instant::now();
-            for id in &ids {
-                n.blocks_in_flight.insert(*id, (self.key, now));
+            let mine = n
+                .blocks_in_flight
+                .values()
+                .filter(|(p, _, _)| *p == self.key)
+                .count();
+            // PB4-03: the deadline is fixed when the request is sent: it covers every body
+            // queued to this peer up to and including this one.
+            for (i, id) in ids.iter().enumerate() {
+                let limit = stall_timeout(mine.saturating_add(i).saturating_add(1));
+                let deadline = now.checked_add(limit).unwrap_or(now);
+                n.blocks_in_flight.insert(*id, (self.key, now, deadline));
             }
+        }
+        for id in &ids {
+            self.asked_blocks.push_back(*id);
+        }
+        let keep = self
+            .node
+            .cfg
+            .limits
+            .blocks_in_flight_per_peer
+            .saturating_mul(8);
+        while self.asked_blocks.len() > keep {
+            self.asked_blocks.pop_front();
+        }
+        send(&self.tx, Message::GetBlocks(ids));
+    }
+
+    /// PB4-01: ask this peer too for bodies whose requested peer has made no delivery
+    /// progress for [`HEDGE_AFTER`], so a silent peer costs about 3 s instead of a full
+    /// stall. Peers that already stalled with nothing delivered are not used as hedges.
+    fn hedge_blocks(&mut self, now: Instant) {
+        let ids: Vec<Hash32> = {
+            let mut guard = lock(&self.node.net);
+            let n = &mut *guard;
+            if n.stall_streak.contains_key(&self.key) {
+                return;
+            }
+            if n.hedged.len() >= MAX_BODY_TRACK {
+                n.hedged.clear();
+            }
+            let mut cands: Vec<(Hash32, Instant)> = Vec::new();
+            for (id, (p, sent, _)) in &n.blocks_in_flight {
+                if *p == self.key || skip_for_peer(n, id, self.key) {
+                    continue;
+                }
+                let progress = n.last_delivery.get(p).map_or(*sent, |t| (*t).max(*sent));
+                let hedgeable = match n.hedged.get(id) {
+                    None => now.duration_since(progress) >= HEDGE_AFTER,
+                    Some((start, count, asked)) => {
+                        !asked.contains(&self.key)
+                            && (now.duration_since(*start) >= HEDGE_AFTER || *count < HEDGE_FANOUT)
+                    }
+                };
+                if hedgeable {
+                    cands.push((*id, *sent));
+                }
+            }
+            cands.sort_by_key(|(_, sent)| *sent);
+            let mut out = Vec::new();
+            for (id, _) in cands.into_iter().take(HEDGE_PER_TICK) {
+                let h = n
+                    .hedged
+                    .entry(id)
+                    .or_insert_with(|| (now, 0, HashSet::new()));
+                if now.duration_since(h.0) >= HEDGE_AFTER {
+                    h.0 = now;
+                    h.1 = 0;
+                }
+                h.1 = h.1.saturating_add(1);
+                h.2.insert(self.key);
+                out.push(id);
+            }
+            n.hedges_sent = n
+                .hedges_sent
+                .saturating_add(u64::try_from(out.len()).unwrap_or(0));
+            out
+        };
+        if ids.is_empty() {
+            return;
         }
         for id in &ids {
             self.asked_blocks.push_back(*id);
@@ -1157,31 +1332,45 @@ impl PeerLoop {
         // Stalled body requests go back to the pool.
         let now = Instant::now();
         let mut expired = Vec::new();
-        {
-            let mut n = lock(&self.node.net);
-            let mut by_peer: HashMap<u64, Vec<Instant>> = HashMap::new();
-            for (p, t) in n.blocks_in_flight.values() {
-                by_peer.entry(*p).or_default().push(*t);
-            }
-            n.blocks_in_flight.retain(|id, (p, t)| {
-                let limit = stall_timeout(by_peer.get(p).map_or(&[], Vec::as_slice), *t);
-                let keep = now.duration_since(*t) < limit;
+        lock(&self.node.net)
+            .blocks_in_flight
+            .retain(|id, (p, sent, deadline)| {
+                let keep = now < *deadline;
                 if !keep {
-                    expired.push((*id, *p));
+                    expired.push((*id, *p, *sent));
                 }
                 keep
             });
-        }
         // A timeout reassigns the request (and counts toward parking the header); it is
-        // never scored.
-        for (id, p) in expired {
+        // never scored. A peer that delivered nothing since the request was sent is
+        // "silent": repeated silence disconnects it (PB4-01), counted once per batch.
+        for (id, p, sent) in expired {
+            {
+                let mut n = lock(&self.node.net);
+                let silent = n.last_delivery.get(&p).is_none_or(|t| *t < sent);
+                if silent {
+                    let e = n.stall_streak.entry(p).or_insert((0, sent));
+                    if e.1 != sent || e.0 == 0 {
+                        *e = (e.0.saturating_add(1), sent);
+                    }
+                }
+            }
             body_missed(&self.node, &id, p, false);
+        }
+        if lock(&self.node.net)
+            .stall_streak
+            .get(&self.key)
+            .is_some_and(|c| c.0 >= STALL_DISCONNECT)
+        {
+            self.stalled_out = true;
+            return;
         }
         let tx_ttl = Duration::from_secs(self.node.cfg.limits.tx_request_secs);
         lock(&self.node.net)
             .txs_in_flight
             .retain(|_, (_, t)| now.duration_since(*t) < tx_ttl);
         self.request_blocks();
+        self.hedge_blocks(now);
         if self.node.in_ibd() {
             self.maybe_claim();
         } else if self.node.sync_peer().is_some() {
@@ -1389,7 +1578,15 @@ impl PeerLoop {
                         }
                     }
                 }
-                _ = tick.tick() => self.tick(),
+                _ = tick.tick() => {
+                    self.tick();
+                    if self.stalled_out {
+                        if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
+                            info!(peer = self.key, addr = %self.addr, suppressed, "peer keeps stalling body requests without delivering; disconnecting (no ban)");
+                        }
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1495,26 +1692,29 @@ impl PeerLoop {
                 let requested = {
                     let mut n = lock(&node.net);
                     match n.blocks_in_flight.get(&id) {
-                        Some((p, _)) if *p == self.key => {
+                        Some((p, _, _)) if *p == self.key => {
                             n.blocks_in_flight.remove(&id);
                             true
                         }
                         _ => false,
                     }
                 };
-                if requested {
-                    // The credit is single-use (R3): a second copy is `Unrequested`.
-                    self.asked_blocks.retain(|x| *x != id);
-                }
-                // Late delivery of a request that timed out (and may have moved to
-                // another peer): solicited, so processed and not scored.
-                let late = !requested && self.asked_blocks.contains(&id);
-                if late {
-                    self.asked_blocks.retain(|x| *x != id);
-                }
-                if !requested && !late {
+                // PB4-03: one credit per outstanding request. Re-requests (after a stall)
+                // and hedges each add a credit, and each delivered copy uses exactly one,
+                // so a slow honest peer's second copy is not `Unrequested`.
+                let credited = self.take_credit(&id);
+                if !requested && !credited {
                     self.bad(Violation::Unrequested);
                     return true;
+                }
+                {
+                    // Solicited delivery: progress for this peer; the body is no longer
+                    // outstanding anywhere (a hedge may have beaten the primary).
+                    let mut n = lock(&node.net);
+                    n.last_delivery.insert(self.key, Instant::now());
+                    n.stall_streak.remove(&self.key);
+                    n.blocks_in_flight.remove(&id);
+                    n.hedged.remove(&id);
                 }
                 match node.process_block_from(*b, Some(self.key)) {
                     Ok(_) => self.useful(),
@@ -1577,7 +1777,7 @@ impl PeerLoop {
                         InvKind::Block => {
                             if n.blocks_in_flight
                                 .get(&id)
-                                .is_some_and(|(p, _)| *p == self.key)
+                                .is_some_and(|(p, _, _)| *p == self.key)
                             {
                                 n.blocks_in_flight.remove(&id);
                                 missed.push(id);
