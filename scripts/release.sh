@@ -123,7 +123,8 @@ for c in "$cargo_home/config" "$cargo_home/config.toml" "$HOME/.cargo/config" "$
 done
 # The build runs in an empty environment plus this allow-list: no ambient RUSTFLAGS,
 # CARGO_ENCODED_RUSTFLAGS, RUSTC_WRAPPER, CARGO_BUILD_*, CC/CFLAGS ... can leak in.
-build_commit="${commit:0:12}$( [[ $allow_dirty == 1 ]] && echo -dirty)"
+build_commit="${commit:0:12}"
+[[ $allow_dirty == 1 ]] && build_commit="$build_commit-dirty"
 cleanenv=(env -i "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home"
   "SOURCE_DATE_EPOCH=$epoch" CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C ZERO_AR_DATE=1
   "BBC_COMMIT=$build_commit")
