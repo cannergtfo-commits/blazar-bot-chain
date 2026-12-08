@@ -9,6 +9,7 @@ BBC Miner (Blazar Bot Chain): mining and wallet app (mainnet only in a launch bu
 
 USAGE:
   bbc-miner-ui [--port N] [--data-dir PATH] [--no-browser]
+  bbc-miner-ui send --network NAME --to ADDRESS --amount BBC [...]   (send --help)
 
 Starts a private web page on 127.0.0.1 (this PC only) and opens it in your browser.
   --port N          listen on this port (default: a free one, chosen at random)
@@ -31,6 +32,9 @@ fn main() {
         std::process::exit(bbc_miner_ui::run_wallet_helper(
             args.get(1..).unwrap_or(&[]),
         ));
+    }
+    if args.first().map(String::as_str) == Some("send") {
+        std::process::exit(bbc_miner_ui::send::run(args.get(1..).unwrap_or(&[])));
     }
     let mut port: u16 = 0;
     let mut data: Option<PathBuf> = None;

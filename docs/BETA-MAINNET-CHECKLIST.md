@@ -57,7 +57,8 @@ Coinbase maturity 120 blocks.
 | Pre-pin artifacts | `/workspace/bbc-release/0.1.0-beta.1-prepin2/` built from 409b985 (Linux musl static, Linux glibc >= 2.28 GPU miner/app, Windows exes from the main PC; `--version` shows the commit and `mainnet unpinned`). Linux reproducible (second build in a fresh work dir: identical hashes); Windows identical across builds in different work dirs and free of `C:\Users\...` paths. The older `0.1.0-beta.1/` folder (da9dc23) is superseded. These builds refuse mainnet: rehearsal only |
 | Recheck fixes (LP-17..21) | HoS recheck of 03aad14 (`security/bbc/review-03aad14.md`): LP-17 `mainnet_launched()` also requires `MAINNET_GENESIS_ID` (nodes/miner refuse mainnet until all three are set; `--print-genesis` may still compute the genesis once timestamp + headline are pinned, which is how `pin-genesis.sh` derives the id); LP-18 release.sh refuses the dotted `build.rustc-wrapper` and passes empty `RUSTC_WRAPPER=` / `RUSTC_WORKSPACE_WRAPPER=`; LP-19 the mainnet genesis-id check runs on an in-memory node before the real `Node::new` writes the data dir; LP-20 the stray 4.2 MB bundle is removed from history (launch-prep and main rewritten; the file stays untracked, `*.bundle` in .gitignore); LP-21 pin-genesis.sh restores + unstages params.rs if `git commit` fails and refuses early without a git identity |
 | Pre-pin3 artifacts | `/workspace/bbc-release/0.1.0-beta.1-prepin3/` built from 09917ce (the rewritten history). Linux reproducible (second build identical). prepin2 (409b985) is superseded |
-| Review fixes (LP-xx) | HoS review of d18aa85 (`security/bbc/review-d18aa85.md`): LP-01 `--network` now applies before per-network defaults; LP-03/04 log file bounded + 0600/0700; LP-06/07 pin-genesis.sh guards (it rejects `-`-headlines, dirty tree, silent re-pin, diff beyond the two pin statements, non-fresh `--out`); LP-08/09 release.sh no `eval`, `env -i`, private work dir; LP-10/15 release.ps1 `/d1trimfile`, stop on error; LP-13 `MAINNET_GENESIS_ID` (node/miner check; the seed's node id is not pinned yet, see below); LP-14 `--version` shows commit + pin state. Open/noted: LP-02 (anchors in a point release), LP-05/11/12, LP-16 (Send) |
+| Review fixes (LP-xx) | HoS review of d18aa85 (`security/bbc/review-d18aa85.md`): LP-01 `--network` now applies before per-network defaults; LP-03/04 log file bounded + 0600/0700; LP-06/07 pin-genesis.sh guards (it rejects `-`-headlines, dirty tree, silent re-pin, diff beyond the two pin statements, non-fresh `--out`); LP-08/09 release.sh no `eval`, `env -i`, private work dir; LP-10/15 release.ps1 `/d1trimfile`, stop on error; LP-13 `MAINNET_GENESIS_ID` (node/miner check; the seed's node id is not pinned yet, see below); LP-14 `--version` shows commit + pin state. Open/noted: LP-02 (anchors in a point release), LP-05/11/12 |
+| Send (LP-16) | `bbc-miner-ui send`: see "Send" below the launch steps; unit + regtest e2e tests (`tests/send_e2e.rs`) |
 
 **Launch-day steps (owner's go required for each):**
 1. Pick the headline, then `BBC_ZIG="python3 -m ziglang" scripts/pin-genesis.sh "<headline>" --out <NEW dir>`
@@ -72,9 +73,11 @@ Coinbase maturity 120 blocks.
    to `network = "mainnet"` with `default_seeds = false` (fresh data dir), start it.
 6. Start nodes, then miners at/after 21:00 UTC.
 
-**Known gap: no Send in the app or CLI.** Users can mine, check balances and back up the
-wallet; sending needs the SDK. A send command / screen is a signing feature and needs
-HoS review before it ships.
+**Send (LP-16): `bbc-miner-ui send` (CLI; the web page has no Send screen).** A plain
+transfer from the app's keystore: hidden password prompt (Linux) or `--password-stdin`
+(Windows), nonce/fee/simulate through the local node, summary, `yes` (and the network name
+on mainnet), then `bbc_sendRawTransaction`. Tx format unchanged (`bbc-sdk`). Needs the
+node's `rpc_allow_writes = true`. HoS review of the signing path is still to come.
 
 ## 2. Remaining (not done on this branch)
 

@@ -163,15 +163,45 @@ curl -s -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method"
 
 ## 6. Send coins
 
-**The miner app has no Send screen in this beta.** Sending needs a signed transaction.
-Today that means a developer tool built on the BBC SDK
-(`crates/bbc-sdk`, signing with your wallet file), sent to your node with
-`bbc_sendRawTransaction` (see [NODE.md](NODE.md)). A simple send command is planned. Until
-it ships, keep your coins in your wallet file. Never give your wallet file or password
-to a website or a person who offers to "send for you".
+**The miner app's web page has no Send screen; sending is a command** in the same
+program, `bbc-miner-ui send`. It uses your wallet file, asks for your password, shows you
+the network, recipient, amount, fee and total, and sends only after you type `yes`.
 
-Every transaction pays a base fee (half goes to miners, half to the holder vault) plus
-an optional tip to the block's miner.
+1. Your node must be on this computer and have `rpc_allow_writes = true` in its settings
+   (see [NODE.md](NODE.md)). You can keep mining while you send.
+2. Wait until the coins you want to send are **Mature** (see section 5).
+3. Check first with `--dry-run` (it signs and asks the node to simulate, but sends nothing):
+
+```sh
+bbc-miner-ui send --network testnet --to tbbc1… --amount 1.5 --dry-run
+```
+
+4. Send for real: run the same command without `--dry-run`, type the wallet password
+   (typing is hidden), read the summary, type `yes`. On mainnet you must also type
+   `mainnet`. The command prints the transaction id; it is final after the number of
+   confirmations your node recommends (`bbc_chainInfo`, `finality`).
+
+`--fee BBC` sets the most the network fee may be (you pay the actual fee, normally less);
+without it the node's suggestion is used. If you have more than one wallet, add
+`--from ADDRESS`. A first send from a wallet is a little dearer: it stores your public key
+on the chain. `bbc-miner-ui send --help` lists every option.
+
+**Windows:** the Windows console cannot hide typing in this build, so the password is
+piped in with `--password-stdin` (it is never taken from arguments or the environment).
+In PowerShell, run the dry run first (the pipe feeds only the password, so the command
+cannot ask `yes` itself), then repeat with `--yes`:
+
+```powershell
+$p = Read-Host "Wallet password" -AsSecureString
+$b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($p)
+[Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) | .\bbc-miner-ui.exe send --network testnet --to tbbc1... --amount 1.5 --password-stdin --dry-run
+# if the summary is right, run it again with --yes instead of --dry-run
+[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b)
+```
+
+Never give your wallet file or password to a website or a person who offers to "send for
+you". Every transaction pays a base fee (half goes to miners, half to the holder vault)
+plus a small tip to the block's miner.
 
 ## Beta known limits
 

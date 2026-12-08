@@ -131,7 +131,7 @@ features) next to the GPU crates.
   client cannot hold the header parser or a request body open indefinitely, and
   extra connections are closed. There is no graceful-shutdown hook: quitting the
   process is the normal exit, and the miner child then sees its stdin close.
-* **No wallet or signing API.** The API can create a wallet (the key goes into the
+* **No wallet or signing API in the page.** The API can create a wallet (the key goes into the
   encrypted file and is not returned) and choose an address. There is no endpoint that
   exports a key, signs, spends or reads files. The password is sent only in the create
   request, then piped to a short-lived helper on stdin and dropped; it is not stored or
@@ -164,10 +164,44 @@ features) next to the GPU crates.
   (for example `icacls <dir> /inheritance:r /grant:r %USERNAME%:(OI)(CI)F`).
   The keystore format is documented in `crates/bbc-crypto/src/keystore.rs`.
 
+## Sending (`bbc-miner-ui send`)
+
+`bbc-miner-ui send --network NAME --to ADDRESS --amount BBC [--fee BBC] [--from ADDRESS]
+[--node-url URL] [--dry-run] [--yes] [--password-stdin]` is a separate short-lived
+command of the same program (it does not start the web page). It is the only place the
+app signs.
+
+* **Key and password.** The key is read from the same keystore file as above, decrypted
+  in memory for the command only (zeroizing buffers; the core-dump limit is 0 on Linux),
+  and never printed or logged. The password is typed with echo off (Linux terminal) or
+  read from the first line of a pipe with `--password-stdin` (the only way on Windows,
+  where hiding console input needs `unsafe`, which this workspace forbids). It is never
+  taken from arguments or the environment. If Ctrl-C ends the command while you type,
+  run `reset` or `stty sane` if the terminal stays silent.
+* **What is signed.** A plain `Transfer` built by `bbc-sdk` (hedged ML-DSA-65 signature,
+  public key in the witness on the account's first spend only); the format is the chain's,
+  unchanged. The signature is verified locally against the key before anything is sent.
+* **Checks before sending.** The node's network, chain id and genesis must match (on
+  mainnet, the pinned genesis); the address must be valid for the network; `amount +
+  maximum fee` must be spendable (immature coinbase cannot pay); the node must simulate
+  the signed transaction as a success (`bbc_simulate`). Then the summary (network, from,
+  to, amount, fee expected and maximum, total, nonce) is shown, and the user types `yes`
+  (on mainnet also `mainnet`; with `--yes` on mainnet, `--confirm-network mainnet` is
+  required). End of input is a no. `--dry-run` stops after the summary.
+* **Node.** Same rule as mining: a loopback address (plain HTTP). The node needs
+  `rpc_allow_writes = true`; without it the command says so and sends nothing.
+* **Mainnet** is available only when the build pins the mainnet genesis
+  (`mainnet_launched()`), like everything else in the app.
+* **Exit codes:** 0 sent (or dry run done), 1 error (nothing sent), 3 not confirmed.
+* A second send while the first is still waiting for a block is refused with a plain
+  message (the node simulates against the latest block); try again after the next block.
+
 ## Limits of this first version
 
 * One GPU at a time. To use two cards, run two copies with different `--data-dir` and
   `--port`, each pointed at its own device, or use the command-line miner.
 * No built-in node: start the node yourself.
 * The exe is not code-signed.
-* The wallet file can be used with the SDK keystore API; there is no spend screen yet.
+* No spend screen: sending is the command `bbc-miner-ui send` (see below and
+  [QUICKSTART.md](QUICKSTART.md) section 6). The wallet file also works with the SDK
+  keystore API.

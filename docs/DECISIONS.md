@@ -399,3 +399,20 @@ overturn any of these before launch.
   no leading/trailing space (a bad pin does not compile). The plain text is in the
   release (`bbc-node --print-genesis --network mainnet`); anyone can recompute the hash.
 * Launch-day step: `scripts/pin-genesis.sh "<headline>"` (docs/RELEASE.md).
+
+### P-4 Beta: `bbc-miner-ui send` (HoS LP-16, 2026-12-08)
+* A command-line send in the miner app binary, not a web screen and not in `bbc-miner`:
+  the keystore (and the only `bbc-crypto/keystore` dependency) is in `bbc-miner-ui`, and
+  `bbc-miner` keeps its test that it can never touch a private key
+  (`no_private_keys.rs`). A web Send panel would put a signing endpoint behind the
+  browser session token; the CLI keeps signing in a short-lived process the user
+  starts, with the password on a terminal or pipe only.
+* No format change: `bbc_sdk::transfer` + `sign::sign`, gas from `bbc_estimateFee`
+  (`transfer_gas_first_spend` / `transfer_gas`), `max_fee_per_gas` = the node's suggestion
+  or the user's `--fee` cap / gas, tip = `tip_normal` limited to what the cap allows,
+  `valid_until` = height + 2880.
+* Password: no echo on a Linux terminal via rustix termios (safe API); Windows takes
+  `--password-stdin` only (no `unsafe`, no new dependency). A dry run shows the summary
+  without sending, which is also how Windows users preview before `--yes`.
+* Mainnet: needs `mainnet_launched()`; the node's genesis must equal `MAINNET_GENESIS_ID`;
+  confirmation requires typing the network name (or `--yes --confirm-network mainnet`).

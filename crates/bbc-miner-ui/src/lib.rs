@@ -13,11 +13,14 @@
 //!   keystore to the data directory. The key never leaves that file: no endpoint returns
 //!   it, and the miner only ever receives the public address. Creation runs in a
 //!   short-lived `__wallet` helper so the password and seed do not stay in the UI process.
+//! * [`send`]: `bbc-miner-ui send`, a command-line transfer from a wallet this app
+//!   created (password prompt, simulation, summary and confirmation before submit).
 //! * [`settings`], [`stats`], [`chain`]: validated settings, telemetry parsing and node
 //!   queries (balance, immature coinbase, height, difficulty, estimates).
 
 pub mod chain;
 pub mod miner;
+pub mod send;
 pub mod server;
 pub mod settings;
 pub mod stats;
