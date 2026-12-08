@@ -261,9 +261,21 @@ while IFS= read -r s; do
   done <"$s"
   while IFS= read -r l; do
     [[ "$s" == ./scripts/build-contracts.sh && "$l" == 'export RUSTFLAGS="-C link-arg=--max-memory=4194304"' ]] && continue
+    # Release builds (not CI): path remapping for reproducible binaries, + static CRT for
+    # musl. Exact lines only; $remap itself is pinned to its exact text below.
+    [[ "$s" == ./scripts/release.sh && "$l" == '  RUSTFLAGS="$remap -C target-feature=+crt-static" \' ]] && continue
+    [[ "$s" == ./scripts/release.sh && "$l" == 'env CARGO_TARGET_DIR="$tgt" RUSTFLAGS="$remap" \' ]] && continue
     bad "$s: RUSTFLAGS/RUSTDOCFLAGS set: $l"
   done < <(sed 's/#.*//' "$s" | grep -E '(RUSTFLAGS|RUSTDOCFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS)\s*[:=]' || true)
 done < <(find ./scripts ./.github -type f \( -name '*.sh' -o -name '*.yml' -o -name '*.yaml' \) 2>/dev/null)
+# The only flags release.sh may put in RUSTFLAGS: --remap-path-prefix (exact definition).
+if [[ -f scripts/release.sh ]]; then
+  remap_want='remap="--remap-path-prefix=$work=/work --remap-path-prefix=$src=/bbc --remap-path-prefix=$tgt=/target --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup"'
+  [[ "$(grep -c '^remap=' scripts/release.sh)" == 1 && "$(grep '^remap=' scripts/release.sh)" == "$remap_want" ]] \
+    || bad "scripts/release.sh: remap= must be exactly the reviewed --remap-path-prefix list"
+  grep -qE '^[[:space:]]*(remap\+=|export[[:space:]]+remap|declare|readonly|local)' scripts/release.sh \
+    && bad "scripts/release.sh: remap must not be modified after its definition"
+fi
 
 # Guest contracts (separate wasm32 workspace): the only unsafe allowed is the host-import
 # FFI inside contracts/bbc-contract-env (`mod ffi` + the `export!` macro's no_mangle).
