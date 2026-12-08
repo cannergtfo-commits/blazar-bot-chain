@@ -15,3 +15,5 @@ keys/
 /regtest-data
 .DS_Store
 /bench-results/
+# git bundles used to move commits between machines (never part of the source)
+*.bundle
