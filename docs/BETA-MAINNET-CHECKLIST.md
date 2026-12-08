@@ -58,14 +58,32 @@ Coinbase maturity 120 blocks.
   same release commit that pins the mainnet genesis (plus mainnet `bbc1` address checks).
 * **Miner code-signing certificate, legal review:** skipped by the owner.
 
+* **Known beta limits accepted by the owner on 2026-12-08** (HoS review of 337131a,
+  `review-337131a.md`; say so in the beta announcement):
+  * **PB5-01 (LOW): silent-Sybil lag.** Hedged body requests (2 new peers per header per
+    3 s) bound the lag a silent peer adds, but it still grows with the number of silent
+    peers connected: measured 3-13 s with honest peers present, about 27 s with 40 silent
+    peers, against a 30 s block time (149 s with 7 before the PB4-01 fix). Silent peers are
+    disconnected after 3 zero-delivery stalls (no ban) but never scored. Possible later fix:
+    prefer peers with a delivery history for hedges, or scale `HEDGE_FANOUT`.
+  * **PB5-03 (LOW): sole peer below the 1.6 MB/s design rate.** The stall deadline assumes
+    1.6 MB/s per 2 MiB body. A node whose only peer is slower gets duplicate bodies (about
+    3x at 0.4 MB/s) and some header drops that are re-fetched via GetHeaders; sync still
+    completes and nothing is scored. Needs near-full blocks and a single peer. Possible
+    later fix: scale the deadline from the peer's measured delivery rate.
+  * During the beta, watch `hedges_sent`, `stall_disconnects` and `withheld_dropped`; a
+    node whose `stall_disconnects` climbs is under a silent-peer attack or on a bad link.
+
 ## 3. Needs the owner's explicit yes
 
 1. **Droplet regenesis.** The running testnet node(s) hold pre-regenesis history. With
    this branch deployed, a node refuses the old `/var/lib/bbc` (the `CHAIN` check). The
    step is: stop the node, **move** `/var/lib/bbc` aside (e.g. `/var/lib/bbc.pre-beta`;
    do not delete until the new chain is healthy), deploy, start with an empty dir. The
-   same on both PCs. Nobody has done this yet.
-2. **Merging `pre-beta` to `main`** (nothing was pushed; CI is local only).
+   same on both PCs. Approved by the owner 2026-12-08 for the test chains (old data moved
+   aside with a `.old-20261208` suffix, never deleted); mainnet is not part of it.
+2. **Merging `pre-beta` to `main`** (nothing was pushed; CI is local only). Approved by the
+   owner 2026-12-08 and merged locally (with `dex-test`).
 3. **Pinning mainnet** (§4 step 6): the genesis timestamp, then the first anchors.
 
 ## 4. Live session runbook (couple of hours)
