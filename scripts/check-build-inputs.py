@@ -164,6 +164,21 @@ def check_depinfo():
             skipped += 1
             continue
         resolved = [os.path.realpath(x if os.path.isabs(x) else os.path.join(ROOT, x)) for x in deps]
+        # Written by a build of another checkout of this repo sharing the target dir (git
+        # worktrees reuse one CARGO_TARGET_DIR): rustc records the workspace-root shared
+        # files (clippy.toml, ...) of *that* checkout by absolute path, and its relative
+        # source paths would otherwise be resolved against this ROOT. Only exact shared
+        # file names at the root of another Cargo workspace qualify; that checkout's own
+        # CI checks its builds.
+        if any(
+            os.path.isabs(raw)
+            and os.path.basename(x) in DEPINFO_SHARED
+            and os.path.dirname(x) != ROOT
+            and os.path.isfile(os.path.join(os.path.dirname(x), "Cargo.toml"))
+            for x, raw in zip(resolved, deps)
+        ):
+            skipped += 1
+            continue
         root = next((r for r in resolved if r.endswith(".rs")), None)
         if root not in roots:
             continue  # not a workspace target (registry crate, other workspace)
