@@ -51,6 +51,9 @@ Coinbase maturity 120 blocks.
 | Release | `scripts/release.sh` (Linux musl static + glibc 2.28 GPU), `scripts/release.ps1` (Windows), version `0.1.0-beta.1` |
 | Pre-pin builds | Built 2026-12-08 from this tip with the headline still `None`, so they **refuse mainnet** and are for the Saturday testnet rehearsal only. Never publish them: launch builds come from the pin commit (step 1-2 below) and have different hashes |
 | Launch-mode check | Workspace tests also run with a sample headline pinned (uncommitted): all pass after the fixes in this branch (miner telemetry schema now allows `"mainnet"`) |
+| CI (final tip fd17a91, 2026-12-08) | `./scripts/ci.sh` OK: workspace 647 passed / 0 failed / 4 ignored; adversarial 394 / 0 / 13; contracts 23 / 0; e2e multi-node 43 PASS / 0 FAIL / 2 SKIP; check-unsafe, build-inputs, cargo deny, cargo audit, secret scan OK. Later commits d3bc6e8 (test lint allows) and fd17a91 (check-unsafe allows release.sh's remap RUSTFLAGS exactly) touch no shipped code |
+| Pre-pin artifacts | `/workspace/bbc-release/0.1.0-beta.1/` built from da9dc23 (Linux musl static, Linux glibc >= 2.28 GPU miner/app, Windows exes from the main PC). Linux reproducible: a second build in a fresh work dir gave identical binary hashes. Windows exes identical across 4 rebuilds (`/Brepro`). BUILDINFO names da9dc23; fd17a91 changes tests/CI scripts only, so the binaries still match the tip |
+| pin-genesis.sh pitfall | The first argument is always taken as the headline: `scripts/pin-genesis.sh --help` would pin `--help`. No `--help` option. Quote the headline |
 
 **Launch-day steps (owner's go required for each):**
 1. Pick the headline, then `scripts/pin-genesis.sh "<headline>" --out <release dir>`: pins it,
