@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 # Wallet side only: key generation, keystore, tx building/signing (bbc-sdk), and the
 # spec reference functions the suite checks the live network against.
-bbc-crypto = { path = "../../crates/bbc-crypto", features = ["signing", "keystore"] }
+bbc-crypto = { path = "../../crates/bbc-crypto", features = ["signing", "keystore", "deterministic-signing"] }
 bbc-types = { path = "../../crates/bbc-types" }
 bbc-sdk = { path = "../../crates/bbc-sdk" }
 bbc-consensus = { path = "../../crates/bbc-consensus" }

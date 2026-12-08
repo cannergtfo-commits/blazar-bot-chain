@@ -58,6 +58,13 @@ impl KdfParams {
         p_cost: 1,
     };
 
+    /// Whether these parameters are cheaper than [`Self::DEFAULT`] in memory or passes
+    /// (docs/ML-DSA-PREMAINNET.md B: wallets warn when loading such a file). Lanes do not
+    /// count: more lanes do not make a guess more expensive for an attacker.
+    pub fn below_default(self) -> bool {
+        self.m_cost_kib < Self::DEFAULT.m_cost_kib || self.t_cost < Self::DEFAULT.t_cost
+    }
+
     fn check(self) -> Result<(), CryptoError> {
         if self.m_cost_kib < MIN_M_COST_KIB
             || self.m_cost_kib > MAX_M_COST_KIB
@@ -134,6 +141,38 @@ pub fn encrypt_seed(
     Ok(out)
 }
 
+/// The KDF parameters a keystore was written with (header only, no password, nothing
+/// decrypted). Lets a wallet warn about a file below [`KdfParams::DEFAULT`] before
+/// asking for its password. The header is authenticated only on decrypt, so treat the
+/// answer as advisory.
+pub fn kdf_params(blob: &[u8]) -> Result<KdfParams, CryptoError> {
+    if blob.len() != KEYSTORE_LEN {
+        return Err(CryptoError::KeystoreFormat("wrong length"));
+    }
+    let (magic, rest) = blob
+        .split_first_chunk::<8>()
+        .ok_or(CryptoError::KeystoreFormat("too short"))?;
+    if magic != MAGIC {
+        return Err(CryptoError::KeystoreFormat("bad magic"));
+    }
+    let (m, rest) = rest
+        .split_first_chunk::<4>()
+        .ok_or(CryptoError::KeystoreFormat("too short"))?;
+    let (t, rest) = rest
+        .split_first_chunk::<4>()
+        .ok_or(CryptoError::KeystoreFormat("too short"))?;
+    let pc = rest
+        .first_chunk::<1>()
+        .ok_or(CryptoError::KeystoreFormat("too short"))?;
+    let p = KdfParams {
+        m_cost_kib: u32::from_le_bytes(*m),
+        t_cost: u32::from_le_bytes(*t),
+        p_cost: pc[0],
+    };
+    p.check()?;
+    Ok(p)
+}
+
 /// Decrypt a keystore. Wrong password and tampering both give `KeystoreDecrypt`.
 pub fn decrypt_seed(blob: &[u8], password: &[u8]) -> Result<SecretSeed, CryptoError> {
     let (h, ct) = blob
@@ -193,6 +232,33 @@ mod tests {
         t_cost: 1,
         p_cost: 1,
     };
+
+    #[test]
+    fn kdf_params_reads_the_header_and_flags_weak_files() {
+        let seed = SecretSeed::from_bytes([7; 32]);
+        let weak = encrypt_seed(&seed, b"correct horse", FAST).unwrap();
+        assert_eq!(kdf_params(&weak).unwrap(), FAST);
+        assert!(FAST.below_default());
+        assert!(!KdfParams::DEFAULT.below_default());
+        assert!(
+            KdfParams {
+                t_cost: 2,
+                ..KdfParams::DEFAULT
+            }
+            .below_default()
+        );
+        assert!(
+            !KdfParams {
+                m_cost_kib: 512 * 1024,
+                ..KdfParams::DEFAULT
+            }
+            .below_default()
+        );
+        assert!(kdf_params(&weak[..10]).is_err());
+        let mut bad = weak.clone();
+        bad[0] ^= 1;
+        assert!(kdf_params(&bad).is_err());
+    }
 
     #[test]
     fn roundtrip_and_fresh_randomness() {

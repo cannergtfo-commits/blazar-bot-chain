@@ -90,3 +90,42 @@ fn deny_toml_targets_match_this_list() {
         "deny.toml must not need the RUSTSEC-2026-0173 ignore"
     );
 }
+
+/// docs/ML-DSA-PREMAINNET.md B: deterministic ML-DSA signing (`rnd = 0`) is test-only.
+/// `sign_deterministic` exists only with bbc-crypto's `deterministic-signing` feature, and
+/// no shipped package (node, miner, miner app, SDK) may enable it in its normal graph,
+/// even with all of its own features on.
+#[test]
+fn shipped_packages_never_enable_deterministic_signing() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    for pkg in ["bbc-node", "bbc-miner", "bbc-miner-ui", "bbc-sdk", "bbc-mcp"] {
+        let out = Command::new(env!("CARGO"))
+            .args([
+                "tree",
+                "--locked",
+                "-p",
+                pkg,
+                "--all-features",
+                "--target",
+                "all",
+                "-e",
+                "normal,build,features",
+                "--prefix",
+                "none",
+            ])
+            .current_dir(root)
+            .output()
+            .expect("cargo tree");
+        assert!(
+            out.status.success(),
+            "cargo tree failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let tree = String::from_utf8_lossy(&out.stdout);
+        assert!(tree.contains("bbc-crypto"), "unexpected tree for {pkg}");
+        assert!(
+            !tree.contains("deterministic-signing"),
+            "{pkg} enables bbc-crypto/deterministic-signing in its shipped graph"
+        );
+    }
+}

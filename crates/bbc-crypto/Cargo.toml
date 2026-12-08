@@ -13,6 +13,10 @@ default = []
 signing = ["dep:getrandom", "ml-dsa/getrandom"]
 # Encrypted seed keystore (Argon2id + XChaCha20-Poly1305). Wallets / SDK only.
 keystore = ["signing", "dep:argon2", "dep:chacha20poly1305"]
+# `MlDsa65Keypair::sign_deterministic` (rnd = 0): tests, fuzzing and known-answer vectors
+# ONLY. Enabled from dev-dependencies and test harnesses; never by a shipped binary
+# (pinned by tests/adversarial/tests/supply_chain.rs; docs/ML-DSA-PREMAINNET.md B).
+deterministic-signing = ["signing"]
 
 [dependencies]
 sha3.workspace = true

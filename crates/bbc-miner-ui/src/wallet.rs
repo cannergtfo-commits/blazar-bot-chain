@@ -25,6 +25,19 @@ pub struct WalletInfo {
     pub address: String,
     /// Where the encrypted key file is (shown so the user can back it up).
     pub file: PathBuf,
+    /// The key file's Argon2id cost is below `KdfParams::DEFAULT` (or its header is
+    /// unreadable): the app warns (docs/ML-DSA-PREMAINNET.md B). Files this app creates
+    /// always use the default.
+    pub weak_kdf: bool,
+}
+
+/// Whether the keystore at `file` is below the default KDF cost (unreadable counts as
+/// weak: warn rather than stay silent).
+pub fn weak_kdf(file: &Path) -> bool {
+    match std::fs::read(file) {
+        Ok(b) => bbc_crypto::keystore::kdf_params(&b).map_or(true, KdfParams::below_default),
+        Err(_) => true,
+    }
 }
 
 /// `<data>/wallets`.
@@ -193,7 +206,11 @@ pub fn create_with(
         return Err("a wallet with that address already exists".into());
     }
     std::fs::rename(&tmp, &file).map_err(|e| format!("could not save the key file: {e}"))?;
-    Ok(WalletInfo { address, file })
+    Ok(WalletInfo {
+        address,
+        file,
+        weak_kdf: kdf.below_default(),
+    })
 }
 
 /// Create a wallet with the default (strong) key derivation.
@@ -270,9 +287,11 @@ pub fn list(data: &Path, network: Network) -> Vec<WalletInfo> {
             continue;
         };
         if Address::decode(stem, network).is_ok() {
+            let file = e.path();
             out.push(WalletInfo {
                 address: stem.to_string(),
-                file: e.path(),
+                weak_kdf: weak_kdf(&file),
+                file,
             });
         }
     }
@@ -305,6 +324,10 @@ mod tests {
         assert!(w.address.starts_with("tbbc1"));
         assert!(w.file.ends_with(format!("{}.keystore", w.address)));
         assert_eq!(list(&d, Network::Testnet), vec![w.clone()]);
+        // FAST is below the default cost: flagged (ML-DSA-PREMAINNET B), and an
+        // unreadable file counts as weak.
+        assert!(w.weak_kdf && weak_kdf(&w.file));
+        assert!(weak_kdf(&d.join("missing.keystore")));
         assert!(
             list(&d, Network::Regtest).is_empty(),
             "other network: hidden"

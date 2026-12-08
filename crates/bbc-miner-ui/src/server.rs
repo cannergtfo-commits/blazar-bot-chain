@@ -624,7 +624,13 @@ impl App {
             });
         let wallets: Vec<Value> = wallet::list(&self.data, net)
             .into_iter()
-            .map(|w| json!({ "address": w.address, "file": w.file.display().to_string() }))
+            .map(|w| {
+                json!({
+                    "address": w.address,
+                    "file": w.file.display().to_string(),
+                    "weak_kdf": w.weak_kdf,
+                })
+            })
             .collect();
         let created = s.address.as_ref().and_then(|a| {
             wallet::list(&self.data, net)
@@ -1054,7 +1060,12 @@ fn create_wallet_in_helper(
             .and_then(Value::as_str)
             .ok_or("the wallet helper returned no file")?,
     );
-    Ok(wallet::WalletInfo { address, file })
+    let weak_kdf = wallet::weak_kdf(&file);
+    Ok(wallet::WalletInfo {
+        address,
+        file,
+        weak_kdf,
+    })
 }
 
 /// Run `bbc-miner-ui __miner <args>` and parse its single JSON stdout line. `None` on a

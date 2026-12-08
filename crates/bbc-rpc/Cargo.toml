@@ -24,7 +24,7 @@ hex.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-bbc-crypto = { workspace = true, features = ["signing"] }
+bbc-crypto = { workspace = true, features = ["signing", "deterministic-signing"] }
 
 [lints]
 workspace = true

@@ -218,7 +218,10 @@ pub mod signing {
         }
 
         /// Deterministic signature with context (`rnd` = 0). Reproducible, so used for
-        /// tests and known-answer vectors; production code should call [`Self::sign`].
+        /// tests and known-answer vectors only: compiled in only for this crate's tests
+        /// and with the `deterministic-signing` feature (dev-dependencies, fuzzing, test
+        /// harnesses). Production code calls the hedged [`Self::sign`].
+        #[cfg(any(test, feature = "deterministic-signing"))]
         pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>, CryptoError> {
             let sig = self
                 .sk

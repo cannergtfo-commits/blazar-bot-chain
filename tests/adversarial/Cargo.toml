@@ -11,7 +11,7 @@ license = "MIT"
 [workspace]
 
 [dependencies]
-bbc-crypto = { path = "../../crates/bbc-crypto", features = ["signing"] }
+bbc-crypto = { path = "../../crates/bbc-crypto", features = ["signing", "deterministic-signing"] }
 bbc-types = { path = "../../crates/bbc-types" }
 bbc-consensus = { path = "../../crates/bbc-consensus" }
 bbc-pow = { path = "../../crates/bbc-pow" }

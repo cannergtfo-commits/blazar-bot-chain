@@ -169,7 +169,8 @@
     const list = $('walletlist');
     list.replaceChildren();
     (st.wallets || []).forEach((w) => {
-      const b = el('button', 'btn small', 'Use my wallet ' + w.address.slice(0, 12) + '…' + w.address.slice(-6));
+      const b = el('button', 'btn small', 'Use my wallet ' + w.address.slice(0, 12) + '…' + w.address.slice(-6) + (w.weak_kdf ? ' ⚠ weak key-file protection' : ''));
+      if (w.weak_kdf) b.title = 'This key file uses a cheaper password hash than this app creates. Move the funds to a new wallet made here.';
       b.addEventListener('click', () => act(() => api('/api/address', { address: w.address }), 'walleterr', () => { uiMode = null; }));
       list.appendChild(b);
     });

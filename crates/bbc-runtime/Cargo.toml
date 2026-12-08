@@ -16,7 +16,7 @@ bbc-vm.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-bbc-crypto = { workspace = true, features = ["signing"] }
+bbc-crypto = { workspace = true, features = ["signing", "deterministic-signing"] }
 proptest.workspace = true
 wat.workspace = true
 
