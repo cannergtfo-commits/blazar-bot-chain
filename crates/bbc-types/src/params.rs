@@ -214,11 +214,68 @@ pub const RETIRED_TESTNET_GENESIS_TIMESTAMP: u64 = 1_767_225_600;
 /// item caps) and F6 (coinbase maturity from genesis) rules would reject.
 pub const TESTNET_GENESIS_TIMESTAMP: u64 = 1_796_688_000;
 
-/// Mainnet (beta) genesis timestamp. **Not pinned: mainnet is not launched.** Nodes
-/// refuse `network = "mainnet"` until a release pins it here together with the release
-/// anchors (docs/BETA-MAINNET-CHECKLIST.md). Pinning it is a launch decision for the
-/// owner, not a code change to make casually.
-pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = None;
+// =====================================================================================
+// MAINNET GENESIS PIN (beta mainnet launch, owner's decision; docs/BETA-MAINNET-CHECKLIST.md)
+//
+// Both values below are part of the mainnet genesis id. Mainnet starts only when BOTH are
+// set (`mainnet_launched()`). Set the headline with `scripts/pin-genesis.sh "<headline>"`
+// (it edits MAINNET_GENESIS_MESSAGE, prints the genesis id and rebuilds the release).
+// Changing either after launch is a different chain.
+// =====================================================================================
+
+/// Mainnet (beta) genesis timestamp: **2026-12-13T21:00:00Z** (Sunday 1:00 PM PST),
+/// picked by the owner on 2026-12-08. Nodes refuse `network = "mainnet"` until
+/// [`MAINNET_GENESIS_MESSAGE`] is pinned too.
+pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some(1_797_195_600);
+
+/// Mainnet genesis headline (Bitcoin-style news headline, picked on launch day).
+/// `None` = **PLACEHOLDER, not pinned**: mainnet stays refused. Committed into the genesis
+/// id as the genesis header's `mix_hash` = `H("BBC/v1/genesis-message", message)`
+/// ([`genesis_message_commitment`]); 1..=[`GENESIS_MESSAGE_MAX`] printable ASCII bytes.
+// PIN-GENESIS-MESSAGE: the next statement is rewritten by scripts/pin-genesis.sh.
+pub const MAINNET_GENESIS_MESSAGE: Option<&str> = None;
+
+/// Longest genesis headline, in bytes.
+pub const GENESIS_MESSAGE_MAX: usize = 128;
+
+/// Whether `m` is a valid genesis headline: 1..=128 bytes of printable ASCII
+/// (`0x20..=0x7e`), not starting or ending with a space.
+pub const fn valid_genesis_message(m: &str) -> bool {
+    let b = m.as_bytes();
+    if b.is_empty() || b.len() > GENESIS_MESSAGE_MAX {
+        return false;
+    }
+    if let (Some(f), Some(l)) = (b.first(), b.last())
+        && (*f == b' ' || *l == b' ')
+    {
+        return false;
+    }
+    let mut rest = b;
+    while let [c, tail @ ..] = rest {
+        if *c < 0x20 || *c > 0x7e {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+// A pinned headline that breaks the rules does not compile.
+const _: () = assert!(match MAINNET_GENESIS_MESSAGE {
+    Some(m) => valid_genesis_message(m),
+    None => true,
+});
+
+/// `mix_hash` of a genesis header carrying headline `m`.
+pub fn genesis_message_commitment(m: &str) -> crate::Hash32 {
+    bbc_crypto::hash::tagged_hash(bbc_crypto::hash::tags::GENESIS_MESSAGE, &[m.as_bytes()])
+}
+
+/// The beta mainnet is pinned in this build (timestamp and headline both set): nodes,
+/// the miner and the miner app accept `mainnet` / `bbc1...` addresses only then.
+pub const fn mainnet_launched() -> bool {
+    MAINNET_GENESIS_TIMESTAMP.is_some() && MAINNET_GENESIS_MESSAGE.is_some()
+}
 
 /// 2.5 BBC: era-0 reward. With 4,200,000-block eras the halving series sums to
 /// just under 21,000,000 BBC.
@@ -334,6 +391,70 @@ mod tests {
             assert_eq!(p.validate(), Ok(()));
         }
         assert_eq!(TAIL_0_1_BBC.tail_per_block(), 100_000_000_000_000_000);
+    }
+
+    #[test]
+    fn mainnet_genesis_pin_is_well_formed() {
+        // 2026-12-13T21:00:00Z, the owner's launch time.
+        assert_eq!(MAINNET_GENESIS_TIMESTAMP, Some(1_797_195_600));
+        assert!(valid_genesis_message(
+            "The Times 03/Jan/2009 Chancellor on brink of second bailout for banks"
+        ));
+        assert!(valid_genesis_message(&"x".repeat(GENESIS_MESSAGE_MAX)));
+        for bad in [
+            "",
+            " lead",
+            "trail ",
+            "tab\there",
+            "new\nline",
+            "caf\u{e9}",
+            &"x".repeat(129),
+        ] {
+            assert!(!valid_genesis_message(bad), "{bad:?}");
+        }
+        assert_eq!(mainnet_launched(), MAINNET_GENESIS_MESSAGE.is_some());
+        assert_ne!(
+            genesis_message_commitment("a"),
+            genesis_message_commitment("b")
+        );
+        assert_ne!(genesis_message_commitment("a"), crate::Hash32::ZERO);
+    }
+
+    /// No test / dev value leaks into the mainnet profile.
+    #[test]
+    fn mainnet_params_carry_no_test_values() {
+        let m = ChainParams::mainnet();
+        let t = ChainParams::testnet();
+        let r = ChainParams::regtest();
+        assert_eq!(m.network, Network::Mainnet);
+        assert_eq!(m.chain_id, MAINNET_CHAIN_ID);
+        assert!(m.chain_id != t.chain_id && m.chain_id != r.chain_id);
+        assert_eq!(m.pow, PowKind::ProgPow094);
+        assert_eq!(m.progpow, PROGPOW_BBC_PROPOSED);
+        assert_eq!(m.pow_limit, U256::MAX.wrapping_shr(32));
+        assert!(m.pow_limit < t.pow_limit && t.pow_limit < r.pow_limit);
+        assert_eq!(m.coinbase_maturity, 120);
+        assert_eq!(m.slow_start_blocks, 86_400);
+        assert_eq!(m.target_block_time_secs, 30);
+        assert_eq!(m.asert_half_life_secs, 7_200);
+        assert_eq!(m.initial_reward, INITIAL_REWARD);
+        assert_eq!(m.halving_interval, 4_200_000);
+        assert_eq!(m.tail_emission, 0);
+        assert_eq!(m.max_future_drift_secs, 120);
+        assert_eq!(m.mtp_window, 11);
+        assert_eq!(m.block_gas_limit, 30_000_000);
+        assert_eq!(m.max_block_bytes, 2 * 1024 * 1024);
+        assert_eq!(m.min_base_fee, 1_000_000_000);
+        // Mainnet differs from testnet only in network, chain id and pow_limit.
+        let mut t2 = t.clone();
+        t2.network = m.network;
+        t2.chain_id = m.chain_id;
+        t2.pow_limit = m.pow_limit;
+        assert_eq!(t2, m);
+        // Pinned genesis times differ per network.
+        let ts = MAINNET_GENESIS_TIMESTAMP.unwrap();
+        assert!(ts != TESTNET_GENESIS_TIMESTAMP && ts != REGTEST_GENESIS_TIMESTAMP);
+        assert!(ts > TESTNET_GENESIS_TIMESTAMP);
     }
 
     #[test]

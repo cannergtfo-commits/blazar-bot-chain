@@ -25,13 +25,14 @@ use std::time::{Duration, Instant};
 
 /// Usage text.
 pub const USAGE: &str = "\
-bbc-miner: Blazar Bot Chain miner (TESTNET/REGTEST ONLY; mainnet is not launched)
+bbc-miner: Blazar Bot Chain miner (mainnet bbc1... only in a build that pins the mainnet genesis)
 
 USAGE:
-  bbc-miner mine --address <tbbc1...|rbbc1...> [--rpc http://127.0.0.1:8645/rpc]
+  bbc-miner mine --address <bbc1...|tbbc1...|rbbc1...> [--rpc http://127.0.0.1:8645/rpc]
                  [--backend cpu|cuda|opencl] [--device N] [--threads N]
                  [--max-blocks N] [--max-seconds S] [--poll-ms MS] [--max-retries N]
                  [--genesis-hash HEX] [--nvrtc PATH] [--json]
+                 [--log-file PATH] [--log-max-mb N] [--log-keep N]
   bbc-miner bench [--algo progpow|dev] [--backend cpu|cuda|opencl] [--device N] [--nvrtc PATH]
                   [--threads N] [--seconds S] [--height H]
                   [--params bbc|ref|cnt_cache=12,cnt_math=20,cnt_dag=64,period=4,dag_mib=3072,cache_mib=48]
@@ -41,6 +42,10 @@ USAGE:
   bbc-miner kernel --check [--height H] [--cases N] [--json] (CPU check vs the verifier)
   bbc-miner devices --backend cuda|opencl [--nvrtc PATH] [--json]
   bbc-miner info [--json]
+  bbc-miner --version | --help
+
+--log-file: also append every event as a JSON line to PATH, rotated by size
+(--log-max-mb, default 10; --log-keep older files, default 5).
 
 The miner needs only a payout ADDRESS. It never asks for, reads or stores a private key.
 --rpc must be a loopback address (plain HTTP); tunnel a remote node to localhost.
@@ -102,13 +107,18 @@ impl Flags {
     }
 }
 
-/// Network of a payout address, from its bech32m prefix. Mainnet is refused (not
-/// launched).
+/// Network of a payout address, from its bech32m prefix. Mainnet (`bbc1...`) only in a
+/// build that pins the mainnet genesis ([`bbc_types::params::mainnet_launched`]).
 pub fn payout(addr: &str) -> Result<(Network, Address), MinerError> {
     for n in [Network::Testnet, Network::Regtest] {
         if let Ok(a) = Address::decode(addr, n) {
             return Ok((n, a));
         }
+    }
+    if let Ok(a) = Address::decode(addr, Network::Mainnet)
+        && bbc_types::params::mainnet_launched()
+    {
+        return Ok((Network::Mainnet, a));
     }
     if Address::decode(addr, Network::Mainnet).is_ok() {
         return Err(MinerError::Config(
@@ -136,7 +146,9 @@ pub fn network_name(n: Network) -> &'static str {
 pub fn chain_params(n: Network) -> ChainParams {
     match n {
         Network::Regtest => ChainParams::regtest(),
-        Network::Testnet | Network::Mainnet => ChainParams::testnet(),
+        Network::Testnet => ChainParams::testnet(),
+        // `payout` returns Mainnet only when this build pins the mainnet genesis.
+        Network::Mainnet => ChainParams::mainnet(),
     }
 }
 
@@ -217,7 +229,15 @@ pub fn run(args: &[String]) -> i32 {
         Some((c, r)) => (c.as_str(), r),
         None => ("help", &[][..]),
     };
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return exit::OK;
+    }
     let r = match cmd {
+        "--version" | "-V" | "version" => {
+            println!("bbc-miner {}", env!("CARGO_PKG_VERSION"));
+            Ok(exit::OK)
+        }
         "mine" => mine(rest, out),
         "bench" => bench(rest, out),
         "selftest" => selftest(rest, out),
@@ -373,8 +393,26 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
             "--genesis-hash",
             "--nvrtc",
             "--json",
+            "--log-file",
+            "--log-max-mb",
+            "--log-keep",
         ],
     )?;
+    if let Some(path) = f.get("--log-file") {
+        let mb: u64 = f.num("--log-max-mb", 10u64)?;
+        let keep: u32 = f.num("--log-keep", bbc_logfile::DEFAULT_KEEP)?;
+        if !(1..=1024).contains(&mb) || keep > bbc_logfile::MAX_KEEP {
+            return Err(MinerError::Usage(
+                "--log-max-mb 1..=1024, --log-keep 0..=100".into(),
+            ));
+        }
+        crate::telemetry::log_to_file(path, mb.saturating_mul(1024 * 1024), keep)
+            .map_err(|e| MinerError::Config(format!("--log-file {path}: {e}")))?;
+    } else if f.get("--log-max-mb").is_some() || f.get("--log-keep").is_some() {
+        return Err(MinerError::Usage(
+            "--log-max-mb / --log-keep need --log-file".into(),
+        ));
+    }
     if f.has("--allow-remote") {
         return Err(MinerError::Config(
             "--allow-remote was removed: getwork is plain HTTP and is only allowed to a \
@@ -955,9 +993,14 @@ fn info(args: &[String]) -> Result<i32, MinerError> {
     let v = serde_json::json!({
         "name": "bbc-miner",
         "version": env!("CARGO_PKG_VERSION"),
-        "status": "testnet/regtest only; mainnet not launched; ProgPoW parameters PROPOSED (D7)",
+        "status": if bbc_types::params::mainnet_launched() {
+            "beta mainnet, testnet and regtest"
+        } else {
+            "testnet/regtest only; mainnet genesis not pinned in this build"
+        },
+        "mainnet": bbc_types::params::mainnet_launched(),
         "algo": "progpow-0.9.4-bbc",
-        "networks": { "testnet": "tbbc1", "regtest": "rbbc1 (dev-sha3 PoW)" },
+        "networks": { "mainnet": "bbc1", "testnet": "tbbc1", "regtest": "rbbc1 (dev-sha3 PoW)" },
         "progpow_params": {
             "epoch_length": p.epoch_length, "period_length": p.period_length,
             "cnt_dag": p.cnt_dag, "cnt_cache": p.cnt_cache, "cnt_math": p.cnt_math,
@@ -998,10 +1041,13 @@ mod tests {
             payout(&a.encode(Network::Regtest)).unwrap().0,
             Network::Regtest
         );
-        assert!(matches!(
-            payout(&a.encode(Network::Mainnet)),
-            Err(MinerError::Config(_))
-        ));
+        let m = payout(&a.encode(Network::Mainnet));
+        if bbc_types::params::mainnet_launched() {
+            assert_eq!(m.unwrap().0, Network::Mainnet);
+            assert_eq!(chain_params(Network::Mainnet), ChainParams::mainnet());
+        } else {
+            assert!(matches!(m, Err(MinerError::Config(_))));
+        }
         assert!(payout("tbbc1notanaddress").is_err());
         assert!(payout("").is_err());
     }

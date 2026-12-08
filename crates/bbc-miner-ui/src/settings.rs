@@ -48,6 +48,7 @@ pub fn parse_network(s: &str) -> Result<Network, String> {
     match s {
         "testnet" => Ok(Network::Testnet),
         "regtest" => Ok(Network::Regtest),
+        "mainnet" if bbc_types::params::mainnet_launched() => Ok(Network::Mainnet),
         "mainnet" => Err(
             "Mainnet is not launched yet (there is no mainnet genesis). Use testnet or regtest."
                 .into(),
@@ -65,23 +66,22 @@ pub fn parse_address(addr: &str, network: Network) -> Result<Address, String> {
     if let Ok(parsed) = Address::decode(a, network) {
         return Ok(parsed);
     }
-    if Address::decode(a, Network::Mainnet).is_ok() {
+    if Address::decode(a, Network::Mainnet).is_ok() && !bbc_types::params::mainnet_launched() {
         return Err(
             "That is a mainnet (bbc1...) address, but BBC mainnet is not launched. Use a \
              testnet (tbbc1...) or regtest (rbbc1...) address."
                 .into(),
         );
     }
-    let other = if network == Network::Testnet {
-        Network::Regtest
-    } else {
-        Network::Testnet
-    };
-    if Address::decode(a, other).is_ok() {
+    let others = [Network::Mainnet, Network::Testnet, Network::Regtest];
+    if others
+        .iter()
+        .any(|o| *o != network && Address::decode(a, *o).is_ok())
+    {
         return Err("that address belongs to a different network than the one selected".into());
     }
     Err(
-        "that is not a valid BBC address (testnet addresses start with tbbc1, regtest with rbbc1)"
+        "that is not a valid BBC address (mainnet addresses start with bbc1, testnet with tbbc1, regtest with rbbc1)"
             .into(),
     )
 }
@@ -357,6 +357,17 @@ mod tests {
 
     #[test]
     fn mainnet_is_refused_everywhere() {
+        if bbc_types::params::mainnet_launched() {
+            // Launch build: mainnet is a normal network with bbc1 addresses.
+            let s = Settings {
+                network: "mainnet".into(),
+                address: Some(addr(Network::Mainnet)),
+                ..Settings::default()
+            };
+            assert!(s.validate().is_ok());
+            assert!(parse_address(&addr(Network::Testnet), Network::Mainnet).is_err());
+            return;
+        }
         let mut s = Settings {
             network: "mainnet".into(),
             ..Settings::default()

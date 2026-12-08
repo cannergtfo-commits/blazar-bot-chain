@@ -139,8 +139,8 @@ fn official_params(network: &str) -> Option<ChainParams> {
     match network {
         "regtest" => Some(ChainParams::regtest()),
         "testnet" => Some(ChainParams::testnet()),
-        // Only once a release pins the mainnet genesis (it is not launched).
-        "mainnet" => bbc_types::params::MAINNET_GENESIS_TIMESTAMP.map(|_| ChainParams::mainnet()),
+        // Only in a build that pins the mainnet genesis (timestamp and headline).
+        "mainnet" => bbc_types::params::mainnet_launched().then(ChainParams::mainnet),
         _ => None,
     }
 }

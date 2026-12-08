@@ -187,8 +187,8 @@ impl NetState {
     /// Empty state.
     pub fn new(cfg: &NodeConfig, seed: u64) -> Self {
         let mut addrman = AddrMan::new(AddrManLimits::default(), seed);
-        for s in &cfg.seeds {
-            addrman.add_seed(*s);
+        for s in cfg.effective_seeds() {
+            addrman.add_seed(s);
         }
         NetState {
             peers: HashMap::new(),

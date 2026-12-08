@@ -5,7 +5,7 @@ use bbc_miner_ui::{VERSION, miner, settings};
 use std::path::PathBuf;
 
 const HELP: &str = "\
-BBC Miner (Blazar Bot Chain), testnet / regtest only
+BBC Miner (Blazar Bot Chain): mining and wallet app (mainnet only in a launch build)
 
 USAGE:
   bbc-miner-ui [--port N] [--data-dir PATH] [--no-browser]

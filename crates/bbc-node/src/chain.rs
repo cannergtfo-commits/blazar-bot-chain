@@ -67,6 +67,13 @@ pub fn genesis_header(params: &ChainParams, timestamp: u64, state: &MemoryState)
         mix_hash: Hash32::ZERO,
     };
     h.tx_root = bbc_crypto::hash::merkle_root(&tx_root_leaves(params.chain_id, 0, &[], &[]));
+    // Mainnet only: the launch headline is committed in the genesis `mix_hash` (the genesis
+    // has no PoW, so the field is free). Testnet / regtest keep ZERO (ids unchanged).
+    if params.network == bbc_types::Network::Mainnet
+        && let Some(m) = bbc_types::params::MAINNET_GENESIS_MESSAGE
+    {
+        h.mix_hash = bbc_types::params::genesis_message_commitment(m);
+    }
     h
 }
 

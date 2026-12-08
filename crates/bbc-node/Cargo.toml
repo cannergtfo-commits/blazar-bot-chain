@@ -35,6 +35,7 @@ thiserror.workspace = true
 getrandom.workspace = true
 sha3.workspace = true
 tracing.workspace = true
+bbc-logfile = { path = "../bbc-logfile" }
 serde_json.workspace = true
 
 [dev-dependencies]

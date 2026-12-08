@@ -3,6 +3,9 @@
 //!
 //! * Configured by `[log]` in the node TOML (`filter`, `format`), overridden by the
 //!   environment: `BBC_LOG` (filter) and `BBC_LOG_FORMAT` (`text` | `json`).
+//! * Output: stderr by default (systemd / journald, or a terminal). With `log.file` set,
+//!   lines go to that file instead, rotated by size (`max_file_mb`, default 10; `keep_files`
+//!   older files, default 5, so at most ~60 MB). A relative `file` is inside `data_dir`.
 //! * Filter syntax: comma-separated `level` or `target=level` directives
 //!   (`off|error|warn|info|debug|trace`), longest target prefix wins, e.g.
 //!   `info,bbc_node::net=debug`. Bounded: at most 32 directives, 512 bytes.
@@ -50,6 +53,12 @@ pub struct LogConfig {
     pub filter: String,
     /// `text` (default) or `json`.
     pub format: String,
+    /// Log file (`None`, default: stderr). Relative paths are inside `data_dir`.
+    pub file: Option<std::path::PathBuf>,
+    /// Rotate the log file when it would pass this many MiB (1..=1024, default 10).
+    pub max_file_mb: u64,
+    /// Rotated files kept next to it (`file.1` .. `file.N`; 0..=100, default 5).
+    pub keep_files: u32,
 }
 
 impl Default for LogConfig {
@@ -57,6 +66,9 @@ impl Default for LogConfig {
         LogConfig {
             filter: "info".into(),
             format: "text".into(),
+            file: None,
+            max_file_mb: bbc_logfile::DEFAULT_MAX_BYTES / (1024 * 1024),
+            keep_files: bbc_logfile::DEFAULT_KEEP,
         }
     }
 }
@@ -84,6 +96,15 @@ impl LogConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
         self.parsed_format()?;
         Filter::parse(&self.filter)?;
+        if !(1..=1024).contains(&self.max_file_mb) {
+            return Err("log.max_file_mb (1..=1024)");
+        }
+        if self.keep_files > bbc_logfile::MAX_KEEP {
+            return Err("log.keep_files (0..=100)");
+        }
+        if self.file.as_ref().is_some_and(|f| f.as_os_str().is_empty()) {
+            return Err("log.file (empty path)");
+        }
         Ok(())
     }
 
@@ -405,13 +426,40 @@ impl<W: Write + Send + 'static> Subscriber for Logger<W> {
     fn exit(&self, _: &Id) {}
 }
 
-/// Install the global logger (stderr). Call once, before the node starts.
-pub fn init(cfg: &LogConfig) -> Result<(), &'static str> {
+/// Where `cfg.file` points (relative paths are inside `data_dir`), if set.
+pub fn log_path(cfg: &LogConfig, data_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let f = cfg.file.as_ref()?;
+    Some(match data_dir {
+        Some(d) if f.is_relative() => d.join(f),
+        _ => f.clone(),
+    })
+}
+
+/// The log sink for `cfg`: stderr, or the size-rotated `log.file`.
+pub fn writer(
+    cfg: &LogConfig,
+    data_dir: Option<&std::path::Path>,
+) -> Result<Box<dyn Write + Send>, String> {
+    match log_path(cfg, data_dir) {
+        None => Ok(Box::new(std::io::stderr())),
+        Some(p) => {
+            let max = cfg.max_file_mb.saturating_mul(1024 * 1024);
+            bbc_logfile::RotatingFile::open(&p, max, cfg.keep_files)
+                .map(|f| Box::new(f) as Box<dyn Write + Send>)
+                .map_err(|e| format!("cannot open log file {}: {e}", p.display()))
+        }
+    }
+}
+
+/// Install the global logger (stderr, or `log.file` with rotation). Call once, before
+/// the node starts.
+pub fn init(cfg: &LogConfig, data_dir: Option<&std::path::Path>) -> Result<(), String> {
     let c = cfg.with_env();
-    let filter = Filter::parse(&c.filter)?;
-    let format = c.parsed_format()?;
-    tracing::subscriber::set_global_default(Logger::new(filter, format, std::io::stderr()))
-        .map_err(|_| "logger already installed")
+    let filter = Filter::parse(&c.filter).map_err(str::to_string)?;
+    let format = c.parsed_format().map_err(str::to_string)?;
+    let out = writer(&c, data_dir)?;
+    tracing::subscriber::set_global_default(Logger::new(filter, format, out))
+        .map_err(|_| "logger already installed".to_string())
 }
 
 /// Token bucket for log lines of remote-triggerable events.
@@ -551,11 +599,60 @@ mod tests {
         assert!(
             LogConfig {
                 filter: "info".into(),
-                format: "xml".into()
+                format: "xml".into(),
+                ..LogConfig::default()
             }
             .validate()
             .is_err()
         );
+        for (mb, keep) in [(0, 5), (1025, 5), (10, 101)] {
+            let c = LogConfig {
+                max_file_mb: mb,
+                keep_files: keep,
+                ..LogConfig::default()
+            };
+            assert!(c.validate().is_err(), "{mb} {keep}");
+        }
+        let d = LogConfig::default();
+        assert_eq!(
+            (d.max_file_mb, d.keep_files, d.file.is_none()),
+            (10, 5, true)
+        );
+    }
+
+    #[test]
+    fn log_file_is_relative_to_the_data_dir_and_rotates() {
+        let c = LogConfig {
+            file: Some("logs/node.log".into()),
+            ..LogConfig::default()
+        };
+        let dir = std::env::temp_dir().join(format!("bbc-node-log-{}", std::process::id()));
+        assert_eq!(log_path(&c, Some(&dir)), Some(dir.join("logs/node.log")));
+        assert_eq!(log_path(&c, None), Some("logs/node.log".into()));
+        let abs = std::env::temp_dir().join("x.log");
+        let c2 = LogConfig {
+            file: Some(abs.clone()),
+            ..LogConfig::default()
+        };
+        assert_eq!(log_path(&c2, Some(&dir)), Some(abs));
+        assert_eq!(log_path(&LogConfig::default(), Some(&dir)), None);
+        // The sink writes there, rotating at max_file_mb.
+        let c3 = LogConfig {
+            max_file_mb: 1,
+            keep_files: 2,
+            ..c
+        };
+        let mut w = writer(&c3, Some(&dir)).unwrap();
+        let line = format!("{}\n", "x".repeat(1023));
+        for _ in 0..2_100 {
+            w.write_all(line.as_bytes()).unwrap();
+        }
+        w.flush().unwrap();
+        let p = dir.join("logs/node.log");
+        assert!(p.exists() && dir.join("logs/node.log.1").exists());
+        assert!(dir.join("logs/node.log.2").exists() && !dir.join("logs/node.log.3").exists());
+        assert!(std::fs::metadata(&p).unwrap().len() <= 1024 * 1024);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

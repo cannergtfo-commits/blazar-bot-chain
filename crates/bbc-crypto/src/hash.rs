@@ -110,6 +110,9 @@ pub mod tags {
     pub const NODE_ID: &str = "BBC/v1/node-id";
     /// Mining template id served by `bbc_getWork` (node-local, not consensus).
     pub const WORK_TEMPLATE: &str = "BBC/v1/work-template";
+    /// Mainnet genesis headline: `mix_hash` of the mainnet genesis header is
+    /// `H(GENESIS_MESSAGE, message bytes)` (`bbc_types::params::MAINNET_GENESIS_MESSAGE`).
+    pub const GENESIS_MESSAGE: &str = "BBC/v1/genesis-message";
 }
 
 /// `SHA3-256(len(tag) || tag || part_0 || part_1 || ...)`.

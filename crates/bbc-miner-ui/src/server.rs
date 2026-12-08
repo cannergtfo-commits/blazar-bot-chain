@@ -656,8 +656,13 @@ impl App {
             "data_dir": self.data.display().to_string(),
             "data_dir_warning": settings::data_dir_warning(&self.data),
             "networks": [
-                { "id": "mainnet", "label": "Mainnet", "enabled": false,
-                  "note": "Not launched yet: there is no mainnet genesis." },
+                if bbc_types::params::mainnet_launched() {
+                    json!({ "id": "mainnet", "label": "Mainnet (beta)", "enabled": true,
+                      "note": "Beta mainnet. Coins are kept; mined coins unlock after 120 blocks." })
+                } else {
+                    json!({ "id": "mainnet", "label": "Mainnet", "enabled": false,
+                      "note": "Not in this build: the mainnet genesis is not pinned." })
+                },
                 { "id": "testnet", "label": "Testnet", "enabled": true,
                   "note": "Test coins have no value and may be reset." },
                 { "id": "regtest", "label": "Regtest", "enabled": true,
@@ -999,6 +1004,7 @@ fn create_wallet_in_helper(
     let network = match net {
         bbc_crypto::Network::Testnet => "testnet",
         bbc_crypto::Network::Regtest => "regtest",
+        bbc_crypto::Network::Mainnet if bbc_types::params::mainnet_launched() => "mainnet",
         _ => return Err("that network is not available".into()),
     };
     let mut cmd = std::process::Command::new(exe);

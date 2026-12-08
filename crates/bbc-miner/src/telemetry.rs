@@ -7,7 +7,30 @@
 
 use serde::Serialize;
 use std::io::Write;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// `mine --log-file`: every event is also appended here as a JSON line (size-rotated).
+static LOG_FILE: OnceLock<Mutex<bbc_logfile::RotatingFile>> = OnceLock::new();
+
+/// Also write every event to `path` (JSON lines, rotated at `max_bytes`, `keep` old
+/// files). Once per process.
+pub fn log_to_file(path: &str, max_bytes: u64, keep: u32) -> std::io::Result<()> {
+    let f = bbc_logfile::RotatingFile::open(path, max_bytes, keep)?;
+    LOG_FILE
+        .set(Mutex::new(f))
+        .map_err(|_| std::io::Error::other("log file already set"))
+}
+
+fn to_log_file(e: &Event) {
+    if let Some(m) = LOG_FILE.get() {
+        let mut line = to_line(e);
+        line.push('\n');
+        let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.flush();
+    }
+}
 
 /// Telemetry schema version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -186,6 +209,7 @@ pub struct Out {
 impl Out {
     /// Emit `e` (JSON to stdout, or a human line: errors to stderr).
     pub fn emit(&self, e: &Event) {
+        to_log_file(e);
         if self.json {
             let mut o = std::io::stdout().lock();
             let _ = writeln!(o, "{}", to_line(e));

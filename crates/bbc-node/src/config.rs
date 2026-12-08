@@ -235,6 +235,21 @@ impl RpcLimits {
     }
 }
 
+/// Built-in mainnet seed nodes (`host:port`, UDP/QUIC). The project seed on the droplet
+/// (64.23.185.55). It is firewalled to known addresses until the owner opens it to the
+/// public; nodes that cannot reach it simply keep their own `connect` / `seeds`.
+pub const MAINNET_SEEDS: &[&str] = &["64.23.185.55:18645"];
+
+/// Built-in seeds for `network` (mainnet only; testnet and regtest have none, so a
+/// rehearsal or devnet never dials the mainnet seed by accident).
+pub fn default_seeds(network: &str) -> Vec<SocketAddr> {
+    let list: &[&str] = match network {
+        "mainnet" => MAINNET_SEEDS,
+        _ => &[],
+    };
+    list.iter().filter_map(|s| s.parse().ok()).collect()
+}
+
 /// Node configuration.
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -300,8 +315,12 @@ pub struct NodeConfig {
     pub log: crate::logging::LogConfig,
     /// Peers to always keep connected (exempt from the netgroup rule).
     pub connect: Vec<SocketAddr>,
-    /// Seed addresses for the address manager.
+    /// Seed addresses for the address manager (added to the network's built-in seeds,
+    /// [`default_seeds`], unless `default_seeds = false`).
     pub seeds: Vec<SocketAddr>,
+    /// Also use the network's built-in seeds (mainnet: the project's seed node). Default
+    /// `true`; set `false` on a private network or on the seed node itself.
+    pub default_seeds: bool,
     /// Accept inbound connections.
     pub listen: bool,
     /// Optional checkpoint floor `(height, block id hex)`: no fork below it is accepted
@@ -351,6 +370,7 @@ impl Default for NodeConfig {
             log: crate::logging::LogConfig::default(),
             connect: Vec::new(),
             seeds: Vec::new(),
+            default_seeds: true,
             listen: true,
             checkpoint: None,
             min_chain_work: None,
@@ -387,6 +407,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("log", &self.log)
             .field("connect", &self.connect)
             .field("seeds", &self.seeds)
+            .field("default_seeds", &self.default_seeds)
             .field("listen", &self.listen)
             .field("checkpoint", &self.checkpoint)
             .field("min_chain_work", &self.min_chain_work)
@@ -414,9 +435,10 @@ pub enum ConfigError {
     /// Unsupported network.
     #[error("unsupported network {0:?} (use regtest, testnet or mainnet)")]
     Network(String),
-    /// Mainnet is not launched: this release pins no mainnet genesis.
+    /// Mainnet is not launched: this build does not pin the full mainnet genesis
+    /// (timestamp and headline, `bbc_types::params::mainnet_launched`).
     #[error(
-        "mainnet is not launched: this release pins no mainnet genesis (docs/BETA-MAINNET-CHECKLIST.md)"
+        "mainnet is not launched in this build: its genesis (timestamp and headline) is not pinned (docs/BETA-MAINNET-CHECKLIST.md)"
     )]
     MainnetNotPinned,
     /// A testnet config still sets the pre-regenesis genesis timestamp (PB-10).
@@ -509,10 +531,10 @@ impl NodeConfig {
         match self.network.as_str() {
             "regtest" => Ok(bbc_types::params::ChainParams::regtest()),
             "testnet" => Ok(bbc_types::params::ChainParams::testnet()),
-            "mainnet" => match bbc_types::params::MAINNET_GENESIS_TIMESTAMP {
-                Some(_) => Ok(bbc_types::params::ChainParams::mainnet()),
-                None => Err(ConfigError::MainnetNotPinned),
-            },
+            "mainnet" if bbc_types::params::mainnet_launched() => {
+                Ok(bbc_types::params::ChainParams::mainnet())
+            }
+            "mainnet" => Err(ConfigError::MainnetNotPinned),
             other => Err(ConfigError::Network(other.to_string())),
         }
     }
@@ -521,7 +543,9 @@ impl NodeConfig {
     pub fn genesis_time(&self) -> Result<u64, ConfigError> {
         use bbc_types::params as p;
         match (self.network.as_str(), self.genesis_timestamp) {
-            ("mainnet", 0) => p::MAINNET_GENESIS_TIMESTAMP.ok_or(ConfigError::MainnetNotPinned),
+            ("mainnet", 0) => p::MAINNET_GENESIS_TIMESTAMP
+                .filter(|_| p::mainnet_launched())
+                .ok_or(ConfigError::MainnetNotPinned),
             ("mainnet", _) => Err(ConfigError::Range(
                 "genesis_timestamp cannot be overridden on mainnet",
             )),
@@ -549,6 +573,20 @@ impl NodeConfig {
         let padded = format!("{t:0>64}");
         let bytes = hex::decode(padded).map_err(|_| ConfigError::Range("min_chain_work"))?;
         Ok(bbc_types::U256::from_be_slice(&bytes))
+    }
+
+    /// Seeds the address manager starts from: `seeds`, then the network's built-in
+    /// [`default_seeds`] (unless `default_seeds = false`), without duplicates.
+    pub fn effective_seeds(&self) -> Vec<SocketAddr> {
+        let mut v = self.seeds.clone();
+        if self.default_seeds {
+            for s in default_seeds(&self.network) {
+                if !v.contains(&s) {
+                    v.push(s);
+                }
+            }
+        }
+        v
     }
 
     /// Reject out-of-range limits (no limit can be disabled by setting it to 0 or huge).
@@ -762,6 +800,27 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_has_the_project_seed_and_others_none() {
+        let seed: SocketAddr = "64.23.185.55:18645".parse().unwrap();
+        assert_eq!(default_seeds("mainnet"), vec![seed]);
+        assert!(default_seeds("testnet").is_empty() && default_seeds("regtest").is_empty());
+        let m = NodeConfig {
+            network: "mainnet".into(),
+            seeds: vec![seed, "10.0.0.1:18645".parse().unwrap()],
+            ..NodeConfig::default()
+        };
+        assert_eq!(m.effective_seeds().len(), 2); // no duplicate
+        let off = NodeConfig {
+            network: "mainnet".into(),
+            default_seeds: false,
+            ..NodeConfig::default()
+        };
+        assert!(off.effective_seeds().is_empty());
+        let t = NodeConfig::from_toml("network = \"testnet\"\ndefault_seeds = false").unwrap();
+        assert!(!t.default_seeds);
+    }
+
+    #[test]
     fn genesis_time_is_pinned_per_network() {
         use bbc_types::params as p;
         let r = NodeConfig::from_toml("network = \"regtest\"").unwrap();
@@ -774,8 +833,18 @@ mod tests {
         let d =
             NodeConfig::from_toml("network = \"testnet\"\ngenesis_timestamp = 1800000000").unwrap();
         assert_eq!(d.genesis_time().unwrap(), 1_800_000_000);
-        // Never on mainnet (and mainnet is not pinned in this release).
-        assert_eq!(p::MAINNET_GENESIS_TIMESTAMP, None);
+        // Never on mainnet. Mainnet is pinned to 2026-12-13T21:00:00Z, but it starts only
+        // once the headline is pinned too.
+        assert_eq!(p::MAINNET_GENESIS_TIMESTAMP, Some(1_797_195_600));
+        let mn = NodeConfig {
+            network: "mainnet".into(),
+            ..NodeConfig::default()
+        };
+        if p::mainnet_launched() {
+            assert_eq!(mn.genesis_time().unwrap(), 1_797_195_600);
+        } else {
+            assert_eq!(mn.genesis_time(), Err(ConfigError::MainnetNotPinned));
+        }
         let m = NodeConfig {
             network: "mainnet".into(),
             genesis_timestamp: 1_800_000_000,
@@ -808,11 +877,15 @@ mod tests {
 
     #[test]
     fn bad_values_and_unknown_keys_rejected() {
-        // Mainnet is not launched: refused until a release pins its genesis.
-        assert!(matches!(
-            NodeConfig::from_toml("network = \"mainnet\""),
-            Err(ConfigError::MainnetNotPinned)
-        ));
+        // Mainnet is refused until this build pins its whole genesis (time and headline).
+        if !bbc_types::params::mainnet_launched() {
+            assert!(matches!(
+                NodeConfig::from_toml("network = \"mainnet\""),
+                Err(ConfigError::MainnetNotPinned)
+            ));
+        } else {
+            assert!(NodeConfig::from_toml("network = \"mainnet\"").is_ok());
+        }
         assert!(matches!(
             NodeConfig::from_toml("network = \"devnet\""),
             Err(ConfigError::Network(_))

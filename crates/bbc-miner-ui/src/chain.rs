@@ -80,7 +80,7 @@ pub fn parse_balance(v: &Value) -> Option<Balance> {
     })
 }
 
-/// Chain parameters for a wallet network (mainnet is not offered).
+/// Chain parameters for a wallet network (mainnet only in a launch build).
 pub fn params_for(n: Network) -> ChainParams {
     bbc_miner::cli::chain_params(n)
 }

@@ -1,43 +1,92 @@
 //! `bbc-node`: Blazar Bot Chain full node.
 //!
-//! `bbc-node [--config node.toml] [--network regtest|testnet]`. Refuses mainnet (there is
-//! no mainnet). Prints one JSON status line at start-up.
+//! `bbc-node [--config node.toml] [--network mainnet|testnet|regtest]`, see
+//! [`bbc_node::cli::USAGE`]. Unknown options are refused (exit 2). Mainnet starts only in a
+//! build that pins its genesis. Prints one JSON status line at start-up.
 
+use bbc_node::cli::{Command, USAGE};
 use bbc_node::{Node, NodeConfig};
 use std::sync::Arc;
-
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i.saturating_add(1)))
-        .cloned()
-}
 
 fn fail(msg: &str) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(2);
 }
 
+/// `--print-genesis`: the network's genesis id from the config, without a data dir,
+/// networking or a logger.
+fn print_genesis(mut cfg: NodeConfig) {
+    cfg.data_dir = None;
+    let node = Node::new(cfg.clone()).unwrap_or_else(|e| fail(&e.to_string()));
+    let g = node.chain.lock().map(|c| c.genesis().clone());
+    let g = g.unwrap_or_else(|_| fail("chain lock poisoned"));
+    let message = match (
+        cfg.network.as_str(),
+        bbc_types::params::MAINNET_GENESIS_MESSAGE,
+    ) {
+        ("mainnet", Some(m)) => serde_json::Value::from(m),
+        _ => serde_json::Value::Null,
+    };
+    let out = serde_json::json!({
+        "network": cfg.network,
+        "chain_id": g.chain_id,
+        "genesis_id": g.id().to_hex(),
+        "timestamp": g.timestamp,
+        "message": message,
+        "mix_hash": g.mix_hash.to_hex(),
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    println!("{out}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut cfg = match arg(&args, "--config") {
+    let (config, network, only_genesis) = match bbc_node::cli::parse(&args) {
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            return;
+        }
+        Ok(Command::Version) => {
+            println!("bbc-node {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(Command::Run {
+            config,
+            network,
+            print_genesis,
+        }) => (config, network, print_genesis),
+        Err(e) => {
+            eprintln!("error: {e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let mut cfg = match config {
         Some(p) => {
-            let s = std::fs::read_to_string(&p).unwrap_or_else(|_| fail("cannot read config"));
+            let s = std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| fail(&format!("cannot read config {p}: {e}")));
             NodeConfig::from_toml(&s).unwrap_or_else(|e| fail(&e.to_string()))
         }
         None => NodeConfig::default(),
     };
-    if let Some(n) = arg(&args, "--network") {
-        if n == "mainnet" {
-            fail("mainnet does not exist yet; refusing to start");
-        }
+    if let Some(n) = network {
         cfg.network = n;
+        if cfg.network != "regtest" {
+            // The default max_reorg_depth depends on the network (config.rs).
+            cfg.limits.max_reorg_depth = cfg
+                .limits
+                .max_reorg_depth
+                .max(bbc_node::config::default_max_reorg_depth(&cfg.network));
+        }
     }
     if let Err(e) = cfg.validate() {
         fail(&e.to_string());
     }
-    if let Err(e) = bbc_node::logging::init(&cfg.log) {
-        fail(e);
+    if only_genesis {
+        print_genesis(cfg);
+        return;
+    }
+    if let Err(e) = bbc_node::logging::init(&cfg.log, cfg.data_dir.as_deref()) {
+        fail(&e);
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

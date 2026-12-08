@@ -29,6 +29,7 @@ bbc-pow.workspace = true
 bbc-miner-gpu = { path = "../bbc-miner-gpu" }
 serde.workspace = true
 serde_json.workspace = true
+bbc-logfile = { path = "../bbc-logfile" }
 
 [dev-dependencies]
 bbc-rpc = { path = "../bbc-rpc" }
