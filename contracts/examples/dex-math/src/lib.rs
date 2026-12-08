@@ -21,6 +21,21 @@ pub const FEE_DEN: u128 = 1000;
 pub const MIN_LIQUIDITY: u128 = 1000;
 /// Most tokens in one router path (3 hops).
 pub const MAX_PATH: usize = 4;
+/// Largest reserve a pool may hold of either token: `u128::MAX / FEE_DEN` (~3.4e35 base
+/// units). `amount_out` needs `reserve_in * 1000 + amount_in * 997` to fit in u128; with
+/// both the old reserve and the new reserve (`reserve_in + amount_in`) at most this cap,
+/// that sum is at most `1000 * (reserve_in + amount_in)` and always fits. The factory
+/// enforces the cap on every deposit and swap, so a pool can never reach a state where one
+/// swap direction is frozen by overflow (DX-04).
+pub const MAX_RESERVE: u128 = u128::MAX / FEE_DEN;
+
+/// `Ok(v)` if `v <= MAX_RESERVE`, else `Overflow`.
+pub fn check_reserve(v: u128) -> Result<u128> {
+    if v > MAX_RESERVE {
+        return Err(Error::Overflow);
+    }
+    Ok(v)
+}
 
 /// Full 128x128 -> 256-bit product as `(hi, lo)`.
 pub fn mul_wide(a: u128, b: u128) -> (u128, u128) {
@@ -181,6 +196,23 @@ mod tests {
                 assert!(amount_out(need, rin, rout).unwrap() >= out);
             }
         }
+    }
+
+    #[test]
+    fn reserve_cap_keeps_amount_out_in_range() {
+        assert_eq!(MAX_RESERVE, u128::MAX / 1000);
+        assert_eq!(check_reserve(MAX_RESERVE), Ok(MAX_RESERVE));
+        assert_eq!(check_reserve(MAX_RESERVE + 1), Err(Error::Overflow));
+        // A swap whose input and new reserve both respect the cap never overflows, even
+        // with the input reserve at the cap and the largest input that keeps it there.
+        assert!(amount_out(1, MAX_RESERVE - 1, 10u128.pow(20)).is_ok());
+        assert!(amount_out(MAX_RESERVE / 2, MAX_RESERVE / 2, u128::MAX / 2).is_ok());
+        assert!(amount_out(MAX_RESERVE, 1, u128::MAX / 2).is_ok());
+        // Past the cap the raw math overflows: this is what the factory refuses up front.
+        assert_eq!(
+            amount_out(1000, MAX_RESERVE + 1, 10u128.pow(20)),
+            Err(Error::Overflow)
+        );
     }
 
     #[test]

@@ -7,6 +7,12 @@
 //! shares live in the factory; remove liquidity by calling the factory's
 //! `remove_liquidity` directly (it burns the caller's own shares).
 //!
+//! Standard tokens only (no fee-on-transfer or rebasing tokens), non-payable (a non-zero
+//! call value is rejected on every entry), and `to` may not be the factory or the router.
+//! `amounts_out` and the factory's `reserves` are spot values, not an oracle (see the
+//! factory docs). Removing liquidity has no router entry (hence no router deadline): the
+//! factory burns the caller's own shares.
+//!
 //! Entry points (little-endian args, no trailing bytes):
 //! * `init(factory [32])`: once, at deploy.
 //! * `add_liquidity(a [32], b [32], want_a u128, want_b u128, min_a u128, min_b u128,
@@ -27,6 +33,25 @@ use bbc_contract_sdk::{Addr, Error, Host, Result};
 use bbc_example_dex_math as m;
 
 const K_FACTORY: &[u8] = b"F";
+
+/// Every entry is non-payable: native BBC sent with a call would be locked forever (no
+/// entry can send native value out), so it is refused up front (DX-01).
+fn no_value(h: &impl Host) -> Result<()> {
+    if h.value() != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// Refuse the factory and the router itself as a recipient. Tokens (or LP shares) sent
+/// there are not delivered to anyone: the factory books what it holds above its reserves
+/// as the *next caller's* input, and the router has no way to forward anything (DX-03).
+fn check_recipient(h: &impl Host, factory: &Addr, to: &Addr) -> Result<()> {
+    if to == factory || *to == h.self_address() {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
+}
 
 fn args<const N: usize>(h: &impl Host) -> Result<([u8; N], usize)> {
     let mut buf = [0u8; N];
@@ -94,6 +119,7 @@ fn read_path<'a>(r: &mut Reader<'a>) -> Result<([Addr; m::MAX_PATH], usize)> {
 
 /// `init(factory)`.
 pub fn init(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     if get_array::<32>(h, K_FACTORY)?.is_some() {
         return Err(Error::InvalidState);
     }
@@ -107,6 +133,7 @@ pub fn init(h: &mut impl Host) -> Result<()> {
 
 /// `factory() -> [32]`.
 pub fn factory(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let f = factory_addr(h)?;
     h.set_return(&f);
     Ok(())
@@ -114,6 +141,7 @@ pub fn factory(h: &mut impl Host) -> Result<()> {
 
 /// `add_liquidity(a, b, want_a, want_b, min_a, min_b, to, deadline) -> (used_a, used_b, shares)`.
 pub fn add_liquidity(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<168>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (a, b) = (r.addr()?, r.addr()?);
@@ -122,6 +150,7 @@ pub fn add_liquidity(h: &mut impl Host) -> Result<()> {
     r.finish()?;
     check_deadline(h, deadline)?;
     let f = factory_addr(h)?;
+    check_recipient(h, &f, &to)?;
     let user = h.caller();
     let (exists, ra, rb) = reserves(h, &f, &a, &b)?;
     if !exists {
@@ -171,6 +200,7 @@ pub fn add_liquidity(h: &mut impl Host) -> Result<()> {
 
 /// `swap_exact_in(amount_in, min_out, to, deadline, n, path) -> out`.
 pub fn swap_exact_in(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<{ 16 + 16 + 32 + 8 + 1 + 32 * m::MAX_PATH }>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (amount_in, min_out, to, deadline) = (r.u128()?, r.u128()?, r.addr()?, r.u64()?);
@@ -181,6 +211,7 @@ pub fn swap_exact_in(h: &mut impl Host) -> Result<()> {
         return Err(Error::InvalidArgument);
     }
     let f = factory_addr(h)?;
+    check_recipient(h, &f, &to)?;
     let user = h.caller();
     let first = path.first().ok_or(Error::Decode)?;
     pull(h, first, &user, &f, amount_in)?;
@@ -209,6 +240,7 @@ pub fn swap_exact_in(h: &mut impl Host) -> Result<()> {
 
 /// `amounts_out(amount_in, n, path) -> [u128; n]`.
 pub fn amounts_out(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<{ 16 + 1 + 32 * m::MAX_PATH }>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let amount_in = r.u128()?;

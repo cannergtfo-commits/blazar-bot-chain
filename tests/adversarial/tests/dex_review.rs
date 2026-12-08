@@ -4,9 +4,12 @@
 //! atomicity, reserve-size limits, reentrancy policy of the fixtures, gas of every router
 //! operation through the real runtime, and the dex-driver's 300k funding-transfer bound.
 //!
-//! Tests named `finding_*` pin a reviewed behaviour (DX- IDs in review-0646f31.md) as it is
-//! on 0646f31; flip them when the behaviour is fixed. Defense-in-depth only: no exploit
-//! payloads, every test passes on 0646f31.
+//! Tests named `finding_*` pin a reviewed behaviour (DX- IDs in review-0646f31.md) as it was
+//! on 0646f31. DX-01, DX-03 and DX-04 are fixed on dex-test, and their tests were flipped to
+//! assert the fixed behaviour (`native_value_sent_to_dex_is_refused`,
+//! `router_refuses_factory_and_itself_as_final_recipient`,
+//! `reserve_cap_is_enforced_on_deposits_and_swaps`). Defense-in-depth only: no exploit
+//! payloads.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -466,32 +469,33 @@ fn stray_deposits_are_taken_by_the_next_caller_and_never_move_reserves() {
     d.books_balance(TA);
 }
 
-/// DX-03: the router accepts the factory as the final recipient. The factory then leaves
-/// the output unbooked (that is how hops chain), so the user's tokens are claimable by the
-/// next caller although the router's `min_out` check passed.
+/// DX-03 (fixed): the router refuses the factory (and itself) as the final recipient, so a
+/// client bug or address mix-up can no longer leave the output unbooked in the factory for
+/// the next caller. The call reverts and nothing moves. A multi-hop path is refused too.
 #[test]
-fn finding_router_accepts_factory_as_final_recipient() {
+fn router_refuses_factory_and_itself_as_final_recipient() {
+    const INVALID_ARGUMENT: u32 = 9;
     let mut d = Dex::new();
     d.add(ALICE, TA, TB, 4_000_000, 4_000_000);
-    let b_bob = d.bal(TB, BOB);
-    let o = d.ok(
-        BOB,
-        R,
-        "swap_exact_in",
-        &Dex::swap_args(10_000, 1, F, &[TA, TB]),
-    );
-    let out = u(&o);
-    assert!(out > 0);
-    assert_eq!(d.bal(TB, BOB), b_bob, "Bob received nothing");
-    assert_eq!(
-        d.bal(TB, F) - d.held(TB),
-        out,
-        "output left unbooked in the factory"
-    );
-    // anyone can now take it as a swap input
-    let (eve_out, _) = d.swap(EVE, 1, &[TB, TA]).unwrap();
-    assert!(eve_out >= m::amount_out(out, 4_000_000 - out, 4_000_000 + 10_000).unwrap());
-    d.books_balance(TB);
+    d.add(ALICE, TB, TC, 4_000_000, 4_000_000);
+    let b_bob = (d.bal(TA, BOB), d.bal(TB, BOB), d.bal(TC, BOB));
+    let reserves = (d.reserves(TA, TB), d.reserves(TB, TC));
+    for to in [F, R] {
+        for p in [&[TA, TB][..], &[TA, TB, TC][..]] {
+            assert_eq!(
+                revert(d.call(BOB, R, "swap_exact_in", &Dex::swap_args(10_000, 1, to, p))),
+                INVALID_ARGUMENT
+            );
+        }
+    }
+    assert_eq!(b_bob, (d.bal(TA, BOB), d.bal(TB, BOB), d.bal(TC, BOB)));
+    assert_eq!(reserves, (d.reserves(TA, TB), d.reserves(TB, TC)));
+    for t in [TA, TB, TC] {
+        assert_eq!(d.bal(t, F), d.held(t), "nothing unbooked in the factory");
+        d.books_balance(t);
+    }
+    // a normal swap to the user still works
+    assert!(d.swap(BOB, 10_000, &[TA, TB]).is_ok());
 }
 
 /// Pools are isolated by per-pool reserves even though `held[token]` is shared: draining
@@ -599,44 +603,76 @@ fn bad_paths_and_pairs_are_refused() {
     );
 }
 
-/// DX-04: reserves are u128 but swaps need `reserve_in * 1000 + in * 997` to fit, so a
-/// pool whose input-side reserve exceeds u128::MAX / 1000 (~3.4e35 base units) refuses
-/// swaps in that direction (Overflow). Removal and the other direction still work; v2
-/// caps reserves at 2^112 explicitly instead.
+/// DX-04 (fixed): the reserve cap `u128::MAX / 1000` (`m::MAX_RESERVE`) is explicit and
+/// enforced on every deposit and swap, so a pool can never reach the state where one swap
+/// direction is frozen by overflow. A deposit past the cap reverts up front (router: 0x1001,
+/// factory direct: Overflow) and leaves the books untouched; a pool at the cap still
+/// trades out of the capped side and rejects only the swaps that would push it over.
 #[test]
-fn finding_reserve_above_u128_max_over_1000_freezes_one_swap_direction() {
+fn reserve_cap_is_enforced_on_deposits_and_swaps() {
     let mut d = Dex::with_supply(u128::MAX);
-    let big_a = u128::MAX / 1000 + 1;
-    d.add(ALICE, TA, TB, big_a, 10u128.pow(20));
+    // one unit over the cap: refused by the router (inner Overflow collapses to 0x1001)
+    let over = m::MAX_RESERVE + 1;
+    assert_eq!(
+        revert(d.call(
+            ALICE,
+            R,
+            "add_liquidity",
+            &Dex::add_args(TA, TB, over, 10u128.pow(20), ALICE)
+        )),
+        E_SUBCALL_REVERTED
+    );
+    assert!(!d.reserves(TA, TB).0, "the failed add left no pair behind");
+    // exactly at the cap is fine
+    d.add(ALICE, TC, TD, m::MAX_RESERVE, 10u128.pow(20));
+    let (_, rc, rd, _) = d.reserves(TC, TD);
+    assert_eq!((rc, rd), (m::MAX_RESERVE, 10u128.pow(20)));
+    // at the cap, swapping more C in would exceed it: refused (inner Overflow)
     assert_eq!(
         revert(d.call(
             ALICE,
             R,
             "swap_exact_in",
-            &Dex::swap_args(1000, 0, ALICE, &[TA, TB])
+            &Dex::swap_args(1000, 0, ALICE, &[TC, TD])
         )),
         E_SUBCALL_REVERTED
     );
-    // the inner cause, directly at the factory: Overflow
-    d.ok(ALICE, TA, "transfer", &cat(&[&F.0, &le(1000)]));
-    assert_eq!(
-        revert(d.call(ALICE, F, "swap", &cat(&[&TA.0, &TB.0, &le(0), &ALICE.0]))),
-        E_OVERFLOW
-    );
-    assert!(d.swap(ALICE, 10u128.pow(10), &[TB, TA]).is_ok());
-    let s = d.shares(TA, TB, ALICE);
+    // the other direction works and brings the pool back under the cap; then both
+    // directions trade: no direction is frozen
+    let (out, _) = d.swap(ALICE, 10u128.pow(10), &[TD, TC]).unwrap();
+    assert!(out > 0);
+    let (_, rc2, _, _) = d.reserves(TC, TD);
+    assert!(rc2 < m::MAX_RESERVE);
+    assert!(d.swap(ALICE, 10u128.pow(25), &[TC, TD]).is_ok());
+    // a pool just under the cap keeps trading in the capped direction (no overflow inside
+    // `amount_out`)
+    d.add(BOB, TA, TB, m::MAX_RESERVE - 10u128.pow(30), 10u128.pow(20));
+    assert!(d.swap(BOB, 10u128.pow(29), &[TA, TB]).is_ok());
+    // removal always works
+    let s = d.shares(TC, TD, ALICE);
     d.ok(
         ALICE,
         F,
         "remove_liquidity",
-        &cat(&[&TA.0, &TB.0, &le(s), &le(1), &le(1), &ALICE.0]),
+        &cat(&[&TC.0, &TD.0, &le(s), &le(1), &le(1), &ALICE.0]),
     );
-    let (_, ra, rb, total) = d.reserves(TA, TB);
-    assert_eq!(total, m::MIN_LIQUIDITY);
-    assert!(ra > 0 && rb > 0);
-    // the 1000 A from the refused direct swap is still unbooked (DX-02)
-    assert_eq!(d.bal(TA, F) - d.held(TA), 1000);
-    d.books_balance(TB);
+    for t in [TA, TB, TC, TD] {
+        d.books_balance(t);
+    }
+
+    // The factory itself (transfer-then-call, no router) refuses an over-cap deposit with
+    // the inner cause, Overflow, and books nothing.
+    let mut d = Dex::with_supply(u128::MAX);
+    d.ok(ALICE, TA, "transfer", &cat(&[&F.0, &le(over)]));
+    d.ok(ALICE, TB, "transfer", &cat(&[&F.0, &le(10u128.pow(20))]));
+    d.ok(ALICE, F, "create_pair", &cat(&[&TA.0, &TB.0]));
+    assert_eq!(
+        revert(d.call(ALICE, F, "add_liquidity", &cat(&[&TA.0, &TB.0, &ALICE.0]))),
+        E_OVERFLOW
+    );
+    assert_eq!(d.held(TA), 0);
+    assert_eq!(d.held(TB), 0);
+    assert_eq!(d.reserves(TA, TB), (true, 0, 0, 0));
 }
 
 /// Deadline is inclusive (`height > deadline` fails) and applies to adds and swaps.
@@ -905,10 +941,12 @@ fn driver_flow_gas_fits_the_driver_limits() {
     assert!(max_deploy < DRIVER_DEPLOY_GAS);
 }
 
-/// DX-05: no DEX entry reads the call value, so native BBC sent with a call to the factory
-/// or router is accepted and locked for good (no entry can send native value out).
+/// DX-01 (fixed): every factory and router entry is non-payable, so native BBC sent with a
+/// call (a wallet or UI "swap 1 BBC") fails and is refunded, instead of being locked on the
+/// contract for good. Through the real runtime: the tx reverts, the contract balance is
+/// unchanged, and the same calls with value 0 succeed.
 #[test]
-fn finding_native_value_sent_to_dex_is_locked() {
+fn native_value_sent_to_dex_is_refused() {
     let a = user(0xD2);
     let mut c = Chain {
         s: funded(&[&a]),
@@ -921,16 +959,15 @@ fn finding_native_value_sent_to_dex_is_locked() {
     let one = 10u128.pow(18);
     for (t, entry, args) in [(f, "pair_count", vec![]), (rt, "factory", vec![])] {
         let before = c.s.account(&t).balance.0;
-        let r = c.send(&a, callc(t, one, entry, args), DRIVER_CALL_GAS);
-        assert_eq!(r.status, TxStatus::Success, "{entry}: {r:?}");
-        assert_eq!(
-            c.s.account(&t).balance.0,
-            before + one,
-            "{entry} kept the value"
+        let r = c.send(&a, callc(t, one, entry, args.clone()), DRIVER_CALL_GAS);
+        assert!(
+            matches!(r.status, TxStatus::Failed(_)),
+            "{entry} must refuse value: {r:?}"
         );
+        assert_eq!(c.s.account(&t).balance.0, before, "{entry} kept no value");
+        let r = c.send(&a, callc(t, 0, entry, args), DRIVER_CALL_GAS);
+        assert_eq!(r.status, TxStatus::Success, "{entry} with value 0: {r:?}");
     }
-    // neither contract calls the native `transfer` host function (rg: no `h.transfer(`),
-    // so the value can never leave
 }
 
 /// The driver's funding transfer: an ML-DSA-65 witness (3309-byte signature) costs ~16 gas

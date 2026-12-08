@@ -12,6 +12,24 @@
 //! tokens sent to the factory on their own can be taken by the next caller.
 //! Reentrancy is denied by the VM (this module carries no `bbc.reentrancy` section).
 //!
+//! # Limits and supported tokens
+//! * **Standard tokens only.** Supported tokens must move exactly the amount asked on
+//!   `transfer`/`transfer_from` and never change a balance on their own. Fee-on-transfer
+//!   and rebasing tokens are NOT supported: the slippage minimums (`min_out`, `min_a`,
+//!   `min_b`) are checked against the amounts *sent*, not what the recipient receives, and a
+//!   balance that falls below the booked reserves (a negative rebase, or a fee taken from
+//!   the factory) makes every swap and deposit in every pool of that token revert. A token
+//!   can only ever misprice or freeze the pools it is a member of.
+//! * **Non-payable.** Every entry rejects a non-zero call value (native BBC cannot be
+//!   traded here and would be locked forever).
+//! * **Reserve cap.** Each reserve is capped at `dex_math::MAX_RESERVE = u128::MAX / 1000`
+//!   (~3.4e35 base units); a deposit or swap that would exceed it reverts with `Overflow`.
+//! * **Recipients.** `to` must not be the factory itself (`swap` accepts it, because that is
+//!   how router hops chain; call `swap` through the router) for `add_liquidity`, `remove_liquidity` and `transfer_shares`.
+//! * **No price oracle.** `reserves` is the instantaneous spot reserve ratio and can be
+//!   moved by anyone inside one transaction. There are no TWAP accumulators. Never use it
+//!   as an oracle for lending, liquidation or any value decision.
+//!
 //! Entry points (little-endian args, no trailing bytes):
 //! * `create_pair(a [32], b [32]) -> pair_id [32]`
 //! * `add_liquidity(a [32], b [32], to [32]) -> shares u128`
@@ -78,6 +96,15 @@ impl Pair {
         r.finish()?;
         Ok(p)
     }
+}
+
+/// Every entry is non-payable: native BBC sent with a call would be locked forever (no
+/// entry can send native value out), so it is refused up front (DX-01).
+fn no_value(h: &impl Host) -> Result<()> {
+    if h.value() != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(())
 }
 
 fn args<const N: usize>(h: &impl Host) -> Result<([u8; N], usize)> {
@@ -189,6 +216,7 @@ fn emit_words(h: &mut impl Host, t: &Topic, parts: &[&[u8]]) -> Result<()> {
 
 /// `create_pair(a, b) -> pair_id`.
 pub fn create_pair(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<64>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (a, b) = (r.addr()?, r.addr()?);
@@ -216,16 +244,22 @@ pub fn create_pair(h: &mut impl Host) -> Result<()> {
 
 /// `add_liquidity(a, b, to) -> shares`: deposits whatever was transferred in.
 pub fn add_liquidity(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<96>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (a, b, to) = (r.addr()?, r.addr()?, r.addr()?);
     r.finish()?;
+    // Shares credited to the factory itself could never be redeemed (DX-03).
+    if to == h.self_address() {
+        return Err(Error::InvalidArgument);
+    }
     let (id, mut p) = pair_of(h, &a, &b)?;
     let in0 = pending(h, &p.t0)?;
     let in1 = pending(h, &p.t1)?;
     let (liq, locked) = m::mint_shares(in0, in1, p.r0, p.r1, p.total)?;
-    p.r0 = add(p.r0, in0)?;
-    p.r1 = add(p.r1, in1)?;
+    // Explicit reserve cap: see `m::MAX_RESERVE` (DX-04).
+    p.r0 = m::check_reserve(add(p.r0, in0)?)?;
+    p.r1 = m::check_reserve(add(p.r1, in1)?)?;
     p.total = add(add(p.total, liq)?, locked)?;
     store(h, &id, &p)?;
     let h0 = add(held(h, &p.t0)?, in0)?;
@@ -255,6 +289,7 @@ pub fn add_liquidity(h: &mut impl Host) -> Result<()> {
 
 /// `remove_liquidity(a, b, shares, min_a, min_b, to) -> (out_a, out_b)`.
 pub fn remove_liquidity(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<144>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (a, b) = (r.addr()?, r.addr()?);
@@ -262,6 +297,11 @@ pub fn remove_liquidity(h: &mut impl Host) -> Result<()> {
     let to = r.addr()?;
     r.finish()?;
     if liq == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    // Paying out to the factory itself would leave the tokens unbooked and claimable by
+    // the next caller (DX-03).
+    if to == h.self_address() {
         return Err(Error::InvalidArgument);
     }
     let owner = h.caller();
@@ -314,6 +354,7 @@ pub fn remove_liquidity(h: &mut impl Host) -> Result<()> {
 
 /// `swap(token_in, token_out, min_out, to) -> out`.
 pub fn swap(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<112>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (tin, tout, min_out, to) = (r.addr()?, r.addr()?, r.u128()?, r.addr()?);
@@ -326,7 +367,8 @@ pub fn swap(h: &mut impl Host) -> Result<()> {
     if out == 0 || out < min_out || out >= rout {
         return Err(Error::Insufficient);
     }
-    let nin = add(rin, amount_in)?;
+    // Explicit reserve cap: see `m::MAX_RESERVE` (DX-04). The input side only grows.
+    let nin = m::check_reserve(add(rin, amount_in)?)?;
     let nout = sub(rout, out)?;
     // Invariant guard: k never decreases (the fee makes it grow).
     if m::mul_wide(nin, nout) < m::mul_wide(rin, rout) {
@@ -356,10 +398,15 @@ pub fn swap(h: &mut impl Host) -> Result<()> {
 
 /// `transfer_shares(a, b, to, shares)`.
 pub fn transfer_shares(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<112>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (a, b, to, amount) = (r.addr()?, r.addr()?, r.addr()?, r.u128()?);
     r.finish()?;
+    // Shares sent to the factory itself could never be redeemed (DX-03).
+    if to == h.self_address() {
+        return Err(Error::InvalidArgument);
+    }
     let from = h.caller();
     let (id, _) = pair_of(h, &a, &b)?;
     let fb = shares(h, &id, &from)?
@@ -373,6 +420,7 @@ pub fn transfer_shares(h: &mut impl Host) -> Result<()> {
 
 /// `reserves(a, b) -> (exists u8, ra, rb, total)`, oriented to the argument order.
 pub fn reserves(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<64>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (a, b) = (r.addr()?, r.addr()?);
@@ -394,6 +442,7 @@ pub fn reserves(h: &mut impl Host) -> Result<()> {
 
 /// `shares_of(a, b, owner) -> u128`.
 pub fn shares_of(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<96>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let (a, b, who) = (r.addr()?, r.addr()?, r.addr()?);
@@ -406,6 +455,7 @@ pub fn shares_of(h: &mut impl Host) -> Result<()> {
 
 /// `held(token) -> u128`: sum of this token's reserves over all pools.
 pub fn held_of(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<32>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let t = r.addr()?;
@@ -417,6 +467,7 @@ pub fn held_of(h: &mut impl Host) -> Result<()> {
 
 /// `pair_count() -> u64`.
 pub fn pair_count(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     if h.input_len() != 0 {
         return Err(Error::Decode);
     }
@@ -427,6 +478,7 @@ pub fn pair_count(h: &mut impl Host) -> Result<()> {
 
 /// `pair_at(i) -> (token0, token1)`.
 pub fn pair_at(h: &mut impl Host) -> Result<()> {
+    no_value(h)?;
     let (buf, n) = args::<8>(h)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let i = r.u64()?;

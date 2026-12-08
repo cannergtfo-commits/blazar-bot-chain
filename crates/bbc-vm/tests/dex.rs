@@ -90,12 +90,23 @@ impl Dex {
         entry: &str,
         args: &[u8],
     ) -> Result<(Vec<u8>, u64), VmError> {
+        self.call_v(who, to, entry, args, 0)
+    }
+    /// Like `call`, with a native call value attached.
+    fn call_v(
+        &mut self,
+        who: Address,
+        to: Address,
+        entry: &str,
+        args: &[u8],
+        value: u128,
+    ) -> Result<(Vec<u8>, u64), VmError> {
         let code = self.h.contracts.get(&to).cloned().unwrap();
         let vm = WasmiVm::new(VmLimits::default()).unwrap();
         let ctx = CallContext {
             caller: who,
             contract: to,
-            value: Amount(0),
+            value: Amount(value),
             height: self.height,
             timestamp: self.height,
             depth: 0,
@@ -428,4 +439,146 @@ fn multi_hop_and_guards() {
         u(&d.ok(ALICE, F, "shares_of", &cat(&[&TA.0, &TB.0, &BOB.0]))),
         10
     );
+}
+
+/// DX-01: every factory and router entry is non-payable. A non-zero call value reverts with
+/// `InvalidArgument` (9), so native BBC can never be locked in the DEX; the same calls with
+/// value 0 still work.
+#[test]
+fn every_entry_rejects_native_call_value() {
+    const INVALID_ARGUMENT: u32 = 9;
+    let mut d = Dex::new();
+    d.add(ALICE, TA, TB, 1_000_000, 1_000_000);
+    let ab = cat(&[&TA.0, &TB.0]);
+    let sh = d.ok(ALICE, F, "shares_of", &cat(&[&TA.0, &TB.0, &ALICE.0]));
+    let calls: Vec<(Address, &str, Vec<u8>)> = vec![
+        (F, "create_pair", cat(&[&TA.0, &TC.0])),
+        (F, "add_liquidity", cat(&[&TA.0, &TB.0, &ALICE.0])),
+        (
+            F,
+            "remove_liquidity",
+            cat(&[&TA.0, &TB.0, &le(10), &le(0), &le(0), &ALICE.0]),
+        ),
+        (F, "swap", cat(&[&TA.0, &TB.0, &le(0), &ALICE.0])),
+        (F, "transfer_shares", cat(&[&TA.0, &TB.0, &BOB.0, &le(1)])),
+        (F, "reserves", ab.clone()),
+        (F, "shares_of", cat(&[&TA.0, &TB.0, &ALICE.0])),
+        (F, "held", TA.0.to_vec()),
+        (F, "pair_count", vec![]),
+        (F, "pair_at", 0u64.to_le_bytes().to_vec()),
+        (R, "init", BOB.0.to_vec()),
+        (R, "factory", vec![]),
+        (
+            R,
+            "add_liquidity",
+            cat(&[
+                &TA.0,
+                &TB.0,
+                &le(1000),
+                &le(1000),
+                &le(0),
+                &le(0),
+                &ALICE.0,
+                &1000u64.to_le_bytes(),
+            ]),
+        ),
+        (
+            R,
+            "swap_exact_in",
+            Dex::swap_args(1000, 0, ALICE, 1000, &[TA, TB]),
+        ),
+        (R, "amounts_out", cat(&[&le(1000), &path(&[TA, TB])])),
+    ];
+    assert!(!sh.is_empty());
+    for (to, entry, args) in calls {
+        let before = d.reserves(TA, TB);
+        assert_eq!(
+            revert_code(d.call_v(ALICE, to, entry, &args, 1)),
+            INVALID_ARGUMENT,
+            "{entry} must reject value"
+        );
+        assert_eq!(d.reserves(TA, TB), before, "{entry}: no state change");
+    }
+    // value 0 is unaffected: the same router swap and view work
+    d.swap(BOB, 1000, 0, &[TA, TB]);
+    d.ok(ALICE, R, "factory", &[]);
+}
+
+/// DX-03: the factory and the router are never valid recipients: tokens or shares sent
+/// there would be unbooked (claimable by the next caller) or stuck. Everything reverts with
+/// `InvalidArgument` and leaves balances and books untouched.
+#[test]
+fn factory_and_router_are_refused_as_recipients() {
+    const INVALID_ARGUMENT: u32 = 9;
+    let mut d = Dex::new();
+    d.add(ALICE, TA, TB, 4_000_000, 4_000_000);
+    for to in [F, R] {
+        let b_before = (d.bal(TA, BOB), d.bal(TB, BOB), d.bal(TB, F), d.bal(TA, F));
+        // router swap, single and multi hop
+        assert_eq!(
+            revert_code(d.call(
+                BOB,
+                R,
+                "swap_exact_in",
+                &Dex::swap_args(10_000, 1, to, 1000, &[TA, TB])
+            )),
+            INVALID_ARGUMENT
+        );
+        // router add_liquidity credits shares to `to`
+        let add = cat(&[
+            &TA.0,
+            &TB.0,
+            &le(1000),
+            &le(1000),
+            &le(0),
+            &le(0),
+            &to.0,
+            &1000u64.to_le_bytes(),
+        ]);
+        assert_eq!(
+            revert_code(d.call(BOB, R, "add_liquidity", &add)),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(
+            b_before,
+            (d.bal(TA, BOB), d.bal(TB, BOB), d.bal(TB, F), d.bal(TA, F))
+        );
+    }
+    // factory: remove_liquidity / add_liquidity / transfer_shares to itself
+    let before = d.reserves(TA, TB);
+    let held_b = u(&d.ok(ALICE, F, "held", &TB.0));
+    assert_eq!(
+        revert_code(d.call(
+            ALICE,
+            F,
+            "remove_liquidity",
+            &cat(&[&TA.0, &TB.0, &le(1000), &le(0), &le(0), &F.0])
+        )),
+        INVALID_ARGUMENT
+    );
+    assert_eq!(
+        revert_code(d.call(ALICE, F, "add_liquidity", &cat(&[&TA.0, &TB.0, &F.0]))),
+        INVALID_ARGUMENT
+    );
+    assert_eq!(
+        revert_code(d.call(
+            ALICE,
+            F,
+            "transfer_shares",
+            &cat(&[&TA.0, &TB.0, &F.0, &le(1)])
+        )),
+        INVALID_ARGUMENT
+    );
+    assert_eq!(d.reserves(TA, TB), before);
+    assert_eq!(u(&d.ok(ALICE, F, "held", &TB.0)), held_b);
+    d.assert_books(TA);
+    d.assert_books(TB);
+    // a normal removal to a user still works
+    d.ok(
+        ALICE,
+        F,
+        "remove_liquidity",
+        &cat(&[&TA.0, &TB.0, &le(1000), &le(1), &le(1), &BOB.0]),
+    );
+    d.assert_books(TA);
 }
