@@ -155,7 +155,9 @@ def git_tracked(root):
     if not names:
         print(f"check-build-inputs: git ls-files lists nothing in {root}")
         sys.exit(2)
-    return {os.path.realpath(os.path.join(root, n)) for n in names}
+    # Not realpath'd (PB2-05): a tracked symlink must not make its (untracked) target count
+    # as tracked. Callers compare un-resolved paths and reject symlinked inputs.
+    return {os.path.normpath(os.path.join(root, n)) for n in names}
 
 
 def workspace_targets(m, want):
@@ -229,13 +231,16 @@ def evaluate_depinfo(root, tracked, roots, depfiles, shared):
             # A dep-info file names itself in its first rule; a copy or rename does not.
             if rule is None or os.path.realpath(rule) != os.path.realpath(d):
                 continue
-            resolved = [os.path.realpath(x if os.path.isabs(x) else os.path.join(root, x)) for x in deps]
+            plain = [os.path.normpath(x if os.path.isabs(x) else os.path.join(root, x)) for x in deps]
+            resolved = [os.path.realpath(x) for x in plain]
             if next((x for x in resolved if x.endswith(".rs")), None) != src:
                 continue
             good += 1
-            for x, raw in zip(resolved, deps):
+            for x, xp, raw in zip(resolved, plain, deps):
                 if not (inside(x, pdir) or x in shared):
                     errs.append(f"{label}: rustc read {raw} outside {os.path.relpath(pdir, root)}")
+                elif x != xp:
+                    errs.append(f"{label}: rustc read {raw} through a symlink (not allowed, PB2-05)")
                 elif x not in tracked:
                     errs.append(f"{label}: rustc read {raw}, which git does not track in this checkout (untracked, gitignored or another checkout's file)")
                 elif not os.path.exists(x):
@@ -287,8 +292,12 @@ def selftest():
             with open(os.path.join(repo, f), "w") as fh:
                 fh.write(body)
         git = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)  # noqa: E731
+        with open(os.path.join(crate, "src", "hidden.rs"), "w") as fh:
+            fh.write("")
+        os.symlink("hidden.rs", os.path.join(crate, "src", "link.rs"))
         git("init", "-q")
         git("add", "-A")
+        git("rm", "-q", "--cached", "crates/demo/src/hidden.rs")  # target untracked, link tracked
         os.makedirs(os.path.join(crate, "target"))  # gitignored, inside the crate
         for f in ("crates/demo/src/untracked.rs", "crates/demo/target/stale.rs"):
             with open(os.path.join(repo, f), "w") as fh:
@@ -330,6 +339,7 @@ def selftest():
             ("another checkout's clippy.toml replacing ours", run(base[:3] + [os.path.join(sibling, "clippy.toml")]), True),
             ("no dep-info from this build (stale copy left behind)", run(depfiles={}), True),
             ("renamed copy of a dep-info file (rule names another file)", run(base, rule=os.path.join(out, "other.d")), True),
+            ("tracked symlink to an untracked file in the crate", run(base + ["crates/demo/src/link.rs"]), True),
         ]
         bad = 0
         for name, errs, expect_fail in cases:
