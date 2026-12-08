@@ -474,7 +474,11 @@ async fn pb2_01_one_withheld_header_no_longer_halts_the_chain() {
         let h = wh::honest(&f, 4 + i as u8, f.g + wh::SP * (11 + i) + 1);
         assert_eq!(h, 11 + i, "honest block {i} did not connect");
     }
-    assert_eq!(f.n.tip().0, 15, "chain halted at the withheld header's parent");
+    assert_eq!(
+        f.n.tip().0,
+        15,
+        "chain halted at the withheld header's parent"
+    );
 }
 
 /// PB-02 interaction (INFO): with `CATCH_UP_SLACK + 1` or more withheld headers the node is

@@ -133,11 +133,15 @@ async fn finding_recovery_pow_skip_is_height_scoped_not_ancestry_scoped() {
         assert_eq!(rep.snapshot, Some(64));
         let c = b.chain.lock().unwrap();
         assert_eq!(c.tip_height(), N);
-        // GAP: the bad-PoW side header at height 10 is in the header tree.
+        // Was GAP: the bad-PoW side header at height 10 entered the header tree. Since
+        // PB2-01 recovery ignores header-log records with no stored body within
+        // max_reorg_depth of the tip, so this one never reaches the PoW skip. The
+        // height-scoped skip itself is unchanged (deeper or bodied side records).
         assert!(
-            c.index().contains(&low_id),
-            "side header <= snapshot skipped PoW"
+            !c.index().contains(&low_id),
+            "bodiless side header near the tip is ignored on restart (PB2-01)"
         );
+        assert!(rep.headers_ignored >= 1, "{rep:?}");
         // Above the snapshot the PoW is checked.
         assert!(!c.index().contains(&high_id));
     }
