@@ -203,6 +203,11 @@ pub const REGTEST_CHAIN_ID: u32 = 0xBBC0_0003;
 /// Regtest genesis timestamp (2026-01-01T00:00:00Z); configurable per node for devnets.
 pub const REGTEST_GENESIS_TIMESTAMP: u64 = 1_767_225_600;
 
+/// The testnet genesis timestamp before the pre-beta regenesis (2026-01-01T00:00:00Z, the
+/// old default; same value as regtest's). A testnet node that still carries it in its config
+/// would silently stay on the retired chain's genesis, so config validation refuses it (PB-10).
+pub const RETIRED_TESTNET_GENESIS_TIMESTAMP: u64 = 1_767_225_600;
+
 /// Testnet genesis timestamp: **2026-12-08T00:00:00Z** (pre-beta regenesis, DECISIONS
 /// W3-12 / P-1). Part of the genesis id, so nodes of this release do not join, and refuse
 /// the data dirs of, the earlier testnet (2026-01-01), whose history the W3R3-a (session

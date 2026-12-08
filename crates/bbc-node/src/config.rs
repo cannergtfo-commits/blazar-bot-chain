@@ -419,6 +419,11 @@ pub enum ConfigError {
         "mainnet is not launched: this release pins no mainnet genesis (docs/BETA-MAINNET-CHECKLIST.md)"
     )]
     MainnetNotPinned,
+    /// A testnet config still sets the pre-regenesis genesis timestamp (PB-10).
+    #[error(
+        "testnet genesis_timestamp = {0} is the retired pre-regenesis value; the testnet was reset (regenesis). Remove genesis_timestamp from the config (0 = the release's pinned genesis) and start with an empty data dir"
+    )]
+    RetiredTestnetGenesis(u64),
 }
 
 fn range<T: PartialOrd>(v: T, lo: T, hi: T, what: &'static str) -> Result<(), ConfigError> {
@@ -522,6 +527,9 @@ impl NodeConfig {
             )),
             ("testnet", 0) => Ok(p::TESTNET_GENESIS_TIMESTAMP),
             ("regtest", 0) => Ok(p::REGTEST_GENESIS_TIMESTAMP),
+            ("testnet", p::RETIRED_TESTNET_GENESIS_TIMESTAMP) => Err(
+                ConfigError::RetiredTestnetGenesis(p::RETIRED_TESTNET_GENESIS_TIMESTAMP),
+            ),
             ("testnet" | "regtest", t) => Ok(t),
             (other, _) => Err(ConfigError::Network(other.to_string())),
         }
@@ -774,6 +782,28 @@ mod tests {
             ..NodeConfig::default()
         };
         assert!(m.genesis_time().is_err());
+    }
+
+    /// PB-10: the retired testnet genesis (the old default, 1767225600) is refused on testnet
+    /// with the regenesis message; regtest legitimately uses that value; other overrides stay.
+    #[test]
+    fn retired_testnet_genesis_is_refused() {
+        let t = "network = \"testnet\"\ngenesis_timestamp = 1767225600";
+        let e = NodeConfig::from_toml(t).unwrap_err();
+        assert_eq!(e, ConfigError::RetiredTestnetGenesis(1_767_225_600));
+        assert!(e.to_string().contains("regenesis"), "{e}");
+        let cfg = NodeConfig {
+            network: "testnet".into(),
+            genesis_timestamp: 1_767_225_600,
+            ..NodeConfig::default()
+        };
+        assert!(cfg.validate().is_err() && cfg.genesis_time().is_err());
+        assert!(
+            NodeConfig::from_toml("network = \"regtest\"\ngenesis_timestamp = 1767225600").is_ok()
+        );
+        assert!(
+            NodeConfig::from_toml("network = \"testnet\"\ngenesis_timestamp = 1767225601").is_ok()
+        );
     }
 
     #[test]
