@@ -16,11 +16,16 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast;
 
+/// Header-vs-tip gap (blocks) above which [`Node::catching_up`] holds back tip announcements.
+pub const CATCH_UP_SLACK: u64 = 2;
+
 /// Things peers should hear about.
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// New active tip (after its body executed).
-    Tip(Box<BlockHeader>),
+    /// New active tip (after its body executed). `from` is the peer key that delivered the
+    /// block that became the tip: it already has that header, so it is not told about it
+    /// again (PB-02: the echo cost the serving peer a message token per synced block).
+    Tip(Box<BlockHeader>, Option<u64>),
     /// A tx entered the mempool (`from` = peer key that sent it, if any).
     Tx {
         /// wtxid.
@@ -649,7 +654,7 @@ impl Node {
         if let Ok(o) = r {
             self.gate.on_tip(lock(&self.chain).header_tip_height());
             if o.connected > 0 || o.disconnected > 0 {
-                let _ = self.events.send(Event::Tip(Box::new(tip)));
+                let _ = self.events.send(Event::Tip(Box::new(tip), None));
             }
         }
     }
@@ -661,6 +666,17 @@ impl Node {
 
     /// Process a body for a known header; announces a new tip.
     pub fn process_block(&self, b: Block) -> Result<Activation, BlockReject> {
+        self.process_block_from(b, None)
+    }
+
+    /// [`Self::process_block`] for a body delivered by peer `from`. If that block became the
+    /// tip, the announcement skips that peer (PB-02).
+    pub fn process_block_from(
+        &self,
+        b: Block,
+        from: Option<u64>,
+    ) -> Result<Activation, BlockReject> {
+        let id = b.header.id();
         let (r, tip) = {
             let mut c = lock(&self.chain);
             let r = c.accept_block(b);
@@ -669,9 +685,21 @@ impl Node {
         if let Ok(a) = &r
             && !a.connected.is_empty()
         {
-            let _ = self.events.send(Event::Tip(Box::new(tip)));
+            // Only when the delivered block IS the new tip does its sender know it; a longer
+            // chain assembled from several peers' blocks is announced to everyone.
+            let source = if tip.id() == id { from } else { None };
+            let _ = self.events.send(Event::Tip(Box::new(tip), source));
         }
         r
+    }
+
+    /// `true` while this node is clearly catching up: the best known header is more than
+    /// [`CATCH_UP_SLACK`] blocks ahead of the executed tip. Tip announcements are not sent
+    /// then (PB-02): peers learn the tip when the gap closes, and an initial sync does not
+    /// fan one message per block out to every peer.
+    pub fn catching_up(&self) -> bool {
+        let c = lock(&self.chain);
+        c.header_tip_height() > c.tip_height().saturating_add(CATCH_UP_SLACK)
     }
 
     /// Admit a tx (RPC or peer) and announce it.

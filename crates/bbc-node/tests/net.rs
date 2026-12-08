@@ -403,6 +403,60 @@ async fn bandwidth_bound_sync_is_never_throttled() {
     let s = b.net.lock().unwrap();
     assert_eq!((s.bans_issued, s.overrun_disconnects), (0, 0));
     assert_eq!(s.peers.len(), 1);
+    // PB-02: the sync paced by the server's message budget must not also pay for echoed
+    // tip announcements (200 msg/s: GetBlocks + echo capped it near 100 blocks/s).
+    assert_eq!(s.tip_announcements, 0, "sync echoed tip headers");
+}
+
+/// PB-02: a syncing node does not echo each connected block's header back to the peer that
+/// served it (that cost the server a message token per block on top of our `GetBlocks`,
+/// halving the budget-bound sync rate), and stays quiet while catching up. A block the
+/// server mines afterwards is not echoed either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_does_not_echo_tip_headers_to_the_serving_peer() {
+    let a = run(node(74));
+    mine(&a.node, 60, 1).await;
+    let mut cb = cfg(75);
+    cb.limits.blocks_in_flight_per_peer = 1;
+    let b = run(Node::new(cb).unwrap());
+    assert!(net::dial(b.node.clone(), &b.ep, a.addr).await);
+    let y = b.node.clone();
+    wait_for("sync of 60 blocks", 60, || y.tip().0 >= 60).await;
+    assert_eq!(
+        b.node.net.lock().unwrap().tip_announcements,
+        0,
+        "synced blocks were announced back to the serving peer"
+    );
+    // The serving node mines on: B follows, and still does not echo to A.
+    mine(&a.node, 3, 1).await;
+    let y = b.node.clone();
+    wait_for("3 more blocks", 30, || y.tip().0 >= 63).await;
+    assert_eq!(b.node.net.lock().unwrap().tip_announcements, 0);
+    // A's own announcements still work (that is how B heard about them).
+    assert!(a.node.net.lock().unwrap().tip_announcements >= 1);
+    let s = b.node.net.lock().unwrap();
+    assert_eq!((s.bans_issued, s.overrun_disconnects), (0, 0));
+}
+
+/// PB-02: the quieter sync path does not stop relaying: a node still announces a new tip to
+/// its OTHER peers (but not to the one that delivered it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_tip_is_still_relayed_to_other_peers_but_not_the_source() {
+    let a = run(node(76));
+    let b = run(node(77));
+    let c = run(node(78));
+    assert!(net::dial(b.node.clone(), &b.ep, a.addr).await);
+    assert!(net::dial(c.node.clone(), &c.ep, b.addr).await);
+    let y = b.node.clone();
+    wait_for("B has two peers", 15, || peers(&y) == 2).await;
+    mine(&a.node, 4, 1).await;
+    let y = c.node.clone();
+    wait_for("C hears of A's blocks via B", 30, || y.tip().0 >= 4).await;
+    let sent = b.node.net.lock().unwrap().tip_announcements;
+    assert!(
+        (1..=4).contains(&sent),
+        "B announces to C only (once per tip it connected): {sent}"
+    );
 }
 
 /// R5: an address from `connect` is never picked from addrman as an ordinary outbound

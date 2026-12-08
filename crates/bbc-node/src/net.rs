@@ -106,6 +106,8 @@ pub struct NetState {
     pub bans_issued: u64,
     /// Handshakes refused (metrics/tests).
     pub handshakes_refused: u64,
+    /// Tip announcements (`Headers([tip])`) this node sent to peers (metrics/tests).
+    pub tip_announcements: u64,
     /// Peers disconnected for a sustained rate overrun (metrics/tests; never a ban).
     pub overrun_disconnects: u64,
     /// Reconnect cool-downs after an overrun disconnect: node ids and (non-loopback) IPs.
@@ -150,6 +152,7 @@ impl NetState {
             dialing: HashSet::new(),
             bans_issued: 0,
             handshakes_refused: 0,
+            tip_announcements: 0,
             overrun_disconnects: 0,
             cooldown_ids: HashMap::new(),
             cooldown_ips: HashMap::new(),
@@ -767,8 +770,17 @@ async fn relay_task(node: Arc<Node>, key: u64, tx: mpsc::Sender<Message>) {
     let mut sub = node.events.subscribe();
     loop {
         match sub.recv().await {
-            Ok(Event::Tip(h)) => {
-                send(&tx, Message::Headers(vec![*h]));
+            Ok(Event::Tip(h, from)) => {
+                // PB-02: never echo a header to the peer that delivered it, and stay quiet
+                // while catching up (an initial sync would otherwise cost the serving peer
+                // two message tokens per block: our GetBlocks and this echo).
+                if from == Some(key) || node.catching_up() {
+                    continue;
+                }
+                if send(&tx, Message::Headers(vec![*h])) {
+                    let mut n = lock(&node.net);
+                    n.tip_announcements = n.tip_announcements.saturating_add(1);
+                }
             }
             Ok(Event::Tx { wtxid, from }) if from != Some(key) => {
                 send(
@@ -1374,7 +1386,7 @@ impl PeerLoop {
                     self.bad(Violation::Unrequested);
                     return true;
                 }
-                match node.process_block(*b) {
+                match node.process_block_from(*b, Some(self.key)) {
                     Ok(_) => self.useful(),
                     Err(crate::chain::BlockReject::Mismatch)
                     | Err(crate::chain::BlockReject::Invalid(_)) => {
