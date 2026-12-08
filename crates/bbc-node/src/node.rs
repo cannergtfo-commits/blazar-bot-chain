@@ -185,6 +185,76 @@ pub fn release_checkpoint(network: &str) -> Option<(u64, &'static str)> {
 /// `(network, height, block id hex)` entries pinned at release time.
 pub const RELEASE_CHECKPOINTS: &[(&str, u64, &str)] = &[];
 
+/// Hard-coded release `min_chain_work` per network (hex), used when the config sets none.
+/// Pinned together with [`RELEASE_CHECKPOINTS`] from an honest node's
+/// `bbc_getReorgAlerts.anchor` at release time, so a fresh node of that release is in
+/// IBD (presync, no reorg guard) until it has seen that much work and then **anchored**
+/// (reorg guard on). Empty until the beta mainnet / regenesis'd testnet has history
+/// (docs/BETA-MAINNET-CHECKLIST.md "Anchors").
+pub const RELEASE_MIN_CHAIN_WORK: &[(&str, &str)] = &[];
+
+/// The release `min_chain_work` for `network`, if pinned.
+pub fn release_min_chain_work(network: &str) -> Option<&'static str> {
+    RELEASE_MIN_CHAIN_WORK
+        .iter()
+        .find(|(n, _)| *n == network)
+        .map(|(_, w)| *w)
+}
+
+/// Chain identity file in the data dir (pre-beta, HoS F6): `network` and genesis id of
+/// the chain whose blocks the directory holds. A node refuses a data dir of another
+/// chain (e.g. the pre-regenesis testnet) instead of replaying history the current rules
+/// reject. Not secret; written atomically.
+pub const CHAIN_FILE: &str = "CHAIN";
+
+fn chain_file_body(network: &str, genesis: &Hash32) -> String {
+    format!(
+        "BBC chain v1\nnetwork={network}\ngenesis={}\n",
+        genesis.to_hex()
+    )
+}
+
+/// Refuse a data dir whose [`CHAIN_FILE`] names another chain. `Ok(true)` when the file
+/// exists and matches, `Ok(false)` when there is none yet (fresh or pre-F6 dir).
+pub fn check_chain_file(
+    dir: &std::path::Path,
+    network: &str,
+    genesis: &Hash32,
+) -> Result<bool, NodeError> {
+    let path = dir.join(CHAIN_FILE);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Ok(false);
+    };
+    if meta.len() > 4_096 {
+        return Err(NodeError::Config(format!(
+            "{} is not a chain file",
+            path.display()
+        )));
+    }
+    let got = std::fs::read_to_string(&path)
+        .map_err(|e| NodeError::Config(format!("cannot read {}: {e}", path.display())))?;
+    if got == chain_file_body(network, genesis) {
+        return Ok(true);
+    }
+    Err(NodeError::Config(format!(
+        "data dir {} belongs to another chain (its {CHAIN_FILE} file does not match {network} genesis {}); the chain was probably reset (regenesis). Move the old data dir aside and start with an empty one",
+        dir.display(),
+        genesis.to_hex()
+    )))
+}
+
+fn write_chain_file(
+    dir: &std::path::Path,
+    network: &str,
+    genesis: &Hash32,
+) -> Result<(), NodeError> {
+    let path = dir.join(CHAIN_FILE);
+    let tmp = dir.join(format!("{CHAIN_FILE}.tmp"));
+    std::fs::write(&tmp, chain_file_body(network, genesis))
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| NodeError::Config(format!("cannot write {}: {e}", path.display())))
+}
+
 /// OS randomness. Fails closed: the addrman bucket key must be secret (a predictable key
 /// lets an attacker pick addresses that land in chosen buckets, an eclipse aid).
 fn random_u64() -> Result<u64, NodeError> {
@@ -199,9 +269,16 @@ impl Node {
         cfg.validate()
             .map_err(|e| NodeError::Config(e.to_string()))?;
         let params = cfg.params().map_err(|e| NodeError::Config(e.to_string()))?;
-        let min_work = cfg
-            .min_chain_work()
-            .map_err(|e| NodeError::Config(e.to_string()))?;
+        // The config's min_chain_work wins; otherwise the release's for the network.
+        let min_work = match (&cfg.min_chain_work, release_min_chain_work(&cfg.network)) {
+            (None, Some(w)) => NodeConfig {
+                min_chain_work: Some(w.to_string()),
+                ..NodeConfig::default()
+            }
+            .min_chain_work(),
+            _ => cfg.min_chain_work(),
+        }
+        .map_err(|e| NodeError::Config(e.to_string()))?;
         let pow: Arc<dyn PowAlgorithm> = Arc::from(
             bbc_pow::verifier_for(&params).map_err(|e| NodeError::Config(e.to_string()))?,
         );
@@ -233,7 +310,8 @@ impl Node {
         };
         let chain = ChainManager::new(
             params.clone(),
-            cfg.genesis_timestamp,
+            cfg.genesis_time()
+                .map_err(|e| NodeError::Config(e.to_string()))?,
             &alloc,
             store,
             cfg.limits.clone(),
@@ -281,10 +359,32 @@ impl Node {
                 c.set_guard_file(dir.join(crate::reorg_guard::OPERATOR_FILE))
                     .map_err(NodeError::Config)?;
             }
+            // F6: never replay another chain's blocks (pre-regenesis data dirs).
+            let genesis = c.genesis_id();
+            let marked = match &node.cfg.data_dir {
+                Some(dir) => check_chain_file(dir, &node.cfg.network, &genesis)?,
+                None => true,
+            };
+            // Read before recovery, which may rewrite the stored tip when it truncates.
+            let stored_tip = c.store().tip();
             let t = std::time::Instant::now();
             let rep = c.recover(&node.gate, unix_now());
             let took = t.elapsed();
             crate::logging::recovery(&rep, took);
+            if let (false, Some(dir)) = (marked, &node.cfg.data_dir) {
+                // A pre-F6 dir: adopt it only if its stored tip is genesis or recovery
+                // connected it to our genesis; otherwise it holds another chain.
+                let foreign = stored_tip.is_some_and(|t| t != genesis && rep.height == 0);
+                if foreign {
+                    return Err(NodeError::Config(format!(
+                        "data dir {} holds blocks that do not connect to this release's {} genesis {}; the chain was probably reset (regenesis). Move the old data dir aside and start with an empty one",
+                        dir.display(),
+                        node.cfg.network,
+                        genesis.to_hex()
+                    )));
+                }
+                write_chain_file(dir, &node.cfg.network, &genesis)?;
+            }
             let _ = node.recovery.set((rep, took));
         }
         Ok(node)

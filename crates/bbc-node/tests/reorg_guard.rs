@@ -555,3 +555,44 @@ async fn proxied_listener_and_forwarded_requests_cannot_invalidate() {
     assert!(r.3.contains("-32601"), "latched operator listener: {}", r.3);
     assert_eq!(x.tip().0, 2);
 }
+
+/// Pre-beta anchors: an honest node reports an anchor candidate (the block
+/// `recommended_confirmations` deep, its id and chain work); a fresh node configured with
+/// that checkpoint + min_chain_work is anchored and enforces the guard once it has synced
+/// past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anchor_candidate_pins_a_fresh_node() {
+    use bbc_rpc::backend::StateBackend;
+    let mut c0 = cfg(150);
+    c0.limits.max_reorg_depth = N;
+    let x = Node::new(c0).unwrap();
+    let b = bbc_node::rpc::NodeBackend::new(x.clone());
+    // Shorter than recommended_confirmations (N + 20): no candidate yet.
+    mine(&x, 10, 1).await;
+    assert!(b.reorg_status().unwrap().anchor.is_none());
+    mine(&x, 30, 1).await;
+    let st = b.reorg_status().unwrap();
+    assert_eq!(st.reason, "unanchored");
+    let a = st.anchor.expect("anchor candidate");
+    assert_eq!(a.height, 40 - (N + 20));
+    assert_eq!(
+        a.id,
+        x.chain
+            .lock()
+            .unwrap()
+            .active_at(a.height)
+            .unwrap()
+            .to_hex()
+    );
+    assert_eq!(a.chain_work.len(), 64);
+    // A fresh node pinned to it: anchored, guard enforced after syncing past it.
+    let mut c1 = cfg(151);
+    c1.limits.max_reorg_depth = N;
+    c1.checkpoint = Some((a.height, a.id.clone()));
+    c1.min_chain_work = Some(a.chain_work.clone());
+    let y = Node::new(c1).unwrap();
+    assert_ne!(y.reorg_status().reason.to_string(), "unanchored");
+    feed(&y, 1, &active_blocks(&x)).await;
+    assert_eq!(y.tip(), x.tip());
+    assert!(y.reorg_status().enforced, "{:?}", y.reorg_status().reason);
+}

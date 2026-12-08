@@ -123,9 +123,8 @@ pub fn verify_signature(
             // signature is valid only if the independent libcrux implementation accepts
             // it too. A bug that makes one implementation accept a forgery is then not
             // enough; it must be present in both. Lengths were checked above.
-            let lpk: [u8; ML_DSA_65_PK_LEN] = pk
-                .try_into()
-                .map_err(|_| CryptoError::BadPublicKeyLength)?;
+            let lpk: [u8; ML_DSA_65_PK_LEN] =
+                pk.try_into().map_err(|_| CryptoError::BadPublicKeyLength)?;
             let lsig: [u8; ML_DSA_65_SIG_LEN] = sig_bytes
                 .try_into()
                 .map_err(|_| CryptoError::InvalidSignature)?;

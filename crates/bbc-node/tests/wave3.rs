@@ -158,11 +158,14 @@ async fn receipts_and_logs_are_served_and_authenticated() {
         .collect();
     assert!(!served.contains(&ids[1].to_hex().as_str()), "{e}");
     assert!(served.contains(&ids[2].to_hex().as_str()), "{e}");
-    assert!(e["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|l| l["height"] != blk_h), "{e}");
+    assert!(
+        e["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["height"] != blk_h),
+        "{e}"
+    );
     // Deleting the file of a block that had events is also detected (not "no events").
     std::fs::remove_file(&path).unwrap();
     let r = call(&a, "bbc_getReceipt", json!([ids[1].to_hex()]))["result"].clone();

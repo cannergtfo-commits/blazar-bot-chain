@@ -616,7 +616,23 @@ impl StateBackend for NodeBackend {
     fn reorg_status(&self) -> Option<ReorgStatusInfo> {
         let st = self.node.reorg_status();
         let u = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let anchor = {
+            let c = lock(&self.node.chain);
+            c.tip_height()
+                .checked_sub(st.recommended_confirmations)
+                .filter(|h| *h > 0)
+                .and_then(|h| {
+                    let id = c.active_at(h)?;
+                    let w = c.index().work_of(&id)?;
+                    Some(AnchorInfo {
+                        height: h,
+                        id: id.to_hex(),
+                        chain_work: hex::encode(w.to_be_bytes::<32>()),
+                    })
+                })
+        };
         Some(ReorgStatusInfo {
+            anchor,
             max_reorg_depth: st.max_reorg_depth,
             recommended_confirmations: st.recommended_confirmations,
             enforced: st.enforced,

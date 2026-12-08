@@ -200,6 +200,21 @@ pub const TESTNET_CHAIN_ID: u32 = 0xBBC0_0002;
 /// Regtest chain id.
 pub const REGTEST_CHAIN_ID: u32 = 0xBBC0_0003;
 
+/// Regtest genesis timestamp (2026-01-01T00:00:00Z); configurable per node for devnets.
+pub const REGTEST_GENESIS_TIMESTAMP: u64 = 1_767_225_600;
+
+/// Testnet genesis timestamp: **2026-12-08T00:00:00Z** (pre-beta regenesis, DECISIONS
+/// W3-12 / P-1). Part of the genesis id, so nodes of this release do not join, and refuse
+/// the data dirs of, the earlier testnet (2026-01-01), whose history the W3R3-a (session
+/// item caps) and F6 (coinbase maturity from genesis) rules would reject.
+pub const TESTNET_GENESIS_TIMESTAMP: u64 = 1_796_688_000;
+
+/// Mainnet (beta) genesis timestamp. **Not pinned: mainnet is not launched.** Nodes
+/// refuse `network = "mainnet"` until a release pins it here together with the release
+/// anchors (docs/BETA-MAINNET-CHECKLIST.md). Pinning it is a launch decision for the
+/// owner, not a code change to make casually.
+pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = None;
+
 /// 2.5 BBC: era-0 reward. With 4,200,000-block eras the halving series sums to
 /// just under 21,000,000 BBC.
 pub const INITIAL_REWARD: u128 = 2_500_000_000_000_000_000;

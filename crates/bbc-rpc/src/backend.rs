@@ -106,6 +106,23 @@ pub struct ReorgStatusInfo {
     pub operator_invalidated: u64,
     /// Alerts, newest first (at most 64).
     pub alerts: Vec<ReorgAlertInfo>,
+    /// Anchor candidate for a release / config pin (pre-beta): the active block
+    /// `recommended_confirmations` below the tip, its id and cumulative chain work. An
+    /// operator who trusts this node's chain pins it as `checkpoint = [height, "id"]` and
+    /// `min_chain_work = "chain_work"` (or in the release tables), so fresh nodes are
+    /// anchored and the reorg guard protects them. `None` while the chain is shorter.
+    pub anchor: Option<AnchorInfo>,
+}
+
+/// See [`ReorgStatusInfo::anchor`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AnchorInfo {
+    /// Height of the candidate block.
+    pub height: u64,
+    /// Its id (hex).
+    pub id: String,
+    /// Cumulative chain work up to and including it (64 hex digits, big-endian).
+    pub chain_work: String,
 }
 
 /// Result of `admin_invalidateBlock` / `admin_reconsiderBlock`.

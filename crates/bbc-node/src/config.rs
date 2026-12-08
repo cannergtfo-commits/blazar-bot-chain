@@ -311,7 +311,10 @@ pub struct NodeConfig {
     /// optional `0x`). While the best header chain has less, the node is in IBD and
     /// presyncs headers before storing them (see `presync`). Absent = 0 (regtest).
     pub min_chain_work: Option<String>,
-    /// Genesis timestamp (regtest/devnets; part of the genesis id).
+    /// Genesis timestamp override (part of the genesis id). `0` (default) = the network's
+    /// pinned value (`bbc_types::params::*_GENESIS_TIMESTAMP`). An override is allowed on
+    /// regtest and testnet (private devnets, e.g. a short live session); never on
+    /// mainnet. See [`Self::genesis_time`].
     pub genesis_timestamp: u64,
     /// Regtest genesis allocations (bech32m address, decimal base units).
     pub genesis_alloc: Vec<(String, String)>,
@@ -351,7 +354,7 @@ impl Default for NodeConfig {
             listen: true,
             checkpoint: None,
             min_chain_work: None,
-            genesis_timestamp: 1_767_225_600, // 2026-01-01T00:00:00Z
+            genesis_timestamp: 0, // the network's pinned value
             genesis_alloc: Vec::new(),
             node_key_seed: None,
             recovery_full_pow: false,
@@ -409,8 +412,13 @@ pub enum ConfigError {
     #[error("config value out of range: {0}")]
     Range(&'static str),
     /// Unsupported network.
-    #[error("unsupported network {0:?} (use regtest or testnet; there is no mainnet)")]
+    #[error("unsupported network {0:?} (use regtest, testnet or mainnet)")]
     Network(String),
+    /// Mainnet is not launched: this release pins no mainnet genesis.
+    #[error(
+        "mainnet is not launched: this release pins no mainnet genesis (docs/BETA-MAINNET-CHECKLIST.md)"
+    )]
+    MainnetNotPinned,
 }
 
 fn range<T: PartialOrd>(v: T, lo: T, hi: T, what: &'static str) -> Result<(), ConfigError> {
@@ -490,12 +498,32 @@ impl NodeConfig {
         Ok(c)
     }
 
-    /// Chain parameters for the configured network.
+    /// Chain parameters for the configured network. `mainnet` only once a release pins
+    /// its genesis ([`bbc_types::params::MAINNET_GENESIS_TIMESTAMP`]).
     pub fn params(&self) -> Result<bbc_types::params::ChainParams, ConfigError> {
         match self.network.as_str() {
             "regtest" => Ok(bbc_types::params::ChainParams::regtest()),
             "testnet" => Ok(bbc_types::params::ChainParams::testnet()),
+            "mainnet" => match bbc_types::params::MAINNET_GENESIS_TIMESTAMP {
+                Some(_) => Ok(bbc_types::params::ChainParams::mainnet()),
+                None => Err(ConfigError::MainnetNotPinned),
+            },
             other => Err(ConfigError::Network(other.to_string())),
+        }
+    }
+
+    /// Effective genesis timestamp: the override, else the network's pinned value.
+    pub fn genesis_time(&self) -> Result<u64, ConfigError> {
+        use bbc_types::params as p;
+        match (self.network.as_str(), self.genesis_timestamp) {
+            ("mainnet", 0) => p::MAINNET_GENESIS_TIMESTAMP.ok_or(ConfigError::MainnetNotPinned),
+            ("mainnet", _) => Err(ConfigError::Range(
+                "genesis_timestamp cannot be overridden on mainnet",
+            )),
+            ("testnet", 0) => Ok(p::TESTNET_GENESIS_TIMESTAMP),
+            ("regtest", 0) => Ok(p::REGTEST_GENESIS_TIMESTAMP),
+            ("testnet" | "regtest", t) => Ok(t),
+            (other, _) => Err(ConfigError::Network(other.to_string())),
         }
     }
 
@@ -518,6 +546,7 @@ impl NodeConfig {
     /// Reject out-of-range limits (no limit can be disabled by setting it to 0 or huge).
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.params()?;
+        self.genesis_time()?;
         self.min_chain_work()?;
         let l = &self.limits;
         range(l.max_outbound, 1, 64, "limits.max_outbound")?;
@@ -725,9 +754,37 @@ mod tests {
     }
 
     #[test]
+    fn genesis_time_is_pinned_per_network() {
+        use bbc_types::params as p;
+        let r = NodeConfig::from_toml("network = \"regtest\"").unwrap();
+        assert_eq!(r.genesis_time().unwrap(), p::REGTEST_GENESIS_TIMESTAMP);
+        let t = NodeConfig::from_toml("network = \"testnet\"").unwrap();
+        // Pre-beta regenesis (W3R3-a / F6): 2026-12-08T00:00:00Z, not the old 2026-01-01.
+        assert_eq!(t.genesis_time().unwrap(), 1_796_688_000);
+        assert_ne!(p::TESTNET_GENESIS_TIMESTAMP, p::REGTEST_GENESIS_TIMESTAMP);
+        // Private devnets may override on testnet / regtest.
+        let d =
+            NodeConfig::from_toml("network = \"testnet\"\ngenesis_timestamp = 1800000000").unwrap();
+        assert_eq!(d.genesis_time().unwrap(), 1_800_000_000);
+        // Never on mainnet (and mainnet is not pinned in this release).
+        assert_eq!(p::MAINNET_GENESIS_TIMESTAMP, None);
+        let m = NodeConfig {
+            network: "mainnet".into(),
+            genesis_timestamp: 1_800_000_000,
+            ..NodeConfig::default()
+        };
+        assert!(m.genesis_time().is_err());
+    }
+
+    #[test]
     fn bad_values_and_unknown_keys_rejected() {
+        // Mainnet is not launched: refused until a release pins its genesis.
         assert!(matches!(
             NodeConfig::from_toml("network = \"mainnet\""),
+            Err(ConfigError::MainnetNotPinned)
+        ));
+        assert!(matches!(
+            NodeConfig::from_toml("network = \"devnet\""),
             Err(ConfigError::Network(_))
         ));
         assert!(matches!(

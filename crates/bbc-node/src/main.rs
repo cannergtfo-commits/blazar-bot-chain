@@ -78,7 +78,11 @@ fn main() {
         // The reorg guard (DECISIONS W3-15) is only as good as the chain it starts on: a
         // fresh node without min_chain_work / a checkpoint can be fed a low-work chain.
         if cfg.network != "regtest" {
-            if cfg.min_chain_work.is_none() && bbc_node::node::release_checkpoint(&cfg.network).is_none() && cfg.checkpoint.is_none() {
+            if cfg.min_chain_work.is_none()
+                && bbc_node::node::release_min_chain_work(&cfg.network).is_none()
+                && bbc_node::node::release_checkpoint(&cfg.network).is_none()
+                && cfg.checkpoint.is_none()
+            {
                 tracing::warn!(
                     target: "bbc_node",
                     network = %cfg.network,
