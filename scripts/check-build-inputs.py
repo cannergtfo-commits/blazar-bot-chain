@@ -152,7 +152,7 @@ def check_depinfo():
     shared = {os.path.join(ROOT, f) for f in DEPINFO_SHARED}
     for g in DEPINFO_SHARED_GLOBS:
         shared.update(os.path.realpath(x) for x in glob.glob(os.path.join(ROOT, g)))
-    checked = skipped = 0
+    checked = skipped = foreign = 0
     for d in glob.glob(os.path.join(build_dir, "**", "*.d"), recursive=True):
         rule, deps = parse_depfile(d)
         if rule is None:
@@ -166,19 +166,25 @@ def check_depinfo():
         resolved = [os.path.realpath(x if os.path.isabs(x) else os.path.join(ROOT, x)) for x in deps]
         # Written by a build of another checkout of this repo sharing the target dir (git
         # worktrees reuse one CARGO_TARGET_DIR): rustc records the workspace-root shared
-        # files (clippy.toml, ...) of *that* checkout by absolute path, and its relative
-        # source paths would otherwise be resolved against this ROOT. Only exact shared
-        # file names at the root of another Cargo workspace qualify; that checkout's own
-        # CI checks its builds.
-        if any(
-            os.path.isabs(raw)
-            and os.path.basename(x) in DEPINFO_SHARED
-            and os.path.dirname(x) != ROOT
-            and os.path.isfile(os.path.join(os.path.dirname(x), "Cargo.toml"))
+        # files (clippy.toml, ...) of *that* checkout by absolute path. Drop only those
+        # entries; every other file of that dep-info is still checked (relative source
+        # paths resolve to the same crates/ layout here). Only exact shared file names at
+        # the root of another Cargo workspace qualify, so an out-of-crate include is never
+        # dropped.
+        keep = [
+            (x, raw)
             for x, raw in zip(resolved, deps)
-        ):
-            skipped += 1
-            continue
+            if not (
+                os.path.isabs(raw)
+                and os.path.basename(x) in DEPINFO_SHARED
+                and os.path.dirname(x) != ROOT
+                and os.path.isfile(os.path.join(os.path.dirname(x), "Cargo.toml"))
+            )
+        ]
+        if len(keep) != len(resolved):
+            foreign += 1
+            resolved = [x for x, _ in keep]
+            deps = [raw for _, raw in keep]
         root = next((r for r in resolved if r.endswith(".rs")), None)
         if root not in roots:
             continue  # not a workspace target (registry crate, other workspace)
@@ -192,7 +198,10 @@ def check_depinfo():
     for src, n in sorted(needed.items()):
         if n == 0:
             fail(f"no dep-info for {roots[src][1]} ({os.path.relpath(src, ROOT)}) in {build_dir}: build first")
-    print(f"check-build-inputs depinfo: {checked} dep-info files checked, {skipped} foreign skipped")
+    print(
+        f"check-build-inputs depinfo: {checked} dep-info files checked, {skipped} foreign skipped, "
+        f"{foreign} with another checkout's shared files ignored"
+    )
 
 
 def main():

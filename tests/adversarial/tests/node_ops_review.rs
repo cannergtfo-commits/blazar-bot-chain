@@ -373,9 +373,22 @@ async fn finding_loopback_proxy_inherits_loopback_privileges() {
         "proxied request with forwarding headers must not be local: {r}"
     );
     let r = admin_peers(&proxy, false).await;
+    // Pre-beta latch (HoS E2R-a/E3-a residual): the forwarding-header request above proved a
+    // proxy is in front of this listener, so header-less requests on it are no longer local
+    // until restart (before the latch this pinned N3 as still local).
+    assert!(
+        r["result"].is_null() && r["error"].is_object(),
+        "latched listener: header-less request is not local: {r}"
+    );
+    // N3 residual: a fresh listener that has never seen a forwarding header (a transparent
+    // same-host proxy that adds none) still treats header-less loopback requests as local.
+    let fresh = router(b.clone(), &cfg, l).layer(MockConnectInfo(
+        "127.0.0.1:40124".parse::<SocketAddr>().unwrap(),
+    ));
+    let r = admin_peers(&fresh, false).await;
     assert!(
         r["result"]["peers"].is_array(),
-        "header-less same-host proxy still looks local (N3): {r}"
+        "fresh listener: header-less same-host proxy still looks local (N3 residual): {r}"
     );
     // Guard: a genuinely remote TCP peer is refused even with spoofed headers.
     let remote = router(b, &cfg, l).layer(MockConnectInfo(

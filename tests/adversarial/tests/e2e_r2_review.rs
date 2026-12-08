@@ -181,7 +181,23 @@ async fn proxied_listener_is_fail_closed_even_through_a_hop_by_hop_proxy() {
     assert!(!up.to_ascii_lowercase().contains("x-forwarded-for"));
     let up2 = up.clone();
     let (st, body) = blocking(move || raw(a, &up2, "admin_peers")).await;
-    assert!(served(&body), "default listener: fail-open path is local: {st} {body}");
+    // Pre-beta (HoS E2R-a/E3-a residual): the honest proxied request above already carried
+    // a forwarding header, which latched this listener's loopback privileges off until
+    // restart, so the header-stripped request is no longer local (it was before the latch).
+    assert!(
+        !served(&body),
+        "default listener: latched, the stripped request is not local: {st} {body}"
+    );
+    // Residual that remains (documented in NODE.md / DECISIONS P-2): on a *fresh* default
+    // listener that has never seen a forwarding header, the first header-stripped request
+    // is indistinguishable from the operator's own and is local.
+    let fresh = listener(peer_cfg()).await;
+    let up3 = up.clone();
+    let (st, body) = blocking(move || raw(fresh, &up3, "admin_peers")).await;
+    assert!(
+        served(&body),
+        "fresh default listener: header-less path is still local (residual): {st} {body}"
+    );
     // Proxied-listener mode (`trust_loopback = false`, node `rpc_trust_loopback = false`):
     // nothing on this listener is local, header or not.
     let p = listener(ServerConfig {
