@@ -426,9 +426,40 @@ fn opencl_dag_text(parts: u32) -> (String, String, String) {
     (params, args, pick)
 }
 
+/// The embedded kernel files with CRLF line endings turned into LF. `include_str!` embeds
+/// the checkout's bytes as they are, and a Windows checkout with `core.autocrlf=true` has
+/// CRLF in them, which broke the `@DAG_PICK@\n` placeholder match ("unfilled template
+/// placeholder"). Normalising on use makes the generated source (and so its hash) the same
+/// on every checkout; `.gitattributes` also pins `eol=lf` for the kernel files.
+fn lf(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\r') {
+        std::borrow::Cow::Owned(s.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 /// Assemble a complete source. `loop_src` must pass [`validate_loop`]; the shape is
 /// clamped (and `dag_parts` must be 1 except for OpenCL).
 pub fn assemble(
+    backend: Backend,
+    banner: Banner,
+    loop_src: &str,
+    shape: Shape,
+) -> Result<KernelSource, GpuError> {
+    assemble_from(
+        (COMMON_H, CUDA_TEMPLATE, OPENCL_TEMPLATE),
+        backend,
+        banner,
+        loop_src,
+        shape,
+    )
+}
+
+/// [`assemble`] over explicit `(common header, CUDA template, OpenCL template)` texts, so a
+/// test can feed CRLF copies of the kernel files.
+fn assemble_from(
+    (common_h, cuda_tpl, opencl_tpl): (&str, &str, &str),
     backend: Backend,
     banner: Banner,
     loop_src: &str,
@@ -459,9 +490,9 @@ pub fn assemble(
         dag_parts,
     };
     let (prelude, body) = match backend {
-        Backend::Cuda => (PRELUDE_CUDA, CUDA_TEMPLATE),
-        Backend::OpenCl => (PRELUDE_OPENCL, OPENCL_TEMPLATE),
-        Backend::HostC => (PRELUDE_HOST, ""),
+        Backend::Cuda => (PRELUDE_CUDA, lf(cuda_tpl)),
+        Backend::OpenCl => (PRELUDE_OPENCL, lf(opencl_tpl)),
+        Backend::HostC => (PRELUDE_HOST, std::borrow::Cow::Borrowed("")),
     };
     let mut s = String::with_capacity(48 * 1024);
     let _ = writeln!(
@@ -471,9 +502,10 @@ pub fn assemble(
         banner.prog_seed, banner.cnt_dag, banner.cnt_cache, banner.cnt_math, banner.period_length
     );
     s.push_str(prelude);
-    s.push_str(COMMON_H);
+    s.push_str(&lf(common_h));
     s.push('\n');
-    s.push_str(loop_src);
+    let loop_src = lf(loop_src);
+    s.push_str(&loop_src);
     if !loop_src.ends_with('\n') {
         s.push('\n');
     }
@@ -518,6 +550,34 @@ mod tests {
             max_results: 4,
             group: 256,
             dag_parts: parts,
+        }
+    }
+
+    /// Windows checkouts with `core.autocrlf=true` embed the kernel files with CRLF: the
+    /// generated source must be byte-identical to the LF one (no "unfilled template
+    /// placeholder", no `\r` in the output), for every backend and part count.
+    #[test]
+    fn crlf_kernel_files_assemble_identically() {
+        let crlf = |t: &str| t.replace("\r\n", "\n").replace('\n', "\r\n");
+        let (h, c, o) = (crlf(COMMON_H), crlf(CUDA_TEMPLATE), crlf(OPENCL_TEMPLATE));
+        assert!(o.contains("@DAG_PICK@\r\n"), "fixture really is CRLF");
+        let loop_lf = tiny_loop();
+        let b = Banner {
+            cnt_dag: 64,
+            ..Banner::default()
+        };
+        for (backend, parts) in [
+            (Backend::Cuda, 1),
+            (Backend::HostC, 1),
+            (Backend::OpenCl, 1),
+            (Backend::OpenCl, 2),
+            (Backend::OpenCl, MAX_DAG_PARTS),
+        ] {
+            let want = assemble(backend, b, &loop_lf, shape(parts)).unwrap();
+            let got = assemble_from((&h, &c, &o), backend, b, &loop_lf, shape(parts));
+            let got = got.unwrap_or_else(|e| panic!("{backend:?} x{parts}: {e}"));
+            assert_eq!(got.text(), want.text(), "{backend:?} x{parts}");
+            assert!(!got.text().contains('\r'));
         }
     }
 
