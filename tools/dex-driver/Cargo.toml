@@ -1,0 +1,27 @@
+[package]
+name = "bbc-dex-driver"
+description = "Test-network driver: fresh test wallets, deploy the example tokens + DEX, add liquidity, swap, remove liquidity, and read pool state from any node"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# Stand-alone workspace (like tests/e2e) so the root Cargo.toml needs no edit.
+[workspace]
+
+[[bin]]
+name = "bbc-dex-driver"
+path = "src/main.rs"
+
+[dependencies]
+bbc-crypto = { path = "../../crates/bbc-crypto", features = ["signing", "keystore"] }
+bbc-types = { path = "../../crates/bbc-types" }
+bbc-sdk = { path = "../../crates/bbc-sdk" }
+serde_json = "1"
+hex = "0.4"
+bbc-example-dex-math = { path = "../../contracts/examples/dex-math" }
+bbc-contract-sdk = { path = "../../crates/bbc-contract-sdk" }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+
+[profile.release]
+overflow-checks = true

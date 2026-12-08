@@ -20,6 +20,31 @@ name = "bbc-contract-sdk"
 version = "0.0.1"
 
 [[package]]
+name = "bbc-example-dex-factory"
+version = "0.0.1"
+dependencies = [
+ "bbc-contract-env",
+ "bbc-contract-sdk",
+ "bbc-example-dex-math",
+]
+
+[[package]]
+name = "bbc-example-dex-math"
+version = "0.0.1"
+dependencies = [
+ "bbc-contract-sdk",
+]
+
+[[package]]
+name = "bbc-example-dex-router"
+version = "0.0.1"
+dependencies = [
+ "bbc-contract-env",
+ "bbc-contract-sdk",
+ "bbc-example-dex-math",
+]
+
+[[package]]
 name = "bbc-example-game"
 version = "0.0.1"
 dependencies = [
