@@ -78,8 +78,10 @@ done
 eval exec $zig cc -target x86_64-linux-musl \$args
 ZCC
 # glibc build: link against glibc 2.28 symbols (Debian 10 / Ubuntu 20.04 / RHEL 8 and
-# newer) instead of whatever the build host has.
-sed -e 's/-target x86_64-linux-musl/-target x86_64-linux-gnu.2.28/' "$bin/zcc" > "$bin/zcc-gnu"
+# newer) instead of whatever the build host has. The host is also x86_64-linux-gnu, so
+# this linker also links build scripts (panic=unwind): keep -lgcc_s there.
+sed -e 's/-target x86_64-linux-musl/-target x86_64-linux-gnu.2.28/' \
+    -e 's/--target=\*|-lgcc_s|/--target=*|/' "$bin/zcc" > "$bin/zcc-gnu"
 printf '#!/bin/sh\nexec %s ar "$@"\n' "$zig" > "$bin/zar"
 chmod +x "$bin/zcc" "$bin/zcc-gnu" "$bin/zar"
 zig_version="$($zig version)"
