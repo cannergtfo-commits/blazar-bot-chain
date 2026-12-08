@@ -55,3 +55,38 @@ async fn data_dir_is_bound_to_its_genesis() {
     assert!(Node::new(c2).is_err());
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// PB-01: the read-only "does this dir link to our genesis" check falls back to the header
+/// log when a block file is missing, and a refusal never writes anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_check_uses_header_log_and_never_writes() {
+    let d = dir("b");
+    let mut c = cfg(161);
+    c.data_dir = Some(d.clone());
+    let n = Node::new(c.clone()).unwrap();
+    mine(&n, 4, 1).await;
+    let ids: Vec<_> = {
+        let c = n.chain.lock().unwrap();
+        (0..=4).map(|h| c.active_at(h).unwrap()).collect()
+    };
+    drop(n);
+    std::fs::remove_file(d.join(CHAIN_FILE)).unwrap();
+    // Remove the middle block files: only the header log still knows those links.
+    for id in &ids[2..4] {
+        std::fs::remove_file(d.join("blocks").join(format!("{}.blk", id.to_hex()))).unwrap();
+    }
+    let snap = |p: &str| std::fs::read(d.join(p)).unwrap();
+    let (tip0, log0) = (snap("tip"), snap("headers.log"));
+    // Another genesis: refused, and tip + headers.log are byte-identical afterwards.
+    let mut other = c.clone();
+    other.genesis_timestamp = bbc_types::params::REGTEST_GENESIS_TIMESTAMP + 1;
+    let e = Node::new(other).err().expect("must refuse").to_string();
+    assert!(e.contains("do not connect"), "{e}");
+    assert_eq!((snap("tip"), snap("headers.log")), (tip0, log0));
+    assert!(!d.join(CHAIN_FILE).exists());
+    // Our own genesis: the link is found through the header log, so the dir is adopted.
+    let n = Node::new(c).unwrap();
+    assert!(d.join(CHAIN_FILE).exists());
+    drop(n);
+    std::fs::remove_dir_all(&d).unwrap();
+}
