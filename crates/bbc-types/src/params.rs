@@ -339,12 +339,18 @@ pub fn genesis_message_commitment(m: &str) -> crate::Hash32 {
     bbc_crypto::hash::tagged_hash(bbc_crypto::hash::tags::GENESIS_MESSAGE, &[m.as_bytes()])
 }
 
-/// The beta mainnet is pinned in this build (timestamp and headline both set): nodes,
-/// the miner and the miner app accept `mainnet` / `bbc1...` addresses only then.
+/// The beta mainnet's genesis is defined in this build (timestamp and headline set): enough to
+/// COMPUTE the mainnet genesis id (`--print-genesis`, used by `scripts/pin-genesis.sh` to
+/// derive [`MAINNET_GENESIS_ID`]). It does not let a node run on mainnet.
+pub const fn mainnet_genesis_defined() -> bool {
+    MAINNET_GENESIS_TIMESTAMP.is_some() && MAINNET_GENESIS_MESSAGE.is_some()
+}
+
+/// The beta mainnet is pinned in this build (timestamp, headline AND expected genesis id all
+/// set; LP-17): nodes, the miner and the miner app accept `mainnet` / `bbc1...` addresses
+/// only then.
 pub const fn mainnet_launched() -> bool {
-    MAINNET_GENESIS_TIMESTAMP.is_some()
-        && MAINNET_GENESIS_MESSAGE.is_some()
-        && MAINNET_GENESIS_ID.is_some()
+    mainnet_genesis_defined() && MAINNET_GENESIS_ID.is_some()
 }
 
 /// 2.5 BBC: era-0 reward. With 4,200,000-block eras the halving series sums to

@@ -72,8 +72,14 @@ fn main() {
             .unwrap_or_else(|e| fail(&format!("cannot read config {p}: {e}"))),
         None => String::new(),
     };
-    let cfg = NodeConfig::from_toml_for(&body, network.as_deref())
-        .unwrap_or_else(|e| fail(&e.to_string()));
+    let cfg = if only_genesis {
+        // Computes (never starts) the genesis: allowed once timestamp and headline are
+        // pinned, even before the expected id is written (the pin script derives it here).
+        NodeConfig::from_toml_for_print_genesis(&body, network.as_deref())
+    } else {
+        NodeConfig::from_toml_for(&body, network.as_deref())
+    }
+    .unwrap_or_else(|e| fail(&e.to_string()));
     if only_genesis {
         print_genesis(cfg);
         return;

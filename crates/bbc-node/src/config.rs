@@ -258,6 +258,10 @@ pub struct NodeConfig {
     pub network: String,
     /// Data directory (`None`: in-memory store only).
     pub data_dir: Option<PathBuf>,
+    /// Only `--print-genesis` sets this (never a config key): compute the mainnet genesis
+    /// when timestamp and headline are pinned but the expected id is not yet written.
+    #[serde(skip)]
+    pub allow_unpinned_mainnet_genesis: bool,
     /// P2P (QUIC/UDP) bind address.
     pub p2p_bind: SocketAddr,
     /// JSON-RPC bind address (loopback by default; see bbc-rpc for public binds).
@@ -352,6 +356,7 @@ impl Default for NodeConfig {
         NodeConfig {
             network: "regtest".into(),
             data_dir: None,
+            allow_unpinned_mainnet_genesis: false,
             p2p_bind: SocketAddr::from(([127, 0, 0, 1], 18_645)),
             rpc_bind: SocketAddr::from(([127, 0, 0, 1], 8_645)),
             rpc: true,
@@ -438,7 +443,7 @@ pub enum ConfigError {
     /// Mainnet is not launched: this build does not pin the full mainnet genesis
     /// (timestamp and headline, `bbc_types::params::mainnet_launched`).
     #[error(
-        "mainnet is not launched in this build: its genesis (timestamp and headline) is not pinned (docs/BETA-MAINNET-CHECKLIST.md)"
+        "mainnet is not launched in this build: its genesis (timestamp, headline and genesis id) is not pinned (docs/BETA-MAINNET-CHECKLIST.md)"
     )]
     MainnetNotPinned,
     /// A testnet config still sets the pre-regenesis genesis timestamp (PB-10).
@@ -519,8 +524,30 @@ impl NodeConfig {
         s: &str,
         network_override: Option<&str>,
     ) -> Result<NodeConfig, ConfigError> {
-        let mut c: NodeConfig =
+        let c: NodeConfig =
             toml::from_str(s).map_err(|e| ConfigError::Parse(parse_error(s, &e)))?;
+        Self::finish_parse(c, s, network_override, false)
+    }
+
+    /// [`Self::from_toml_for`] for `--print-genesis`: mainnet is accepted as soon as its
+    /// timestamp and headline are pinned, before `MAINNET_GENESIS_ID` is written. Nothing is
+    /// started or written by `--print-genesis`.
+    pub fn from_toml_for_print_genesis(
+        s: &str,
+        network_override: Option<&str>,
+    ) -> Result<NodeConfig, ConfigError> {
+        let c: NodeConfig =
+            toml::from_str(s).map_err(|e| ConfigError::Parse(parse_error(s, &e)))?;
+        Self::finish_parse(c, s, network_override, true)
+    }
+
+    fn finish_parse(
+        mut c: NodeConfig,
+        s: &str,
+        network_override: Option<&str>,
+        print_genesis: bool,
+    ) -> Result<NodeConfig, ConfigError> {
+        c.allow_unpinned_mainnet_genesis = print_genesis;
         if let Some(n) = network_override {
             c.network = n.to_string();
         }
@@ -538,15 +565,20 @@ impl NodeConfig {
         Ok(c)
     }
 
+    /// Mainnet is usable: launched, or (`--print-genesis` only) its genesis is defined.
+    fn mainnet_allowed(&self) -> bool {
+        use bbc_types::params as p;
+        p::mainnet_launched()
+            || (self.allow_unpinned_mainnet_genesis && p::mainnet_genesis_defined())
+    }
+
     /// Chain parameters for the configured network. `mainnet` only once a release pins
     /// its genesis ([`bbc_types::params::MAINNET_GENESIS_TIMESTAMP`]).
     pub fn params(&self) -> Result<bbc_types::params::ChainParams, ConfigError> {
         match self.network.as_str() {
             "regtest" => Ok(bbc_types::params::ChainParams::regtest()),
             "testnet" => Ok(bbc_types::params::ChainParams::testnet()),
-            "mainnet" if bbc_types::params::mainnet_launched() => {
-                Ok(bbc_types::params::ChainParams::mainnet())
-            }
+            "mainnet" if self.mainnet_allowed() => Ok(bbc_types::params::ChainParams::mainnet()),
             "mainnet" => Err(ConfigError::MainnetNotPinned),
             other => Err(ConfigError::Network(other.to_string())),
         }
@@ -557,7 +589,7 @@ impl NodeConfig {
         use bbc_types::params as p;
         match (self.network.as_str(), self.genesis_timestamp) {
             ("mainnet", 0) => p::MAINNET_GENESIS_TIMESTAMP
-                .filter(|_| p::mainnet_launched())
+                .filter(|_| self.mainnet_allowed())
                 .ok_or(ConfigError::MainnetNotPinned),
             ("mainnet", _) => Err(ConfigError::Range(
                 "genesis_timestamp cannot be overridden on mainnet",
