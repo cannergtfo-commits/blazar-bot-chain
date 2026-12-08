@@ -133,6 +133,41 @@ def parse_depfile(path):
     return None, []
 
 
+def sibling_worktree_roots():
+    """Realpaths of the OTHER checkouts of this repository (git worktrees sharing one
+    .git, plus the main checkout). Read from git's own registry, so an unrelated Cargo
+    project elsewhere on disk never qualifies. Empty if this is not a git checkout."""
+    roots = set()
+    gitdir = os.path.join(ROOT, ".git")
+    common = None
+    if os.path.isdir(gitdir):
+        common = gitdir
+    elif os.path.isfile(gitdir):
+        with open(gitdir, encoding="utf-8", errors="surrogateescape") as f:
+            line = f.read().strip()
+        if line.startswith("gitdir:"):
+            gd = line[len("gitdir:"):].strip()
+            gd = gd if os.path.isabs(gd) else os.path.join(ROOT, gd)
+            # <main>/.git/worktrees/<name>
+            parent = os.path.dirname(os.path.realpath(gd))
+            if os.path.basename(parent) == "worktrees":
+                common = os.path.dirname(parent)
+    if common is None:
+        return roots
+    roots.add(os.path.realpath(os.path.dirname(common)))
+    wt = os.path.join(common, "worktrees")
+    if os.path.isdir(wt):
+        for name in os.listdir(wt):
+            f = os.path.join(wt, name, "gitdir")
+            if os.path.isfile(f):
+                with open(f, encoding="utf-8", errors="surrogateescape") as fh:
+                    p = fh.read().strip()
+                if p:
+                    roots.add(os.path.realpath(os.path.dirname(p)))
+    roots.discard(ROOT)
+    return roots
+
+
 def check_depinfo():
     m = metadata(no_deps=True)
     build_dir = os.path.realpath(m.get("build_directory") or m["target_directory"])
@@ -153,6 +188,7 @@ def check_depinfo():
     for g in DEPINFO_SHARED_GLOBS:
         shared.update(os.path.realpath(x) for x in glob.glob(os.path.join(ROOT, g)))
     checked = skipped = foreign = 0
+    siblings = sibling_worktree_roots()
     for d in glob.glob(os.path.join(build_dir, "**", "*.d"), recursive=True):
         rule, deps = parse_depfile(d)
         if rule is None:
@@ -168,17 +204,17 @@ def check_depinfo():
         # worktrees reuse one CARGO_TARGET_DIR): rustc records the workspace-root shared
         # files (clippy.toml, ...) of *that* checkout by absolute path. Drop only those
         # entries; every other file of that dep-info is still checked (relative source
-        # paths resolve to the same crates/ layout here). Only exact shared file names at
-        # the root of another Cargo workspace qualify, so an out-of-crate include is never
-        # dropped.
+        # paths resolve to the same crates/ layout here). Only exact shared file names
+        # (DEPINFO_SHARED) at the root of another registered git worktree of this
+        # repository qualify (sibling_worktree_roots), so an out-of-crate include from
+        # anywhere else, even one named Cargo.toml or clippy.toml, is still flagged.
         keep = [
             (x, raw)
             for x, raw in zip(resolved, deps)
             if not (
                 os.path.isabs(raw)
                 and os.path.basename(x) in DEPINFO_SHARED
-                and os.path.dirname(x) != ROOT
-                and os.path.isfile(os.path.join(os.path.dirname(x), "Cargo.toml"))
+                and os.path.dirname(x) in siblings
             )
         ]
         if len(keep) != len(resolved):
@@ -200,7 +236,7 @@ def check_depinfo():
             fail(f"no dep-info for {roots[src][1]} ({os.path.relpath(src, ROOT)}) in {build_dir}: build first")
     print(
         f"check-build-inputs depinfo: {checked} dep-info files checked, {skipped} foreign skipped, "
-        f"{foreign} with another checkout's shared files ignored"
+        f"{foreign} with a sibling worktree's shared files ignored"
     )
 
 
