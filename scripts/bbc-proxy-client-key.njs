@@ -4,7 +4,9 @@
 // IPv6 keyed as IPv4. IPv4-compatible ::a.b.c.d keys as 0000:0000:0000:0000
 // (treat leftover ":" as "::" after the dotted split; HoS E6-a). Do not regex
 // $remote_addr (HoS E5-a). On parse failure return the shared fallback
-// "unparsable" — never the raw string (HoS E6-a).
+// "unparsable" — never the raw string (HoS E6-a), for IPv4 too (HoS E6-b).
+// The fallback is an ordinary shared nginx key: every unparsable client shares
+// ONE per-client limit_req rate (not the node's overflow budget).
 //
 // nginx (load_module is main-context; js_import / js_set are http-context):
 //   load_module modules/ngx_http_js_module.so;
@@ -38,7 +40,9 @@ function client_key(addr) {
         return FALLBACK_KEY;
     }
     if (s.indexOf(":") < 0) {
-        return s; // IPv4
+        // IPv4: validated like Python's ipaddress (four decimal octets 0..255, no
+        // leading zeros), so every parse failure uses the shared key (HoS E6-b).
+        return valid_ipv4(s) ? s : FALLBACK_KEY;
     }
     var words = expand_ipv6(s);
     if (words === null) {
@@ -55,6 +59,19 @@ function client_key(addr) {
     }
     return pad4(words[0]) + ":" + pad4(words[1]) + ":" +
         pad4(words[2]) + ":" + pad4(words[3]);
+}
+
+function valid_ipv4(s) {
+    var d = s.split(".");
+    if (d.length !== 4) {
+        return false;
+    }
+    for (var i = 0; i < 4; i++) {
+        if (!/^(0|[1-9][0-9]{0,2})$/.test(d[i]) || Number(d[i]) > 255) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function pad4(w) {
@@ -194,7 +211,15 @@ function self_test() {
         "2001:db8:1:2:3:4:5:6:7",
         "2001:db8::1/64",
         "::192.0.2.01",
-        ""
+        "",
+        // E6-b: colon-less junk and malformed IPv4 use the shared key too.
+        "not-an-ip",
+        "192.0.2.01",
+        "192.0.2.256",
+        "192.0.2",
+        "192.0.2.1.5",
+        "1e3.0.0.1",
+        "192.0.2.-1"
     ];
     var i;
     for (i = 0; i < bad.length; i++) {
