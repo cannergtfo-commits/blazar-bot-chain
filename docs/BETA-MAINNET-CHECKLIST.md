@@ -49,6 +49,8 @@ Coinbase maturity 120 blocks.
 | Strict CLI | `bbc-node` refuses unknown options / stray args (exit 2); `--help`, `--version`, `--print-genesis` start nothing. Miner: `--version`, `<cmd> --help` |
 | Docs | `docs/QUICKSTART.md` (newcomers), `docs/RELEASE.md` (reproducible builds) |
 | Release | `scripts/release.sh` (Linux musl static + glibc 2.28 GPU), `scripts/release.ps1` (Windows), version `0.1.0-beta.1` |
+| Pre-pin builds | Built 2026-12-08 from this tip with the headline still `None`, so they **refuse mainnet** and are for the Saturday testnet rehearsal only. Never publish them: launch builds come from the pin commit (step 1-2 below) and have different hashes |
+| Launch-mode check | Workspace tests also run with a sample headline pinned (uncommitted): all pass after the fixes in this branch (miner telemetry schema now allows `"mainnet"`) |
 
 **Launch-day steps (owner's go required for each):**
 1. Pick the headline, then `scripts/pin-genesis.sh "<headline>" --out <release dir>`: pins it,
