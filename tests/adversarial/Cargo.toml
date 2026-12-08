@@ -40,6 +40,10 @@ proptest = "1"
 bbc-node = { path = "../../crates/bbc-node" }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 hex = "0.4"
+# DEX review (0646f31, security/dex-audit): AMM math under test + big-int reference.
+bbc-example-dex-math = { path = "../../contracts/examples/dex-math" }
+bbc-contract-sdk = { path = "../../crates/bbc-contract-sdk" }
+num-bigint = "0.4"
 
 [profile.test]
 opt-level = 2

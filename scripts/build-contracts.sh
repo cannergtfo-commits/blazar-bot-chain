@@ -31,7 +31,7 @@ fi
 export CARGO_TARGET_DIR="${target}"
 (cd contracts && cargo build --quiet --release --locked --target wasm32v1-none)
 stale=0
-for n in token nft game htlc; do
+for n in token nft game htlc dex_factory dex_router; do
   src="${target}/wasm32v1-none/release/bbc_example_${n}.wasm"
   dst="${out}/${n}.wasm"
   if [[ "${1:-}" == "--check" ]]; then
