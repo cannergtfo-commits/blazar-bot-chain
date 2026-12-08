@@ -28,11 +28,15 @@ fn fixture() -> &'static Fixture {
         let backend = Arc::new(MockBackend::new(ChainParams::regtest()).expect("mock"));
         backend.fund(bbc_types::Address([1; 32]), 1_000_000);
         Fixture {
-            rw: Api::new(backend.clone(), ApiConfig { allow_writes: true }),
+            rw: Api::new(backend.clone(), ApiConfig {
+                    allow_writes: true,
+                    ..ApiConfig::default()
+                }),
             ro: Api::new(
                 backend.clone(),
                 ApiConfig {
                     allow_writes: false,
+                    ..ApiConfig::default()
                 },
             ),
             mcp: McpServer::new(backend.clone(), false),
