@@ -146,9 +146,25 @@ fn unreachable_node_bad_address_and_public_host() {
     assert_eq!(events(&lines, "error").len(), 2); // one retry notice, one fatal
     let main = Address([1; 32]).encode(Network::Mainnet);
     assert!(main.starts_with("bbc1"));
-    let (code, lines, _) = run_miner(&["mine", "--address", &main, "--json"]);
-    assert_eq!(code, 3, "mainnet is not launched");
-    check_schema(&lines);
+    if bbc_types::params::mainnet_launched() {
+        // Launch build: a bbc1 address is accepted; with no node it is "unreachable".
+        let (code, lines, _) = run_miner(&[
+            "mine",
+            "--address",
+            &main,
+            "--rpc",
+            "http://127.0.0.1:9/rpc",
+            "--json",
+            "--max-retries",
+            "0",
+        ]);
+        assert_eq!(code, 4, "mainnet address accepted in a launch build");
+        check_schema(&lines);
+    } else {
+        let (code, lines, _) = run_miner(&["mine", "--address", &main, "--json"]);
+        assert_eq!(code, 3, "mainnet is not launched");
+        check_schema(&lines);
+    }
     let (code, _, _) = run_miner(&["mine", "--address", "tbbc1qqqq", "--json"]);
     assert_eq!(code, 3);
     // Plain-HTTP getwork is loopback-only now (R-T6-M3): LAN and public hosts are refused,

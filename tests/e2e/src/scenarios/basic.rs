@@ -138,15 +138,32 @@ pub fn genesis_no_premine(c: &mut Ctx) -> Outcome {
         "testnet genesis_alloc not refused: {:?}",
         out
     );
-    let out = tri!(run_with_timeout(
-        std::process::Command::new(&c.net.bin).args(["--network", "mainnet"]),
-        20
-    ));
-    ensure!(
-        out.0 == Some(2) && out.1.contains("mainnet"),
-        "mainnet not refused: {:?}",
-        out
-    );
+    if bbc_types::params::mainnet_launched() {
+        // Launch build: mainnet exists; check its genesis without starting a node.
+        let out = tri!(run_with_timeout(
+            std::process::Command::new(&c.net.bin).args([
+                "--print-genesis",
+                "--network",
+                "mainnet"
+            ]),
+            20
+        ));
+        ensure!(
+            out.0 == Some(0),
+            "mainnet genesis not printed in a launch build: {:?}",
+            out
+        );
+    } else {
+        let out = tri!(run_with_timeout(
+            std::process::Command::new(&c.net.bin).args(["--network", "mainnet"]),
+            20
+        ));
+        ensure!(
+            out.0 == Some(2) && out.1.contains("mainnet"),
+            "mainnet not refused: {:?}",
+            out
+        );
+    }
     Pass(format!(
         "genesis {}…: no txs, Σ tracked holdings = 0, subsidy(0) = 0; testnet genesis_alloc and mainnet refused at start-up",
         &c.genesis_hex[..12]

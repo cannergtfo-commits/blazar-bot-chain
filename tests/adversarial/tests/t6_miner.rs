@@ -737,10 +737,17 @@ fn payout_refuses_mainnet_and_garbage() {
         payout(&a.encode(Network::Regtest)),
         Ok((Network::Regtest, _))
     ));
-    assert!(matches!(
-        payout(&a.encode(Network::Mainnet)),
-        Err(MinerError::Config(_))
-    ));
+    if bbc_types::params::mainnet_launched() {
+        assert!(matches!(
+            payout(&a.encode(Network::Mainnet)),
+            Ok((Network::Mainnet, x)) if x == a
+        ));
+    } else {
+        assert!(matches!(
+            payout(&a.encode(Network::Mainnet)),
+            Err(MinerError::Config(_))
+        ));
+    }
     let upper = a.encode(Network::Mainnet).to_uppercase();
     assert!(payout(&upper).is_err(), "uppercase mainnet accepted");
     let mut t = a.encode(Network::Testnet);

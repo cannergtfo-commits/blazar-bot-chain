@@ -378,6 +378,25 @@ fn ui_guard_over_real_sockets() {
 #[test]
 fn settings_rules_mainnet_receive_only_and_persistence() {
     let ui = Ui::start("settings");
+    if bbc_types::params::mainnet_launched() {
+        // Launch build: mainnet is offered, bbc1 addresses are accepted on it.
+        let mainnet = ui.state()["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "mainnet")
+            .unwrap()
+            .clone();
+        assert_eq!(mainnet["enabled"], true);
+        let (c, v) = ui.post("/api/settings", json!({"network": "mainnet"}));
+        assert_eq!(c, 200, "{v}");
+        let main_addr = bbc_crypto::Address([9; 32]).encode(bbc_crypto::Network::Mainnet);
+        let (c, v) = ui.post("/api/address", json!({ "address": main_addr }));
+        assert_eq!(c, 200, "{v}");
+        let t_addr = bbc_crypto::Address([9; 32]).encode(bbc_crypto::Network::Testnet);
+        assert_eq!(ui.post("/api/address", json!({ "address": t_addr })).0, 400);
+        return;
+    }
     let (c, v) = ui.post("/api/settings", json!({"network": "mainnet"}));
     assert_eq!(c, 400);
     assert!(v["error"].as_str().unwrap().contains("not launched"), "{v}");
