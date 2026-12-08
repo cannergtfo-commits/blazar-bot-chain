@@ -1,6 +1,12 @@
 //! `bbc-miner` command line: unknown commands / flags fail (exit 2) without mining,
 //! `--help` / `--version` print and exit 0, `--log-file` writes rotated JSON lines.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
 
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};

@@ -1,7 +1,13 @@
 //! The `bbc-node` binary's command line: unknown options fail fast (exit 2) instead of
 //! starting a default node, `--help` / `--version` / `--print-genesis` start nothing, and
 //! `[log] file` writes the log there.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
 
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
