@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 const E18: u128 = 1_000_000_000_000_000_000;
 const GWEI: u128 = 1_000_000_000;
-const DEPLOY_GAS: u64 = 12_000_000;
+const DEPLOY_GAS: u64 = 4_000_000;
 const CALL_GAS: u64 = 3_000_000;
 
 type R<T> = Result<T, String>;
@@ -387,7 +387,9 @@ fn cmd_demo(o: &Opts) -> R<()> {
         let mut s = salt;
         s[31] = tag;
         let addr = contract_addr(&me, &s, code);
-        let r = n.send(&w, Action::DeployContract { code: code.clone(), init_args: init, salt: s }, DEPLOY_GAS, E18, label)?;
+        // deposit cap: code + account record + 2 KiB of init storage (SPEC 7.1, 1e13 per byte)
+        let cap = (code.len() as u128 + 128 + 2048) * 10_000_000_000_000;
+        let r = n.send(&w, Action::DeployContract { code: code.clone(), init_args: init, salt: s }, DEPLOY_GAS, cap, label)?;
         ok_receipt(&r)?;
         if let Some(ca) = r["receipt"]["contract_address"].as_str() {
             if ca != addr.encode(n.net) {
