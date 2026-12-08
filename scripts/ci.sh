@@ -57,6 +57,24 @@ step "e2e harness (tests/e2e, own workspace): fmt + clippy"
     && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../../target}/harness" \
        cargo clippy --locked --all-targets -- -D warnings )
 
+# PB-11: the fuzz crates are separate cargo projects that CI never compiled, so a harness could
+# stop building (fuzz/wave1 rpc_request did) without anyone noticing. Type-check every target of
+# both: `cargo fuzz build` when the pinned nightly and cargo-fuzz are present, otherwise (or on
+# stable-only boxes) `cargo check --bins`. Own target dir, `--locked` so a stale lockfile fails.
+step "fuzz crates compile (fuzz/, fuzz/wave1)"
+fuzz_target_dir="${CARGO_TARGET_DIR:-$PWD/target}-fuzz"
+fuzz_tc=()
+if rustup toolchain list 2>/dev/null | grep -q "^$FUZZ_NIGHTLY"; then fuzz_tc=("+$FUZZ_NIGHTLY"); fi
+for fdir in fuzz fuzz/wave1; do
+  CARGO_TARGET_DIR="$fuzz_target_dir" cargo "${fuzz_tc[@]}" check --locked --offline --bins \
+    --manifest-path "$fdir/Cargo.toml"
+done
+fuzz_bins=$(grep -c '^\[\[bin\]\]' fuzz/Cargo.toml fuzz/wave1/Cargo.toml | awk -F: '{s+=$2} END {print s}')
+fuzz_files=$(ls fuzz/fuzz_targets/*.rs fuzz/wave1/fuzz_targets/*.rs | wc -l)
+if [[ "$fuzz_bins" != "$fuzz_files" ]]; then
+  echo "fuzz targets without a [[bin]] entry (or the reverse): $fuzz_bins [[bin]] vs $fuzz_files files"; exit 1
+fi
+
 if [[ "${1:-}" != "--quick" ]]; then
   if command -v cargo-deny >/dev/null; then
     need_version cargo-deny "$CARGO_DENY_VERSION" "$(cargo deny --version)"
