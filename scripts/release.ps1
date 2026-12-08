@@ -61,8 +61,14 @@ foreach ($b in "bbc-node", "bbc-miner", "bbc-miner-ui") {
     Copy-Item -Force (Join-Path $tgt "release\$b.exe") (Join-Path $dst "$b.exe")
 }
 $rustc = (& rustc "+$toolchain" --version).Trim()
-$link = ""
-try { $link = ((& cmd.exe /c "link.exe 2>&1") | Select-Object -First 1) } catch {}
+# link.exe is usually not on PATH (cargo finds MSVC itself): ask vswhere for the version.
+$link = "MSVC (version unknown)"
+try {
+    $vw = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    $vs = & $vw -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    $vc = (Get-Content (Join-Path $vs "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt") -First 1).Trim()
+    $link = "MSVC tools $vc ($vs)"
+} catch {}
 @(
     "version  $version",
     "commit   $commit",
