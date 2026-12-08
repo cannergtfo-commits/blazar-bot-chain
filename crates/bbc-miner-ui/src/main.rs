@@ -20,6 +20,8 @@ The page needs the one-time address printed at start-up (valid for about a minut
 single use). Nothing is sent anywhere except to the node you choose.";
 
 fn main() {
+    // No core dumps of password / seed / token memory (HoS MU2-d); before anything else.
+    let _ = bbc_miner_ui::harden_process();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Internal: the miner child process (same executable, bbc-miner's code).
     if args.first().map(String::as_str) == Some("__miner") {

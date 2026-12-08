@@ -277,6 +277,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hyper",
  "hyper-util",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",

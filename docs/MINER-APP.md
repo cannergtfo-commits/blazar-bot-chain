@@ -137,8 +137,11 @@ features) next to the GPU crates.
   request, then piped to a short-lived helper on stdin and dropped; it is not stored or
   logged. After create (success or refused) the Linux build also walks anonymous
   process memory and overwrites leftover HTTP copies of the password. That wipe is
-  best-effort: Linux only, anonymous maps only, no change to dumpable/core limits, and
-  skipped if `/proc/self/mem` cannot be opened. The wipe is installed from the raw
+  best-effort: Linux only, anonymous maps only, and skipped if `/proc/self/mem` cannot
+  be opened. Every mode of the Linux build (UI, wallet helper, miner child) starts by
+  setting the core-dump limit to 0 (soft and hard; pre-beta, HoS MU2-d), so a crash
+  writes no core file. `PR_SET_DUMPABLE` stays on on purpose: clearing it makes
+  `/proc/self/mem` root-owned and would disable the wipe. The wipe is installed from the raw
   request body before JSON parsing, so a truncated body or an unknown field is
   scrubbed too. Windows relies on `Zeroizing` (explicit zero on drop) alone.
   Release builds set `panic = "abort"`, which does not run `Drop`; a panic during

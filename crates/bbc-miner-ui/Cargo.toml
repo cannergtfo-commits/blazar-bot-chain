@@ -37,6 +37,11 @@ serde_json.workspace = true
 getrandom.workspace = true
 zeroize = { version = "1.8", default-features = false, features = ["alloc", "serde"] }
 
+# Linux: RLIMIT_CORE = 0 at start-up (HoS MU2-d) through rustix's safe wrapper (no
+# `unsafe` in this crate). Already in the lockfile (via tempfile).
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "process"] }
+
 [dev-dependencies]
 bbc-node = { path = "../bbc-node" }
 bbc-rpc.workspace = true
