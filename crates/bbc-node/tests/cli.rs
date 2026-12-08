@@ -74,11 +74,35 @@ fn help_and_version_print_and_exit() {
     for a in ["--version", "-V"] {
         let o = run(&[a]);
         assert_eq!(o.status.code(), Some(0));
-        assert_eq!(
-            text(&o.stdout).trim(),
-            format!("bbc-node {}", env!("CARGO_PKG_VERSION"))
+        let t = text(&o.stdout);
+        assert!(
+            t.starts_with(&format!("bbc-node {} (commit ", env!("CARGO_PKG_VERSION"))),
+            "{t}"
+        );
+        assert!(
+            t.contains("mainnet pinned") || t.contains("mainnet unpinned"),
+            "{t}"
         );
     }
+}
+
+/// A launch build pins the mainnet genesis id and it is the real one (scripts/pin-genesis.sh
+/// derives it from the headline). A pre-pin build refuses mainnet.
+#[test]
+fn mainnet_pinned_genesis_id_is_the_real_one() {
+    let o = run(&["--print-genesis", "--network", "mainnet"]);
+    if !bbc_types::params::mainnet_launched() {
+        assert_eq!(o.status.code(), Some(2));
+        return;
+    }
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["timestamp"], 1_797_195_600u64);
+    assert_eq!(v["genesis_id"], v["pinned_genesis_id"], "{v}");
+    assert_eq!(
+        bbc_types::params::mainnet_genesis_id().map(|h| h.to_hex()),
+        v["genesis_id"].as_str().map(str::to_string)
+    );
 }
 
 #[test]

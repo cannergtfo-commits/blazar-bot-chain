@@ -55,9 +55,14 @@ fn strict_flags_help_and_version() {
     for a in ["--version", "-V"] {
         let o = run(&[a]);
         assert_eq!(o.status.code(), Some(0));
-        assert_eq!(
-            String::from_utf8_lossy(&o.stdout).trim(),
-            format!("bbc-miner {}", env!("CARGO_PKG_VERSION"))
+        let t = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            t.starts_with(&format!("bbc-miner {} (commit ", env!("CARGO_PKG_VERSION"))),
+            "{t}"
+        );
+        assert!(
+            t.contains("mainnet pinned") || t.contains("mainnet unpinned"),
+            "{t}"
         );
     }
 }

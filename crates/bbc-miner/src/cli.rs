@@ -235,7 +235,11 @@ pub fn run(args: &[String]) -> i32 {
     }
     let r = match cmd {
         "--version" | "-V" | "version" => {
-            println!("bbc-miner {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "bbc-miner {} {}",
+                env!("CARGO_PKG_VERSION"),
+                bbc_types::params::build_info()
+            );
             Ok(exit::OK)
         }
         "mine" => mine(rest, out),
@@ -434,11 +438,7 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
         algo: algo_name(&params),
         epoch_length: params.progpow.epoch_length,
         payout: payout_addr,
-        genesis: f
-            .get("--genesis-hash")
-            .map(|g| parse_hex32("--genesis-hash", g).map(Hash32))
-            .transpose()
-            .map_err(|_| MinerError::Usage("--genesis-hash: expected 64 hex digits".into()))?,
+        genesis: expected_genesis(net, f.get("--genesis-hash"))?,
     };
     let max_blocks: u64 = f.num("--max-blocks", 0)?;
     let max_secs: u64 = f.num("--max-seconds", 0)?;
@@ -987,6 +987,31 @@ fn devices_cmd(args: &[String], _out: Out) -> Result<i32, MinerError> {
     })
 }
 
+/// The genesis id the miner insists on. On mainnet in a build that pins it
+/// ([`bbc_types::params::MAINNET_GENESIS_ID`]) that is the pinned id: `--genesis-hash` may
+/// only repeat it, so a node on another genesis is never trusted. Otherwise `--genesis-hash`
+/// if given, else the first template's genesis (trust on first use).
+fn expected_genesis(net: Network, flag: Option<&str>) -> Result<Option<Hash32>, MinerError> {
+    let given = flag
+        .map(|g| parse_hex32("--genesis-hash", g).map(Hash32))
+        .transpose()
+        .map_err(|_| MinerError::Usage("--genesis-hash: expected 64 hex digits".into()))?;
+    let pinned = if net == Network::Mainnet {
+        bbc_types::params::mainnet_genesis_id()
+    } else {
+        None
+    };
+    match (pinned, given) {
+        (Some(p), Some(g)) if p != g => Err(MinerError::Usage(format!(
+            "--genesis-hash {} differs from the mainnet genesis this build pins ({})",
+            g.to_hex(),
+            p.to_hex()
+        ))),
+        (Some(p), _) => Ok(Some(p)),
+        (None, g) => Ok(g),
+    }
+}
+
 fn info(args: &[String]) -> Result<i32, MinerError> {
     let f = Flags::parse(args, &["--json"])?;
     let p = progpow::PROGPOW_BBC_PROPOSED;
@@ -1028,6 +1053,39 @@ fn info(args: &[String]) -> Result<i32, MinerError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn expected_genesis_is_pinned_on_mainnet_when_the_build_has_one() {
+        let g = "ab".repeat(32);
+        // Not mainnet: the flag, else trust on first use.
+        assert_eq!(
+            super::expected_genesis(Network::Testnet, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::expected_genesis(Network::Testnet, Some(&g)).unwrap(),
+            Some(Hash32([0xab; 32]))
+        );
+        assert!(super::expected_genesis(Network::Testnet, Some("zz")).is_err());
+        match bbc_types::params::mainnet_genesis_id() {
+            // A launch build: the pinned id, and a different flag is refused.
+            Some(p) => {
+                assert_eq!(
+                    super::expected_genesis(Network::Mainnet, None).unwrap(),
+                    Some(p)
+                );
+                assert!(super::expected_genesis(Network::Mainnet, Some(&g)).is_err());
+                assert_eq!(
+                    super::expected_genesis(Network::Mainnet, Some(&p.to_hex())).unwrap(),
+                    Some(p)
+                );
+            }
+            None => assert_eq!(
+                super::expected_genesis(Network::Mainnet, None).unwrap(),
+                None
+            ),
+        }
+    }
+
     use super::*;
 
     #[test]

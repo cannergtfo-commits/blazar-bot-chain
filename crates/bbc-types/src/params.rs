@@ -235,6 +235,14 @@ pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some(1_797_195_600);
 // PIN-GENESIS-MESSAGE: the next statement is rewritten by scripts/pin-genesis.sh.
 pub const MAINNET_GENESIS_MESSAGE: Option<&str> = None;
 
+/// Mainnet genesis id (64 lowercase hex digits) that this build expects: the node refuses to
+/// start on mainnet with a different genesis, and the miner refuses templates from a node
+/// on another genesis. `None` until `scripts/pin-genesis.sh` writes it (the script derives
+/// it from [`MAINNET_GENESIS_MESSAGE`] and checks it with the tests). It is NOT part of the
+/// genesis itself.
+// PIN-GENESIS-ID: the next statement is rewritten by scripts/pin-genesis.sh.
+pub const MAINNET_GENESIS_ID: Option<&str> = None;
+
 /// Longest genesis headline, in bytes.
 pub const GENESIS_MESSAGE_MAX: usize = 128;
 
@@ -265,6 +273,67 @@ const _: () = assert!(match MAINNET_GENESIS_MESSAGE {
     Some(m) => valid_genesis_message(m),
     None => true,
 });
+
+/// Whether `h` is a genesis id in the form of [`MAINNET_GENESIS_ID`]: 64 lowercase hex digits.
+pub const fn valid_genesis_id(h: &str) -> bool {
+    let b = h.as_bytes();
+    if b.len() != 64 {
+        return false;
+    }
+    let mut rest = b;
+    while let [c, tail @ ..] = rest {
+        if !matches!(*c, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+// A pinned genesis id that is not 64 lowercase hex digits does not compile.
+const _: () = assert!(match MAINNET_GENESIS_ID {
+    Some(h) => valid_genesis_id(h),
+    None => true,
+});
+
+/// The expected mainnet genesis id ([`MAINNET_GENESIS_ID`]) as a hash, when pinned.
+pub fn mainnet_genesis_id() -> Option<crate::Hash32> {
+    parse_genesis_id(MAINNET_GENESIS_ID?)
+}
+
+/// Parse a genesis id: exactly 64 lowercase hex digits.
+pub fn parse_genesis_id(h: &str) -> Option<crate::Hash32> {
+    fn nib(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => c.checked_sub(b'0'),
+            b'a'..=b'f' => c.checked_sub(b'a')?.checked_add(10),
+            _ => None,
+        }
+    }
+    let h = h.as_bytes();
+    let mut out = [0u8; 32];
+    for (b, pair) in out.iter_mut().zip(h.chunks_exact(2)) {
+        let [hi, lo] = pair else { return None };
+        *b = nib(*hi)?.checked_mul(16)?.checked_add(nib(*lo)?)?;
+    }
+    (h.len() == 64).then_some(crate::Hash32(out))
+}
+
+/// What a build says about itself in `--version`: the source commit (`BBC_COMMIT`, set by
+/// the release scripts; `unknown` for a plain `cargo build`) and whether it pins mainnet.
+/// A pre-pin build (mainnet refused) and a launch build differ here.
+pub fn build_info() -> String {
+    let commit = option_env!("BBC_COMMIT").unwrap_or("unknown");
+    let pin = if mainnet_launched() {
+        match MAINNET_GENESIS_ID {
+            Some(id) => format!("mainnet pinned, genesis {id}"),
+            None => "mainnet pinned, genesis id not set".to_string(),
+        }
+    } else {
+        "mainnet unpinned (testnet/regtest only)".to_string()
+    };
+    format!("(commit {commit}, {pin})")
+}
 
 /// `mix_hash` of a genesis header carrying headline `m`.
 pub fn genesis_message_commitment(m: &str) -> crate::Hash32 {
@@ -413,6 +482,25 @@ mod tests {
             assert!(!valid_genesis_message(bad), "{bad:?}");
         }
         assert_eq!(mainnet_launched(), MAINNET_GENESIS_MESSAGE.is_some());
+        // The expected genesis id: well formed when pinned, and a launch build has one
+        // (scripts/pin-genesis.sh writes it; the node test checks it equals the real id).
+        assert!(valid_genesis_id(&"ab".repeat(32)));
+        assert!(!valid_genesis_id(&"AB".repeat(32)) && !valid_genesis_id("ab"));
+        assert_eq!(mainnet_genesis_id().is_some(), MAINNET_GENESIS_ID.is_some());
+        assert_eq!(
+            parse_genesis_id(&"ab".repeat(32)),
+            Some(crate::Hash32([0xab; 32]))
+        );
+        assert_eq!(parse_genesis_id(&"AB".repeat(32)), None);
+        assert_eq!(parse_genesis_id(&"a".repeat(63)), None);
+        assert_eq!(parse_genesis_id(&"g".repeat(64)), None);
+        assert!(build_info().starts_with("(commit "));
+        if mainnet_launched() {
+            assert!(
+                MAINNET_GENESIS_ID.is_some(),
+                "launch build without MAINNET_GENESIS_ID: use scripts/pin-genesis.sh"
+            );
+        }
         assert_ne!(
             genesis_message_commitment("a"),
             genesis_message_commitment("b")

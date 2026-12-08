@@ -43,7 +43,7 @@ fn main() {
                 return;
             }
             "--version" | "-V" => {
-                println!("bbc-miner-ui {VERSION}");
+                println!("bbc-miner-ui {VERSION} {}", bbc_types::params::build_info());
                 return;
             }
             "--no-browser" => open = false,

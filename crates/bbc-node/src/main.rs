@@ -34,6 +34,7 @@ fn print_genesis(mut cfg: NodeConfig) {
         "timestamp": g.timestamp,
         "message": message,
         "mix_hash": g.mix_hash.to_hex(),
+        "pinned_genesis_id": bbc_types::params::MAINNET_GENESIS_ID.filter(|_| cfg.network == "mainnet"),
         "version": env!("CARGO_PKG_VERSION"),
     });
     println!("{out}");
@@ -47,7 +48,11 @@ fn main() {
             return;
         }
         Ok(Command::Version) => {
-            println!("bbc-node {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "bbc-node {} {}",
+                env!("CARGO_PKG_VERSION"),
+                bbc_types::params::build_info()
+            );
             return;
         }
         Ok(Command::Run {
@@ -82,6 +87,24 @@ fn main() {
         .unwrap_or_else(|_| fail("cannot start runtime"));
     rt.block_on(async move {
         let node = Node::new(cfg.clone()).unwrap_or_else(|e| fail(&e.to_string()));
+        // A mainnet build that pins its genesis id refuses any other genesis (a changed
+        // `genesis_timestamp`, a different headline, a tampered build).
+        if cfg.network == "mainnet"
+            && let Some(want) = bbc_types::params::mainnet_genesis_id()
+        {
+            let got = node
+                .chain
+                .lock()
+                .map(|c| c.genesis().id())
+                .unwrap_or_else(|_| fail("chain lock poisoned"));
+            if got != want {
+                fail(&format!(
+                    "mainnet genesis {} differs from the id this build pins ({}): wrong genesis_timestamp or build",
+                    got.to_hex(),
+                    want.to_hex()
+                ));
+            }
+        }
         let (p2p, _ep) = bbc_node::net::start(node.clone()).unwrap_or_else(|e| fail(&e));
         let (h, id) = node.tip();
         println!(
