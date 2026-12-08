@@ -696,10 +696,44 @@ impl Node {
     /// `true` while this node is clearly catching up: the best known header is more than
     /// [`CATCH_UP_SLACK`] blocks ahead of the executed tip. Tip announcements are not sent
     /// then (PB-02): peers learn the tip when the gap closes, and an initial sync does not
-    /// fan one message per block out to every peer.
+    /// fan one message per block out to every peer. A gap held open by a body that already
+    /// missed a request (withheld, PB2-01/PB2-06) does not count: the node keeps relaying.
     pub fn catching_up(&self) -> bool {
-        let c = lock(&self.chain);
-        c.header_tip_height() > c.tip_height().saturating_add(CATCH_UP_SLACK)
+        let next = {
+            let c = lock(&self.chain);
+            if c.header_tip_height() <= c.tip_height().saturating_add(CATCH_UP_SLACK) {
+                return false;
+            }
+            c.missing_bodies(1, &|_| false).first().copied()
+        };
+        match next {
+            Some(id) => !lock(&self.net).body_misses.contains_key(&id),
+            None => true,
+        }
+    }
+
+    /// PB2-01: forget a header nobody serves the body of (see
+    /// [`crate::chain::ChainManager::drop_unavailable`]); announces a new tip if the honest
+    /// chain connected as a result.
+    pub fn drop_unavailable(&self, id: &Hash32) -> Vec<Hash32> {
+        let (removed, moved, tip, header_tip) = {
+            let mut c = lock(&self.chain);
+            let before = c.tip_id();
+            let removed = c.drop_unavailable(id);
+            (
+                removed,
+                c.tip_id() != before,
+                c.tip_header(),
+                c.header_tip_height(),
+            )
+        };
+        if !removed.is_empty() {
+            self.gate.on_tip(header_tip);
+        }
+        if moved {
+            let _ = self.events.send(Event::Tip(Box::new(tip), None));
+        }
+        removed
     }
 
     /// Admit a tx (RPC or peer) and announce it.

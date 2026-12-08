@@ -458,30 +458,23 @@ mod wh {
     }
 }
 
-/// PB2-01 (HIGH, pre-existing, not introduced by the fix range): ONE valid-PoW header whose
-/// body is never served halts the node. `activate()` only connects blocks on the best-HEADER
-/// chain (`index.best_at`), so honest competing blocks (equal work, first-seen loses) are
-/// stored but never connected, the miner template stays on the old tip, and every new
-/// honest block is another sibling at the same height. Nothing ever drops a header whose
-/// body no peer serves (BLOCK_STALL only re-queues the request), and the header persists in
-/// headers.log across restarts. Recovery today: operator `admin_invalidateBlock`.
+/// PB2-01 (HIGH, fixed): ONE valid-PoW header whose body is never served used to halt the
+/// node (`activate()` only followed the best-HEADER chain). Now `activate()` falls back to
+/// the most-work chain whose bodies are all present, so honest blocks keep connecting while
+/// the withheld header waits (and is dropped after `BODY_MISS_DROP` missed requests).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finding_pb2_01_one_withheld_header_halts_the_chain() {
+async fn pb2_01_one_withheld_header_no_longer_halts_the_chain() {
     let f = wh::node(0xA3);
     for h in 1..=10u64 {
         assert_eq!(wh::honest(&f, 3, f.g + wh::SP * h), h);
     }
     wh::withhold(&f, 1);
-    // Honest miners keep finding blocks on the tip; none of them ever connects.
+    // Honest miners keep finding blocks on the tip; every one of them connects.
     for i in 0..5u64 {
-        let h = wh::honest(&f, 4 + i as u8, f.g + wh::SP * 11 + 1 + i);
-        assert_eq!(h, 10, "honest block {i} connected (fixed?)");
+        let h = wh::honest(&f, 4 + i as u8, f.g + wh::SP * (11 + i) + 1);
+        assert_eq!(h, 11 + i, "honest block {i} did not connect");
     }
-    assert_eq!(
-        f.n.tip().0,
-        10,
-        "chain halted at the withheld header's parent"
-    );
+    assert_eq!(f.n.tip().0, 15, "chain halted at the withheld header's parent");
 }
 
 /// PB-02 interaction (INFO): with `CATCH_UP_SLACK + 1` or more withheld headers the node is

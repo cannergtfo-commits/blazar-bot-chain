@@ -32,6 +32,9 @@ pub enum Violation {
     InvalidTx,
     /// Exceeded a rate limit (messages, bytes, tx relay, cache misses). Penalty 0.
     RateLimited,
+    /// Announced a header, then did not serve its body when asked (stall or NotFound).
+    /// Not provable (a slow link looks the same), so a moderate score (PB2-01).
+    WithheldBody,
 }
 
 /// Penalty for a protocol violation.
@@ -39,7 +42,7 @@ pub fn penalty(violation: Violation) -> u32 {
     match violation {
         Violation::InvalidPow | Violation::InvalidBlock | Violation::WrongGenesis => BAN_THRESHOLD,
         Violation::OversizeMessage | Violation::Malformed => 50,
-        Violation::NonConnecting => 20,
+        Violation::NonConnecting | Violation::WithheldBody => 20,
         Violation::Unrequested => 10,
         Violation::InvalidTx => 5,
         // Never scored: an honest peer relaying a burst of blocks exceeds a rate budget.

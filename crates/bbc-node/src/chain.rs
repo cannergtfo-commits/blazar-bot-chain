@@ -139,6 +139,9 @@ pub struct Recovery {
     pub headers_from_log: u64,
     /// Headers read from block files (log missing, torn or behind).
     pub headers_from_blocks: u64,
+    /// Header-log records near the tip ignored because their body is not stored (PB2-01:
+    /// a withheld header never comes back from the log).
+    pub headers_ignored: u64,
     /// Headers whose PoW was re-verified.
     pub pow_verified: u64,
     /// Snapshots rejected, newest first: (height, reason).
@@ -305,7 +308,14 @@ pub struct ChainManager {
     guard: ReorgGuard,
     /// `data_dir/reorg-operator` when the node has a persistent store.
     persist_path: Option<std::path::PathBuf>,
+    /// Stored bodies that are not (or no longer) on the active chain, by (height, id):
+    /// the candidates [`Self::activate`] falls back to when the best HEADER chain cannot be
+    /// connected because a body on it is withheld (PB2-01). Bounded; cleaned lazily.
+    side_bodies: BTreeSet<(u64, Hash32)>,
 }
+
+/// Bound on [`ChainManager::side_bodies`] (lowest heights dropped first).
+const MAX_SIDE_BODIES: usize = 4_096;
 
 /// Tx errors that prove the relaying peer sent garbage whatever the state or timing
 /// (scored). Stateful ones (nonce, funds, fee vs base fee, expiry at the boundary, key
@@ -407,6 +417,7 @@ impl ChainManager {
             readmit: VecDeque::new(),
             guard: ReorgGuard::default(),
             persist_path: None,
+            side_bodies: BTreeSet::new(),
         })
     }
 
@@ -831,6 +842,7 @@ impl ChainManager {
         if !self.store.has_block(&id) {
             self.store.put_block(&b).map_err(|_| BlockReject::Store)?;
         }
+        self.note_side_body(b.header.height, id);
         let a = self.activate();
         if a.invalid.contains(&id) {
             return Err(BlockReject::Invalid("block failed execution".into()));
@@ -904,6 +916,8 @@ impl ChainManager {
         };
         while self.tip_height() > height {
             let Some(id) = self.active.pop() else { break };
+            let dh = u64::try_from(self.active.len()).unwrap_or(u64::MAX);
+            self.note_side_body(dh, id);
             if let Some(b) = self.store.get_block(&id) {
                 for t in &b.txs {
                     self.txs.remove(&t.body.txid());
@@ -1102,6 +1116,9 @@ impl ChainManager {
                 break;
             }
         }
+        // PB2-01: the best HEADER chain may be stuck on a body nobody serves. Then connect
+        // the most-work chain whose bodies are all here, if it beats the active tip.
+        self.activate_available(&mut act, &mut back);
         if !act.connected.is_empty() || !act.disconnected.is_empty() {
             let _ = self.store.put_tip(&self.tip_id());
             self.log_activation(&act, old_tip, old_height);
@@ -1144,6 +1161,163 @@ impl ChainManager {
             }
         }
         act
+    }
+
+    /// Remember a stored body that may end up off the active chain (PB2-01 candidates).
+    fn note_side_body(&mut self, height: u64, id: Hash32) {
+        if id == self.genesis_id {
+            return;
+        }
+        self.side_bodies.insert((height, id));
+        while self.side_bodies.len() > MAX_SIDE_BODIES {
+            self.side_bodies.pop_first();
+        }
+    }
+
+    /// The most-work candidate in [`Self::side_bodies`] that beats the active tip and whose
+    /// whole branch down to the active chain has bodies: `(fork height, branch ids oldest
+    /// first)`. A branch must fork at most `max_reorg_depth` below the tip (always, even
+    /// when the reorg guard is not enforced: this path exists for availability only) and
+    /// must not leave the checkpoint. Drops stale entries on the way.
+    fn best_available_branch(&mut self) -> Option<(u64, Vec<Hash32>)> {
+        let tip_h = self.tip_height();
+        let tip_work = self.index.work_of(&self.tip_id())?;
+        let max = self.limits.max_reorg_depth;
+        let floor = tip_h.saturating_sub(max);
+        // Drop entries that are connected, forgotten by the index, or too deep to matter.
+        let stale: Vec<(u64, Hash32)> = self
+            .side_bodies
+            .iter()
+            .filter(|(h, id)| {
+                *h <= floor || !self.index.contains(id) || self.active_at(*h) == Some(*id)
+            })
+            .copied()
+            .collect();
+        for k in stale {
+            self.side_bodies.remove(&k);
+        }
+        let mut best: Option<(bbc_types::U256, u64, Vec<Hash32>)> = None;
+        for &(_, id) in &self.side_bodies {
+            let Some(work) = self.index.work_of(&id) else {
+                continue;
+            };
+            if work <= tip_work || best.as_ref().is_some_and(|(w, _, _)| work <= *w) {
+                continue;
+            }
+            // Walk down to the active chain; every block on the way needs its body.
+            let mut path = Vec::new();
+            let mut cur = id;
+            let fork = loop {
+                let Some(h) = self.index.header(&cur) else {
+                    break None;
+                };
+                if self.active_at(h.height) == Some(cur) {
+                    break Some(h.height);
+                }
+                if h.height <= floor || !self.store.has_block(&cur) {
+                    break None;
+                }
+                path.push(cur);
+                cur = h.prev_id;
+            };
+            let Some(fork) = fork else { continue };
+            if tip_h.saturating_sub(fork) > max {
+                continue;
+            }
+            if let Some((ch, _)) = self.checkpoint
+                && fork < ch
+                && tip_h >= ch
+            {
+                continue;
+            }
+            path.reverse();
+            best = Some((work, fork, path));
+        }
+        best.map(|(_, f, p)| (f, p))
+    }
+
+    /// PB2-01 fallback of [`Self::activate`]: switch to [`Self::best_available_branch`]
+    /// (bounded rounds; a branch that fails execution is marked invalid like any other).
+    fn activate_available(&mut self, act: &mut Activation, back: &mut Vec<SignedTx>) {
+        for _round in 0..8 {
+            let Some((fork, path)) = self.best_available_branch() else {
+                return;
+            };
+            if self.tip_height() > fork {
+                self.disconnect_to(fork, act, back);
+                if self.tip_height() != fork {
+                    return; // replay failed: keep what we have
+                }
+            }
+            let mut failed = false;
+            for id in path.iter().take(MAX_CONNECT_PER_CALL) {
+                let Some(b) = self.store.get_block(id) else {
+                    break;
+                };
+                match self.execute(&b) {
+                    Ok(r) => {
+                        self.after_connect(&b, r);
+                        act.connected.push(*id);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            height = b.header.height,
+                            block = %id.to_hex(),
+                            error = ?e,
+                            "block failed execution; header subtree marked invalid"
+                        );
+                        self.mark_invalid(id);
+                        act.invalid.push(*id);
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !failed {
+                tracing::info!(
+                    target: "bbc_node::chain",
+                    fork_height = fork,
+                    height = self.tip_height(),
+                    best_header_height = self.header_tip_height(),
+                    "connected the most-work chain with all bodies present (a body on the best header chain is missing)"
+                );
+                return;
+            }
+        }
+    }
+
+    /// PB2-01: forget header `id` (and its subtree) because no peer served its body after
+    /// repeated stall timeouts. Not provable misbehaviour, so the ids are NOT marked
+    /// invalid: a peer may announce them again later (and then has to serve them). Never
+    /// touches a header whose body is stored or that is active. Returns the removed ids.
+    pub fn drop_unavailable(&mut self, id: &Hash32) -> Vec<Hash32> {
+        if *id == self.genesis_id
+            || self.store.has_block(id)
+            || self
+                .index
+                .height_of(id)
+                .is_some_and(|h| self.active_at(h) == Some(*id))
+        {
+            return Vec::new();
+        }
+        let removed = self.index.remove_subtree(id);
+        for r in &removed {
+            // Descendant bodies cannot connect without the missing parent.
+            if self.store.has_block(r) {
+                let _ = self.store.remove_block(r);
+            }
+        }
+        if !removed.is_empty() {
+            tracing::warn!(
+                target: "bbc_node::chain",
+                header = %id.to_hex(),
+                headers = removed.len(),
+                best_header_height = self.header_tip_height(),
+                "dropped headers whose body no peer serves (withheld)"
+            );
+            let _ = self.activate();
+        }
+        removed
     }
 
     /// Add reorged-out txs to the re-admission backlog, sorted by (sender, nonce) and
@@ -2049,11 +2223,30 @@ impl ChainManager {
     ) -> Hash32 {
         let store = self.store.clone();
         let mut from_log = 0u64;
+        // PB2-01: the log is a cache of CONNECTED headers, but never trust it to bring back
+        // a header without a body near the tip (a withheld header must not survive a
+        // restart and halt the node again). Only headers above `floor` are checked (one
+        // file stat each); deeper ones cannot beat the active chain anyway.
+        let tip_h = store.get_header(&tip).map(|h| h.height);
+        let floor = tip_h.map_or(u64::MAX, |t| t.saturating_sub(self.limits.max_reorg_depth));
+        let mut skipped = 0u64;
         store.for_each_header(&mut |h| {
             from_log = from_log.saturating_add(1);
+            if h.height > floor && !store.has_block(&h.id()) {
+                skipped = skipped.saturating_add(1);
+                return true;
+            }
             let _ = self.recover_header(h, trusted, gate, now, rep);
             true
         });
+        if skipped > 0 {
+            tracing::warn!(
+                target: "bbc_node::chain",
+                skipped,
+                "header log: ignored headers near the tip whose block body is not stored"
+            );
+        }
+        rep.headers_ignored = skipped;
         rep.headers_from_log = from_log;
         if self.index.contains(&tip) {
             return tip;
@@ -2321,6 +2514,7 @@ impl ChainManager {
         // Compact the header log when it was incomplete or has grown well past the chain.
         let active_len = u64::try_from(self.active.len()).unwrap_or(u64::MAX);
         if rep.headers_from_blocks > 0
+            || rep.headers_ignored > 0
             || log_records > active_len.saturating_mul(2).saturating_add(1_024)
         {
             let headers: Vec<Hash32> = self.active.iter().skip(1).copied().collect();

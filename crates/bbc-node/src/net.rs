@@ -39,6 +39,11 @@ pub const PARKED_MEMO: Duration = Duration::from_secs(10 * 60);
 pub const TICK: Duration = Duration::from_millis(500);
 /// A requested block not delivered in this time is re-requested elsewhere.
 pub const BLOCK_STALL: Duration = Duration::from_secs(20);
+/// PB2-01: a header whose body request missed this many times (stall timeout, or NotFound
+/// from the peer that announced it) is dropped from the header tree.
+pub const BODY_MISS_DROP: u32 = 3;
+/// Bound on the PB2-01 bookkeeping maps (cleared when exceeded; they only speed up drops).
+const MAX_BODY_TRACK: usize = 8_192;
 /// A peer over its message / byte budget is read more slowly (QUIC flow control pushes
 /// back on the sender); after this long continuously over budget it is disconnected,
 /// without a ban.
@@ -108,6 +113,13 @@ pub struct NetState {
     pub handshakes_refused: u64,
     /// Tip announcements (`Headers([tip])`) this node sent to peers (metrics/tests).
     pub tip_announcements: u64,
+    /// PB2-01: the peer that first sent us each new header (bounded).
+    pub announcer: HashMap<Hash32, u64>,
+    /// PB2-01: body requests per header that stalled or that its announcer answered with
+    /// NotFound. At [`BODY_MISS_DROP`] the header (and its subtree) is forgotten.
+    pub body_misses: HashMap<Hash32, u32>,
+    /// Headers dropped because nobody served their body (metrics/tests).
+    pub withheld_dropped: u64,
     /// Peers disconnected for a sustained rate overrun (metrics/tests; never a ban).
     pub overrun_disconnects: u64,
     /// Reconnect cool-downs after an overrun disconnect: node ids and (non-loopback) IPs.
@@ -153,6 +165,9 @@ impl NetState {
             bans_issued: 0,
             handshakes_refused: 0,
             tip_announcements: 0,
+            announcer: HashMap::new(),
+            body_misses: HashMap::new(),
+            withheld_dropped: 0,
             overrun_disconnects: 0,
             cooldown_ids: HashMap::new(),
             cooldown_ips: HashMap::new(),
@@ -353,6 +368,34 @@ fn byte_burst(l: &crate::config::Limits) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let frame = bbc_p2p::codec::MAX_MESSAGE_BYTES as f64;
     (l.peer_bytes_per_sec * 4.0).max(window).max(frame)
+}
+
+/// PB2-01: a body request for `id` sent to `peer` was not served (stall timeout, or the
+/// announcer's NotFound). The announcer is scored when it is the one that failed; after
+/// [`BODY_MISS_DROP`] misses the header and its subtree are dropped.
+fn body_missed(node: &Node, id: &Hash32, peer: u64) {
+    let (blame, drop_it) = {
+        let mut n = lock(&node.net);
+        if n.body_misses.len() >= MAX_BODY_TRACK {
+            n.body_misses.clear();
+        }
+        let m = n.body_misses.entry(*id).or_insert(0);
+        *m = m.saturating_add(1);
+        let drop_it = *m >= BODY_MISS_DROP;
+        let blame = n.announcer.get(id) == Some(&peer);
+        if drop_it {
+            n.body_misses.remove(id);
+            n.announcer.remove(id);
+        }
+        (blame, drop_it)
+    };
+    if blame {
+        misbehave(node, peer, Violation::WithheldBody);
+    }
+    if drop_it && !node.drop_unavailable(id).is_empty() {
+        let mut n = lock(&node.net);
+        n.withheld_dropped = n.withheld_dropped.saturating_add(1);
+    }
 }
 
 fn send(tx: &mpsc::Sender<Message>, m: Message) -> bool {
@@ -1062,9 +1105,17 @@ impl PeerLoop {
     fn tick(&mut self) {
         // Stalled body requests go back to the pool.
         let now = Instant::now();
-        lock(&self.node.net)
-            .blocks_in_flight
-            .retain(|_, (_, t)| now.duration_since(*t) < BLOCK_STALL);
+        let mut expired = Vec::new();
+        lock(&self.node.net).blocks_in_flight.retain(|id, (p, t)| {
+            let keep = now.duration_since(*t) < BLOCK_STALL;
+            if !keep {
+                expired.push((*id, *p));
+            }
+            keep
+        });
+        for (id, p) in expired {
+            body_missed(&self.node, &id, p);
+        }
         let tx_ttl = Duration::from_secs(self.node.cfg.limits.tx_request_secs);
         lock(&self.node.net)
             .txs_in_flight
@@ -1178,6 +1229,13 @@ impl PeerLoop {
                 HeaderOutcome::Added(_) => {
                     self.parked_until = None;
                     new = true;
+                    if let Some(id) = prev {
+                        let mut n = lock(&node.net);
+                        if n.announcer.len() >= MAX_BODY_TRACK {
+                            n.announcer.clear();
+                        }
+                        n.announcer.entry(id).or_insert(self.key);
+                    }
                 }
                 HeaderOutcome::PowInvalid => {
                     self.bad(Violation::InvalidPow);
@@ -1287,7 +1345,18 @@ impl PeerLoop {
                 let max = usize::try_from(max)
                     .unwrap_or(MAX_HEADERS_PER_MSG)
                     .min(MAX_HEADERS_PER_MSG);
-                let hs = lock(&node.chain).index().headers_after(&locator, max);
+                let hs = {
+                    let c = lock(&node.chain);
+                    let mut hs = c.index().headers_after(&locator, max);
+                    // PB2-01: serve only headers whose bodies we can also serve, so a
+                    // withheld header does not spread beyond the peers it was sent to (and
+                    // an honest node is never blamed for a body it never had).
+                    let store = c.store();
+                    if let Some(cut) = hs.iter().position(|h| !store.has_block(&h.id())) {
+                        hs.truncate(cut);
+                    }
+                    hs
+                };
                 send(&self.tx, Message::Headers(hs));
             }
             Message::Headers(hs) => {
@@ -1440,6 +1509,7 @@ impl PeerLoop {
                 }
             }
             Message::NotFound { kind, ids } => {
+                let mut missed = Vec::new();
                 let mut n = lock(&node.net);
                 for id in ids {
                     match kind {
@@ -1449,6 +1519,11 @@ impl PeerLoop {
                                 .is_some_and(|(p, _)| *p == self.key)
                             {
                                 n.blocks_in_flight.remove(&id);
+                                // Only the announcer's NotFound counts as a miss: another
+                                // peer may simply not have it yet.
+                                if n.announcer.get(&id) == Some(&self.key) {
+                                    missed.push(id);
+                                }
                             }
                         }
                         InvKind::Tx => {
@@ -1460,6 +1535,10 @@ impl PeerLoop {
                             }
                         }
                     }
+                }
+                drop(n);
+                for id in missed {
+                    body_missed(&node, &id, self.key);
                 }
             }
             Message::Ping(x) => {
