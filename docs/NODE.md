@@ -475,9 +475,12 @@ layers, and only the second one makes a proxy safe:
 * A request carrying a forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`,
   `Via`, `X-Forwarded-Host` / `-Proto` / `-Port` / `-Server`, `X-Original-Forwarded-For`,
   `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`,
-  `Fastly-Client-IP`; any value) is never local (HoS F2, E2R-c). A safety net only: any
-  path that delivers a request without such a header (a second vhost, a stream proxy, a
-  tunnel agent, a proxy that honours hop-by-hop header removal) is local again.
+  `Fastly-Client-IP`; any value) is never local (HoS F2, E2R-c). The first such request
+  also **latches** the listener (pre-beta, fail-closed): a proxy is now known to be in
+  front of it, so nothing on that listener is local again until the node restarts, and
+  an ERROR is logged once. A safety net only: a proxy path that never adds any such header
+  (a stream proxy, a tunnel agent, a proxy that honours hop-by-hop header removal) is
+  still local, which is why the next layer exists.
 * `rpc_trust_loopback = false` (**proxied-listener mode**, HoS E2R-a): no caller on
   `rpc_bind` is ever local, whatever its headers (fail-closed). The operator's own
   mining and peer-list calls go to `rpc_operator_bind`, a second loopback listener with

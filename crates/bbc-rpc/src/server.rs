@@ -8,7 +8,8 @@
 //!   Loopback privileges (admin, peer list, mining methods and budget) are keyed on the
 //!   TCP peer address, so a same-host proxy makes every remote client loopback. Two
 //!   layers: a request carrying any [`FORWARDING_HEADERS`] entry is never local (HoS F2,
-//!   E2R-c; a safety net, since a header-less path is local again), and
+//!   E2R-c; a safety net, since a header-less path is local again; the first such
+//!   request also latches the listener's loopback privileges off until restart), and
 //!   [`ServerConfig::trust_loopback`] `= false` turns loopback privileges off for the
 //!   whole listener (proxied-listener mode, HoS E2R-a; fail-closed). Relayed requests use
 //!   their own rate buckets, never the operator's (E2R-b);
@@ -243,6 +244,12 @@ struct AppState {
     /// WARN when forwarding headers arrive on a trust-loopback listener (E3-a): last
     /// log time and count since then.
     proxy_on_trusted: Arc<std::sync::Mutex<(Option<std::time::Instant>, u64)>>,
+    /// Fail-closed latch (pre-beta, HoS E2R-a/E3-a residual): set the first time a
+    /// request with a forwarding header reaches this trust-loopback listener. A proxy is
+    /// then known to be in front of it, and header-less requests through that proxy are
+    /// indistinguishable from the operator's own, so from then on (until restart) no
+    /// request on this listener gets loopback privileges.
+    proxy_latched: Arc<std::sync::atomic::AtomicBool>,
     /// WARN when a proxied listener never sees the configured client-address header
     /// (E4-f): last log time and count since then.
     missing_proxy_header: Arc<std::sync::Mutex<(Option<std::time::Instant>, u64)>>,
@@ -485,11 +492,28 @@ impl AppState {
     /// forwarding header ([`FORWARDING_HEADERS`]; HoS F2 / E2R-c). Mining, admin,
     /// `rpc_peer_list` and the mining rate budget are refused otherwise, whatever the
     /// header values say (they are never trusted as a client address for privileges).
+    ///
+    /// Fail-closed latch: once any forwarding-header request has reached this
+    /// trust-loopback listener, a proxy is known to be in front of it and nothing on it is
+    /// local again until restart (an ERROR is logged once). The operator then moves to
+    /// `rpc_trust_loopback = false` + `rpc_operator_bind`.
     fn is_local(&self, peer: SocketAddr, headers: &HeaderMap) -> bool {
-        self.trust_loopback
+        use std::sync::atomic::Ordering;
+        if !self.trust_loopback {
+            return false;
+        }
+        if forwarded(headers) {
+            if !self.proxy_latched.swap(true, Ordering::SeqCst) {
+                tracing::error!(
+                    target: "bbc_rpc",
+                    "a proxy is in front of this trust-loopback RPC listener: loopback privileges (mining, peer list, admin) are now OFF on it until restart; set rpc_trust_loopback = false and use rpc_operator_bind"
+                );
+            }
+            return false;
+        }
+        !self.proxy_latched.load(Ordering::SeqCst)
             && self.loopback_listener
             && peer.ip().is_loopback()
-            && !forwarded(headers)
     }
 
     fn caller(&self, peer: SocketAddr, headers: &HeaderMap) -> Caller {
@@ -521,6 +545,7 @@ pub fn router(backend: Arc<dyn StateBackend>, cfg: &ServerConfig, listener: Sock
             .unwrap_or(DEFAULT_PROXY_CLIENT_HEADER)
             .to_string(),
         proxy_on_trusted: Arc::new(std::sync::Mutex::new((None, 0))),
+        proxy_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         missing_proxy_header: Arc::new(std::sync::Mutex::new((None, 0))),
         sse: Arc::new(Semaphore::new(cfg.max_sse)),
         timeout: cfg.timeout,

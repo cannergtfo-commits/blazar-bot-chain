@@ -532,22 +532,26 @@ async fn proxied_listener_and_forwarded_requests_cannot_invalidate() {
     tokio::spawn(async move { bbc_rpc::server::serve(b, op_sc).await });
     let body =
         format!(r#"{{"jsonrpc":"2.0","id":1,"method":"admin_invalidateBlock","params":["{b3}"]}}"#);
-    let (bd, bd2, bd3) = (body.clone(), body.clone(), body);
+    let (bd, bd2, bd3, bd4) = (body.clone(), body.clone(), body.clone(), body);
     let r = tokio::task::spawn_blocking(move || {
         (
             http(pp, &bd, ""),
-            http(op, &bd2, "X-Forwarded-For: 203.0.113.9\r\n"),
             http(op, &bd3, ""),
+            http(op, &bd2, "X-Forwarded-For: 203.0.113.9\r\n"),
+            http(op, &bd4, ""),
         )
     })
     .await
     .unwrap();
     assert!(r.0.contains("-32601"), "proxied listener: {}", r.0);
+    assert!(r.1.contains("\"tip_height\":2"), "operator: {}", r.1);
     assert!(
-        r.1.contains("-32601"),
+        r.2.contains("-32601"),
         "forwarded on operator listener: {}",
-        r.1
+        r.2
     );
-    assert!(r.2.contains("\"tip_height\":2"), "operator: {}", r.2);
+    // Pre-beta latch: a forwarding header proved a proxy is in front of the listener, so
+    // even a plain request no longer gets loopback privileges there (until restart).
+    assert!(r.3.contains("-32601"), "latched operator listener: {}", r.3);
     assert_eq!(x.tip().0, 2);
 }
