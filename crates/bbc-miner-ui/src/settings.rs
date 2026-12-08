@@ -491,7 +491,11 @@ mod tests {
         std::fs::write(d.join("settings.json"), b"{not json").unwrap();
         assert_eq!(load(&d), Settings::default());
         std::fs::write(d.join("settings.json"), br#"{"network":"mainnet"}"#).unwrap();
-        assert_eq!(load(&d), Settings::default());
+        if bbc_types::params::mainnet_launched() {
+            assert_eq!(load(&d).network, "mainnet");
+        } else {
+            assert_eq!(load(&d), Settings::default());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
