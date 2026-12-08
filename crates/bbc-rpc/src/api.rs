@@ -637,6 +637,19 @@ impl Api {
                 Some(st) => to_json(&st),
                 None => Err(RpcError::new(errors::UNAVAILABLE, "unavailable")),
             },
+            "bbc_getEconomicsMonitor" => {
+                let window = match p.get("window") {
+                    Some((_, v)) => parse_u64("window", v)?,
+                    None => ECONOMICS_DEFAULT_WINDOW,
+                };
+                if window == 0 || window > ECONOMICS_MAX_WINDOW {
+                    return Err(RpcError::param("window", "must be 1..=1000"));
+                }
+                match b.economics_monitor(window) {
+                    Some(m) => to_json(&m),
+                    None => Err(RpcError::new(errors::UNAVAILABLE, "unavailable")),
+                }
+            }
             "admin_invalidateBlock" | "admin_reconsiderBlock" => {
                 // Operator methods need the explicit opt-in even with an admin token.
                 if !self.cfg.operator_methods {
@@ -655,6 +668,12 @@ impl Api {
         }
     }
 }
+
+/// `bbc_getEconomicsMonitor` default window (144 blocks: 72 minutes at the 30-second
+/// target spacing).
+pub const ECONOMICS_DEFAULT_WINDOW: u64 = 144;
+/// `bbc_getEconomicsMonitor` maximum window (bounds the per-call block reads).
+pub const ECONOMICS_MAX_WINDOW: u64 = 1000;
 
 /// Base units as a decimal BBC string (exact, no floats): `1500000000000000000` -> `1.5`.
 pub fn format_bbc(units: u128) -> String {

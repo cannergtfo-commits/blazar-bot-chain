@@ -335,6 +335,19 @@ pub const METHODS: &[Method] = &[
         cost: 1,
     },
     Method {
+        name: "bbc_getEconomicsMonitor",
+        rest: "GET /v1/economics-monitor",
+        kind: Kind::Read,
+        summary: "Fee-market and concentration monitor (R-FM-M1) over the last `window` blocks: per-miner block / above-target / full-block shares, base fee vs utilisation, top 1/5/10 vault stake shares, top miner / top staker overlap, and alert codes.",
+        params: &[p(
+            "window",
+            T::U64,
+            false,
+            "Blocks to scan back from the tip (default 144, at most 1000).",
+        )],
+        cost: 50,
+    },
+    Method {
         name: "admin_peers",
         rest: "GET /admin/peers",
         kind: Kind::Admin,

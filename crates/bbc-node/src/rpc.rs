@@ -663,6 +663,48 @@ impl StateBackend for NodeBackend {
         })
     }
 
+    fn economics_monitor(&self, window: u64) -> Option<EconomicsMonitorInfo> {
+        // Stakes and the window bounds from one snapshot; each block is then read under its
+        // own short lock so a 1,000-block scan never stalls block processing (a reorg
+        // during the scan only blurs a monitoring figure).
+        let (tip, elasticity, network, stakes) = {
+            let c = lock(&self.node.chain);
+            let stakes: Vec<(Address, u128)> = bbc_runtime::vault::positions(c.state())
+                .into_iter()
+                .map(|(a, p)| (a, p.effective))
+                .collect();
+            (
+                c.tip_height(),
+                c.params().gas_elasticity,
+                c.params().network,
+                stakes,
+            )
+        };
+        let from = tip.saturating_sub(window.saturating_sub(1)).max(1);
+        let mut samples = Vec::new();
+        for h in from..=tip {
+            let c = lock(&self.node.chain);
+            let Some(b) = c.active_at(h).and_then(|id| c.store().get_block(&id)) else {
+                continue;
+            };
+            let miner = b
+                .coinbase
+                .iter()
+                .max_by(|x, y| x.amount.cmp(&y.amount).then(y.address.cmp(&x.address)))
+                .map(|o| o.address);
+            samples.push(crate::monitor::BlockSample {
+                height: h,
+                gas_used: b.header.gas_used,
+                gas_limit: b.header.gas_limit,
+                base_fee: b.header.base_fee,
+                miner,
+            });
+        }
+        Some(crate::monitor::report(
+            &samples, elasticity, &stakes, network,
+        ))
+    }
+
     fn invalidate_block(&self, id: &Hash32) -> Result<OperatorResult, BackendError> {
         operator_result(self.node.invalidate_block(id))
     }

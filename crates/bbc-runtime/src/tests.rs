@@ -530,6 +530,8 @@ fn vault_tx_rules_and_min_stake() {
     let p = load_position(&s, &a.addr).unwrap();
     assert_eq!(p.effective, MIN_STAKE * 3);
     assert_eq!(load_state(&s).unwrap().acc.total_effective, MIN_STAKE * 3);
+    // Monitoring view (R-FM-M1): exactly the one position, not the state / queue slots.
+    assert_eq!(vault::positions(&s), vec![(a.addr, p)]);
     let mut e2 = env();
     e2.height = e.height + WARMUP_BLOCKS + 1;
     // Unstaking leaving a dust remainder fails (fee-paying); leaving >= MIN_STAKE is fine.

@@ -221,8 +221,23 @@ exactly N blocks is accepted. Bounds: 64 parked branches, 200,000 refused ids, 6
   `{max_reorg_depth, recommended_confirmations, enforced, reason, refused_total,
   deep_headers_refused, last_refused_unix, parked_branches, operator_invalidated,
   alerts: [{seq, unix_time, kind, fork_height, depth, active_height, active_tip,
-  branch_root, branch_tip, branch_height, headers}]}` (newest first; kinds
-  `deep_reorg_refused`, `operator_invalidate`, `operator_reconsider`). `bbc_chainInfo`
+  branch_root, branch_tip, branch_height, headers}], anchor}` (newest first; kinds
+  `deep_reorg_refused`, `operator_invalidate`, `operator_reconsider`). `anchor` (pre-beta)
+  is `{height, id, chain_work}` of the active block `recommended_confirmations` below
+  the tip (`null` while the chain is shorter): the values to pin as `checkpoint =
+  [height, "id"]` and `min_chain_work = "chain_work"` on every node of a fresh network
+  (or in `RELEASE_CHECKPOINTS` / `RELEASE_MIN_CHAIN_WORK` for a release), which turns
+  the guard on for that network. See docs/BETA-MAINNET-CHECKLIST.md.
+* **Economics monitor (R-FM-M1):** `bbc_getEconomicsMonitor {window?}` (REST
+  `GET /v1/economics-monitor`, MCP `bbc_get_economics_monitor`, cost 50, window 1..=1000,
+  default 144) scans the last `window` active blocks (one short chain lock per block)
+  and the vault positions: per-miner blocks / above-target / full (≥ 95% of the gas
+  limit) counts and bps shares (miner = payout of the largest coinbase output), mean
+  target utilisation, first / last base fee, effective-stake top 1 / 5 / 10 shares, the
+  top-10 miner ∩ top-10 staker overlap (a lower bound: one entity may use several
+  addresses) and `alerts` (`stake_top1_over_25pct`, `miner_over_25pct`,
+  `miner_over_50pct`, `full_blocks_one_miner`, `base_fee_pressure_one_miner`,
+  `miner_staker_overlap`). Not consensus; meant to be polled by the operator. `bbc_chainInfo`
   carries `finality {max_reorg_depth, recommended_confirmations, reorg_guard_enforced,
   reorg_guard_reason, reorgs_refused}`; `recommended_confirmations = max_reorg_depth + 20`.
 * **Operator control** (`rpc_operator_methods = true`, operator listener only, loopback

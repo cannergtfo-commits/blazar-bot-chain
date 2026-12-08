@@ -235,6 +235,20 @@ fn pos_key(who: &Address) -> Vec<u8> {
     k
 }
 
+/// Every staker's position, in address order (R-FM-M1 monitoring and tooling; not
+/// consensus). Slots that do not decode are skipped (they cannot exist: every write goes
+/// through [`save_position`]). Cost is linear in the number of stakers.
+pub fn positions(s: &bbc_state::MemoryState) -> Vec<(Address, Position)> {
+    let vault = vault_address();
+    s.storage_from(&vault, POS_PREFIX)
+        .take_while(|(k, _)| k.starts_with(POS_PREFIX))
+        .filter_map(|(k, v)| {
+            let a: [u8; 32] = k.get(POS_PREFIX.len()..)?.try_into().ok()?;
+            Some((Address(a), Position::decode(v)?))
+        })
+        .collect()
+}
+
 fn queue_key(height: u64) -> Vec<u8> {
     let mut k = QUEUE_PREFIX.to_vec();
     k.extend_from_slice(&height.to_be_bytes());

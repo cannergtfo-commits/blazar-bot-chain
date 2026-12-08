@@ -27,6 +27,7 @@ pub mod config;
 pub mod events;
 pub mod logging;
 pub mod mcp;
+pub mod monitor;
 pub mod net;
 pub mod node;
 pub mod powgate;

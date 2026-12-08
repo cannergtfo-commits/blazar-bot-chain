@@ -83,6 +83,75 @@ pub struct ReorgAlertInfo {
     pub headers: u64,
 }
 
+/// Fee-market / concentration monitor (`bbc_getEconomicsMonitor`, R-FM-M1, SPEC §4.8.2).
+/// Shares are basis points (1/10,000). Amounts are decimal base-unit strings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct EconomicsMonitorInfo {
+    /// First and last height of the window (active chain, genesis excluded).
+    pub from_height: u64,
+    /// Last height (the tip).
+    pub to_height: u64,
+    /// Blocks in the window.
+    pub blocks: u64,
+    /// Blocks with `gas_used > gas_limit / gas_elasticity` (above the base-fee target).
+    pub above_target_blocks: u64,
+    /// Blocks with `gas_used >= 95%` of `gas_limit`.
+    pub full_blocks: u64,
+    /// Mean utilisation of the target (`gas_used / target`, bps; 10,000 = at target).
+    pub mean_target_utilisation_bps: u64,
+    /// Base fee of the first and the last block of the window.
+    pub base_fee_first: String,
+    /// See `base_fee_first`.
+    pub base_fee_last: String,
+    /// Up to 10 miners (coinbase payout of the largest output), most blocks first.
+    pub miners: Vec<MinerShareInfo>,
+    /// Effective vault stake (warmed up, earning).
+    pub stake_total_effective: String,
+    /// Addresses with effective stake.
+    pub stakers: u64,
+    /// Share of effective stake held by the top 1 / 5 / 10 addresses (bps).
+    pub stake_top1_bps: u64,
+    /// See `stake_top1_bps`.
+    pub stake_top5_bps: u64,
+    /// See `stake_top1_bps`.
+    pub stake_top10_bps: u64,
+    /// Up to 10 largest stakers.
+    pub top_stakers: Vec<StakerShareInfo>,
+    /// Addresses that are both a top-10 miner payout and a top-10 staker (a lower bound
+    /// on miner/staker correlation: one entity may use different addresses).
+    pub miner_staker_overlap: Vec<String>,
+    /// Alert codes, empty when nothing crosses a threshold: `stake_top1_over_25pct`,
+    /// `miner_over_25pct`, `miner_over_50pct`, `full_blocks_one_miner`,
+    /// `base_fee_pressure_one_miner`, `miner_staker_overlap`.
+    pub alerts: Vec<String>,
+}
+
+/// One miner's share of the window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MinerShareInfo {
+    /// Payout address.
+    pub address: String,
+    /// Blocks mined.
+    pub blocks: u64,
+    /// Share of the window (bps).
+    pub share_bps: u64,
+    /// Of which above the base-fee target.
+    pub above_target_blocks: u64,
+    /// Of which full.
+    pub full_blocks: u64,
+}
+
+/// One staker's share of effective stake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StakerShareInfo {
+    /// Staker address.
+    pub address: String,
+    /// Effective stake (base units).
+    pub effective: String,
+    /// Share of total effective stake (bps).
+    pub share_bps: u64,
+}
+
 /// Reorg guard status (`bbc_getReorgAlerts`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReorgStatusInfo {
@@ -885,6 +954,11 @@ pub trait StateBackend: Send + Sync + 'static {
     fn peers(&self) -> Vec<String>;
     /// Reorg guard status and alerts (`None`: this backend has no guard).
     fn reorg_status(&self) -> Option<ReorgStatusInfo> {
+        None
+    }
+    /// Fee-market / concentration monitor over the last `window` blocks (R-FM-M1;
+    /// `None`: not available on this backend).
+    fn economics_monitor(&self, _window: u64) -> Option<EconomicsMonitorInfo> {
         None
     }
     /// Operator: invalidate a block (operator listener only; see `ApiConfig`).

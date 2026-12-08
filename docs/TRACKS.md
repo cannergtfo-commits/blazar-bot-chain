@@ -180,10 +180,8 @@ This merge applies that resolution.
     an output. Contract value transfers (T5/T5b), native-module payouts, genesis
     allocations and any future account-creation path must reject it too. No RPC writes it.
   * Receipts: `base_fee_to_miner_pool` (deprecated serialized alias `base_fee_to_miner`,
-    R-FM-L1) means "credited to the miner pool". `fee_split_live` is per-network: `true`
-    on regtest and the usual (regtest) mock once (1)–(4) run in block processing and the
-    receipts come from the executor; `false` on testnet and mainnet. A public multi-party
-    testnet must not flip it until the R-FM-M1 monitoring below is implemented.
+    R-FM-L1) means "credited to the miner pool". `fee_split_live` is `true` on
+    every network since pre-beta (the R-FM-M1 monitoring below is `bbc_getEconomicsMonitor`).
   * Acceptance additions: over a random block stream (10^5), the state's pool account
     equals `MinerPool::balance()`; `pool + Σ vault inflow + Σ fees paid to miners = Σ
     fees in`; total native supply = Σ minted ≤ cap; a reorg to a competing branch
@@ -227,7 +225,11 @@ Original text:
 - **T4-4:** persist the pool as a state account and check `MinerPool.balance == pool account balance` at every block. `MinerPool` has no restore constructor. Add a validated one that checks `balance == total_in − total_released`, and put the value in the state root. The 10^5-block acceptance test in TRACKS covers this.
 - **T4-5:** `settle_coinbase` is `pub` and re-exported from `bbc-consensus`, and it bypasses the consecutive-height guard. Demote it to `pub(crate)` or stop re-exporting it, so T4 can only call `MinerPool::settle`.
 
-**Testnet go/no-go and monitoring (R-FM-M1, SPEC §4.8.2):** measured demand elasticity ε
+**Testnet go/no-go and monitoring (R-FM-M1, SPEC §4.8.2).** ✅ Pre-beta: implemented as
+`bbc_getEconomicsMonitor` (REST `GET /v1/economics-monitor`, MCP
+`bbc_get_economics_monitor`; `crates/bbc-node/src/monitor.rs`), with alert codes for the
+thresholds below. Measuring ε itself still needs a demand experiment during the beta
+(see docs/BETA-MAINNET-CHECKLIST.md). Original text: measured demand elasticity ε
 is a go/no-go metric on testnet. If measured ε comes out below about 0.25, the economics
 must be revisited before mainnet. The ±12.5%/block base-fee denominator does not help
 (the gain is from the new equilibrium, not the ramp speed). Monitor, with alert

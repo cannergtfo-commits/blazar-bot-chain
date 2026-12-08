@@ -538,11 +538,10 @@ main input if D1 is ever revisited (a hard fork).
   sends unclaimed tips to the vault, re-checks record == account (child state) and calls
   the vault `on_block` exactly once. Any failure rejects the whole block with no state
   change. The pool record (`MinerPool::to_bytes`, 56 bytes) lives in state storage at
-  `(miner_pool_address, "pool")`, inside the state root. `fee_split_live` is per-network:
-  `true` on regtest and on the in-memory mock when it is built with regtest params (the
-  usual case); `false` on testnet and mainnet. A public multi-party testnet must not flip
-  the flag until the R-FM-M1 monitoring in §4.8.2 is implemented (top-staker share > 25%,
-  miner/staker correlation, base fee vs utilisation, per-miner full-block share). Mainnet
+  `(miner_pool_address, "pool")`, inside the state root. `fee_split_live` is `true` on
+  every network since pre-beta: the R-FM-M1 monitoring in §4.8.2 (top-staker share > 25%,
+  miner/staker correlation, base fee vs utilisation, per-miner full-block share) is
+  served by `bbc_getEconomicsMonitor`. Mainnet
   stays blocked by JMT persistence, the real-DB benchmark, native modules 1–4 and session
   keys.
 * **Env bound to the parent (review M-3 of 9e31795).** The block producer chooses the
