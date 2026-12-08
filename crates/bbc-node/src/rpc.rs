@@ -306,9 +306,14 @@ impl StateBackend for NodeBackend {
             let raw = store.get_events(id);
             bytes = bytes.saturating_add(raw.as_ref().map_or(0, Vec::len));
             // Never serve unauthenticated or partial logs: a block whose events cannot
-            // be verified fails the whole call.
-            let per_tx = crate::chain::verify_block_events(&b, receipts, raw.as_deref())
-                .ok_or(BackendError::Unavailable)?;
+            // be verified contributes none and is listed in `unavailable_blocks`; the
+            // rest of the range is still served (HoS W3-F).
+            let Some(per_tx) = crate::chain::verify_block_events(&b, receipts, raw.as_deref())
+            else {
+                col.mark_unavailable(*h);
+                scanned = *h;
+                continue;
+            };
             let view: Vec<(Hash32, &[bbc_runtime::Event])> = txids
                 .iter()
                 .zip(&per_tx)
@@ -396,7 +401,32 @@ impl StateBackend for NodeBackend {
                 state_diff: Vec::new(),
             };
         }
+        // HoS W3-C: node-wide view gas budget, reserved before taking the lock's time.
+        if !self.node.view_gas.take(tx.body.gas_limit) {
+            return Simulation {
+                ok: false,
+                txid: tx.body.txid().to_hex(),
+                gas_used: 0,
+                fees: TxFees::zero(c.params().network),
+                height: c.tip_header().height.saturating_add(1),
+                storage_deposit_needed: "0".to_string(),
+                error: Some(Rejection {
+                    reason: "ViewGasBudgetExhausted".to_string(),
+                    detail: Some(serde_json::json!({
+                        "rpc_view_gas_per_sec": self.node.cfg.rpc_view_gas_per_sec,
+                        "retry_after_ms": 1_000,
+                    })),
+                }),
+                status: None,
+                revert_data: None,
+                state_diff: Vec::new(),
+            };
+        }
         let (env, r, needed) = c.simulate(tx);
+        let used = r.as_ref().map_or(0, |rc| rc.gas_used);
+        self.node
+            .view_gas
+            .refund(tx.body.gas_limit.saturating_sub(used));
         let txid = tx.body.txid().to_hex();
         match r {
             Ok(rc) => Simulation {
@@ -438,13 +468,20 @@ impl StateBackend for NodeBackend {
         // the node further at `rpc_call_gas_cap` (W3-C), and concurrency is bounded
         // (max_concurrent_simulations).
         let gas_limit = gas_limit.min(self.node.cfg.rpc_call_gas_cap);
+        // HoS W3-C: node-wide view gas budget (all callers, RPC and MCP), reserved before
+        // the chain lock is taken; the unused part is refunded.
+        if !self.node.view_gas.take(gas_limit) {
+            return Err(BackendError::Busy);
+        }
         let mut c = lock(&self.node.chain);
-        let o = c
-            .view_call(contract, entry, args, gas_limit)
-            .map_err(|e| match e {
-                bbc_runtime::TxError::NoContract => BackendError::NotFound,
-                _ => BackendError::Unavailable,
-            })?;
+        let o = c.view_call(contract, entry, args, gas_limit);
+        drop(c);
+        let used = o.as_ref().map_or(0, |o| o.gas_used);
+        self.node.view_gas.refund(gas_limit.saturating_sub(used));
+        let o = o.map_err(|e| match e {
+            bbc_runtime::TxError::NoContract => BackendError::NotFound,
+            _ => BackendError::Unavailable,
+        })?;
         Ok(match o.result {
             Ok(out) => CallResult {
                 ok: true,

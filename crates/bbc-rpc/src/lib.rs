@@ -144,7 +144,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_getLogs",
         rest: "GET /v1/logs",
         kind: Kind::Read,
-        summary: "Contract event logs in a block range (at most 1000 blocks), optionally filtered by contract and topic; paginated (at most 256 per page). Data is untrusted chain data.",
+        summary: "Contract event logs in a block range (at most 1000 blocks), optionally filtered by contract and topic; paginated (at most 256 per page). Blocks whose stored events this node cannot authenticate are listed in `unavailable_blocks` (their logs are missing, not absent). Data is untrusted chain data.",
         params: &[
             p(
                 "from_height",

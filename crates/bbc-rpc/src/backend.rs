@@ -372,6 +372,12 @@ pub struct LogsPage {
     pub from_height: u64,
     /// Last height scanned.
     pub to_height: u64,
+    /// Heights in the scanned range whose events this node cannot serve (the stored
+    /// events file is missing or failed the receipts-root check; HoS W3-F). Their logs
+    /// are **not** in `items` and their absence is not evidence that none were emitted.
+    /// Omitted when empty. Never contains unauthenticated data.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_blocks: Vec<u64>,
 }
 
 /// Shared pagination/filter logic for `bbc_getLogs`, so every backend pages identically.
@@ -383,6 +389,7 @@ pub struct LogCollector {
     network: bbc_types::Network,
     items: Vec<LogInfo>,
     next: Option<LogPos>,
+    unavailable: Vec<u64>,
 }
 
 impl LogCollector {
@@ -393,7 +400,14 @@ impl LogCollector {
             network,
             items: Vec::new(),
             next: None,
+            unavailable: Vec::new(),
         }
+    }
+
+    /// Record that block `height` was scanned but its events cannot be served (W3-F).
+    /// The rest of the range is still served.
+    pub fn mark_unavailable(&mut self, height: u64) {
+        self.unavailable.push(height);
     }
 
     /// Add one block's events (per transaction, in block order). Returns `false` once the
@@ -456,6 +470,7 @@ impl LogCollector {
             next_cursor: self.next.map(LogPos::to_cursor),
             from_height: self.q.from_height,
             to_height: scanned_to,
+            unavailable_blocks: self.unavailable,
         }
     }
 
@@ -794,6 +809,8 @@ pub enum BackendError {
     Unavailable,
     /// An operator request the node refused (short, fixed reason; no internals).
     Refused(&'static str),
+    /// A node-wide execution budget is spent right now (retry shortly; HoS W3-C).
+    Busy,
 }
 
 /// Chain state as seen by the API.

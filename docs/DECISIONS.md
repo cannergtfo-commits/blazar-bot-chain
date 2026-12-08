@@ -23,8 +23,9 @@ overturn any of these before launch.
 * Not consensus. One file per block that has events (`events/<id>.evt`); blocks with no
   events have no file, and the reader then checks "all empty" against `receipts_root`.
 * A missing, corrupt or tampered file is reported, never papered over: `bbc_getReceipt`
-  returns `events: []` with `events_available: false`, and `bbc_getLogs` fails with
-  `UNAVAILABLE` rather than returning a partial range.
+  returns `events: []` with `events_available: false`, and `bbc_getLogs` lists such a
+  block's height in `unavailable_blocks` and serves no logs for it (pre-beta, HoS W3-F:
+  one bad file no longer fails the whole range; earlier it failed with `UNAVAILABLE`).
 * Logs are served for the **active chain only**. Bounds: ≤ 1000 blocks per call, ≤ 256
   logs per page, opaque cursor `<height>-<tx>-<log>` that must lie inside the range.
   Residual (like HoS N11), fixed by review W3-A: the scan no longer reads files under

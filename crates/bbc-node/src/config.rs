@@ -285,6 +285,14 @@ pub struct NodeConfig {
     /// (review R2-4); larger ones are refused (`GasAboveSimulateCap`). It runs under the
     /// chain lock. Default 5,000,000; 100,000..=30,000,000.
     pub rpc_simulate_gas_cap: u64,
+    /// Node-wide budget of gas per second for view execution under the chain lock
+    /// (`bbc_call`, `bbc_simulate`, `bbc_estimateFee` with a tx), shared by every caller
+    /// and transport (HoS W3-C). Each call reserves its gas cap up front and gets the
+    /// unused part back; when the budget is spent, calls are refused (`busy` /
+    /// `ViewGasBudgetExhausted`) instead of queueing on the lock, so rotating client
+    /// addresses cannot keep the chain lock busy. Default 20,000,000 (one burst second);
+    /// 1,000,000..=300,000,000 and at least both gas caps above.
+    pub rpc_view_gas_per_sec: u64,
     /// Expose the MCP write tool (relay an already-signed tx). Default off; requires
     /// `rpc_allow_writes` too.
     pub mcp_allow_writes: bool,
@@ -335,6 +343,7 @@ impl Default for NodeConfig {
             mcp_bind: None,
             rpc_call_gas_cap: 5_000_000,
             rpc_simulate_gas_cap: 5_000_000,
+            rpc_view_gas_per_sec: 20_000_000,
             mcp_allow_writes: false,
             log: crate::logging::LogConfig::default(),
             connect: Vec::new(),
@@ -370,6 +379,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("mcp_bind", &self.mcp_bind)
             .field("rpc_call_gas_cap", &self.rpc_call_gas_cap)
             .field("rpc_simulate_gas_cap", &self.rpc_simulate_gas_cap)
+            .field("rpc_view_gas_per_sec", &self.rpc_view_gas_per_sec)
             .field("mcp_allow_writes", &self.mcp_allow_writes)
             .field("log", &self.log)
             .field("connect", &self.connect)
@@ -634,6 +644,17 @@ impl NodeConfig {
             30_000_000,
             "rpc_simulate_gas_cap",
         )?;
+        range(
+            self.rpc_view_gas_per_sec,
+            1_000_000,
+            300_000_000,
+            "rpc_view_gas_per_sec",
+        )?;
+        if self.rpc_view_gas_per_sec < self.rpc_call_gas_cap.max(self.rpc_simulate_gas_cap) {
+            return Err(ConfigError::Range(
+                "rpc_view_gas_per_sec must be at least rpc_call_gas_cap and rpc_simulate_gas_cap",
+            ));
+        }
         if self.mcp_bind.is_some_and(|a| !a.ip().is_loopback()) {
             return Err(ConfigError::Range("mcp_bind must be a loopback address"));
         }

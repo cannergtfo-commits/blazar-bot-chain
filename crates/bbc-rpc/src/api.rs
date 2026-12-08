@@ -168,6 +168,7 @@ fn backend_err(e: BackendError) -> RpcError {
     match e {
         BackendError::NotFound => RpcError::new(errors::NOT_FOUND, "not found"),
         BackendError::Unavailable => RpcError::new(errors::UNAVAILABLE, "unavailable"),
+        BackendError::Busy => RpcError::new(errors::BUSY, "busy"),
         BackendError::Refused(why) => RpcError {
             code: errors::OPERATOR_REFUSED,
             message: "refused",

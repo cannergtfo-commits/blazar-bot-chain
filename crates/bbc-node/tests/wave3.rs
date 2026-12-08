@@ -140,12 +140,29 @@ async fn receipts_and_logs_are_served_and_authenticated() {
         "tampered events must not be served: {r}"
     );
     assert!(r["events"].as_array().unwrap().is_empty());
+    // HoS W3-F: the tampered block is listed as unavailable and contributes no logs;
+    // the other blocks of the range are still served (authenticated).
+    let blk_h = n.chain.lock().unwrap().tx(&ids[1]).unwrap().height;
     let e = call(
         &a,
         "bbc_getLogs",
         json!({"from_height": 1, "to_height": 10}),
-    );
-    assert_eq!(e["error"]["code"], bbc_rpc::errors::UNAVAILABLE, "{e}");
+    )["result"]
+        .clone();
+    assert_eq!(e["unavailable_blocks"], json!([blk_h]), "{e}");
+    let served: Vec<&str> = e["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["txid"].as_str().unwrap())
+        .collect();
+    assert!(!served.contains(&ids[1].to_hex().as_str()), "{e}");
+    assert!(served.contains(&ids[2].to_hex().as_str()), "{e}");
+    assert!(e["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|l| l["height"] != blk_h), "{e}");
     // Deleting the file of a block that had events is also detected (not "no events").
     std::fs::remove_file(&path).unwrap();
     let r = call(&a, "bbc_getReceipt", json!([ids[1].to_hex()]))["result"].clone();

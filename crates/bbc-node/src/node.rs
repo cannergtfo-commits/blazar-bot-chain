@@ -85,6 +85,55 @@ pub struct Node {
     presync_skip: Mutex<VecDeque<(NodeId, std::time::Instant)>>,
     /// Start-up recovery report and its duration (set once by `Node::new`).
     recovery: std::sync::OnceLock<(crate::chain::Recovery, std::time::Duration)>,
+    /// View-execution gas budget shared by RPC and MCP (HoS W3-C).
+    pub view_gas: ViewGasBudget,
+}
+
+/// Node-wide token bucket of view gas per second (HoS W3-C): `bbc_call` and dry runs
+/// execute under the chain lock, so their total gas, not just the per-call cap and the
+/// per-IP rate, is bounded. Capacity is one second of refill. Shared by every RPC
+/// listener and MCP because it lives on the [`Node`].
+#[derive(Debug)]
+pub struct ViewGasBudget {
+    per_sec: u64,
+    state: Mutex<(u64, std::time::Instant)>,
+}
+
+impl ViewGasBudget {
+    /// A full bucket of `per_sec` gas.
+    pub fn new(per_sec: u64) -> Self {
+        ViewGasBudget {
+            per_sec,
+            state: Mutex::new((per_sec, std::time::Instant::now())),
+        }
+    }
+
+    /// Reserve `gas`; `false` (nothing taken) when the bucket holds less.
+    pub fn take(&self, gas: u64) -> bool {
+        let mut g = lock(&self.state);
+        let now = std::time::Instant::now();
+        let ms = u64::try_from(now.saturating_duration_since(g.1).as_millis()).unwrap_or(u64::MAX);
+        let refill = u128::from(self.per_sec)
+            .saturating_mul(u128::from(ms))
+            .checked_div(1_000)
+            .unwrap_or(0);
+        let refill = u64::try_from(refill).unwrap_or(u64::MAX);
+        if refill > 0 {
+            g.0 = g.0.saturating_add(refill).min(self.per_sec);
+            g.1 = now;
+        }
+        if g.0 < gas {
+            return false;
+        }
+        g.0 = g.0.saturating_sub(gas);
+        true
+    }
+
+    /// Give back the unused part of a reservation.
+    pub fn refund(&self, gas: u64) {
+        let mut g = lock(&self.state);
+        g.0 = g.0.saturating_add(gas).min(self.per_sec);
+    }
 }
 
 /// Outcome of one header offered to the IBD presync.
@@ -221,6 +270,7 @@ impl Node {
             presync: Mutex::new(None),
             presync_skip: Mutex::new(VecDeque::new()),
             recovery: std::sync::OnceLock::new(),
+            view_gas: ViewGasBudget::new(cfg.rpc_view_gas_per_sec),
             cfg,
         });
         {
@@ -612,5 +662,40 @@ impl Node {
         b.header.mix_hash = found.1.mix_hash;
         let id = b.id();
         (self.submit_block(b).await == "accepted").then_some(id)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_gas_budget_refuses_when_spent_and_refunds() {
+        let b = ViewGasBudget::new(10_000_000);
+        assert!(b.take(5_000_000));
+        assert!(b.take(5_000_000));
+        // Spent: refused (without taking anything), not queued.
+        assert!(!b.take(5_000_000));
+        // Unused gas comes back.
+        b.refund(4_000_000);
+        assert!(b.take(4_000_000));
+        // Never above one second of refill.
+        b.refund(u64::MAX);
+        assert!(!b.take(10_000_001));
+        assert!(b.take(10_000_000));
+    }
+
+    #[test]
+    fn view_gas_budget_config_bounds() {
+        let ok = crate::NodeConfig::from_toml("rpc_view_gas_per_sec = 5000000").unwrap();
+        assert_eq!(ok.rpc_view_gas_per_sec, 5_000_000);
+        assert!(crate::NodeConfig::from_toml("rpc_view_gas_per_sec = 4000000").is_err());
+        assert!(crate::NodeConfig::from_toml("rpc_view_gas_per_sec = 999999").is_err());
+        assert!(crate::NodeConfig::from_toml("rpc_view_gas_per_sec = 300000001").is_err());
+        assert_eq!(
+            crate::NodeConfig::default().rpc_view_gas_per_sec,
+            20_000_000
+        );
     }
 }

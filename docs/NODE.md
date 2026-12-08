@@ -37,6 +37,7 @@ rpc_peer_list = false       # true: serve read-only admin_peers to loopback call
 mcp_allow_writes = false    # true (also needs rpc_allow_writes): relay already-signed txs
 rpc_call_gas_cap = 5000000  # bbc_call gas cap (100000..=30000000; runs under the chain lock)
 rpc_simulate_gas_cap = 5000000  # max tx gas_limit bbc_simulate dry-runs (100000..=30000000)
+rpc_view_gas_per_sec = 20000000 # node-wide view gas/s under the chain lock (W3-C; >= both caps)
 
 [limits]
 max_outbound = 10
@@ -654,8 +655,9 @@ read re-derives all receipt leaves of the block from the tx index plus the file 
 requires the header's `receipts_root`; a block without a file must have had no events.
 `bbc_getReceipt` returns `events` (with `index`) and `events_available`; `bbc_getLogs`
 (`GET /v1/logs`) scans at most 1000 active blocks per call with optional `contract` /
-`topic` filters, ≤ 256 logs per page and a cursor. A missing or tampered file fails the
-call (`UNAVAILABLE`) instead of returning partial results.
+`topic` filters, ≤ 256 logs per page and a cursor. A block whose file is missing or
+tampered serves no logs and is listed in `unavailable_blocks` (HoS W3-F); the rest of
+the range is served. Never treat a listed block as "no events".
 
 ## MCP (wave 3)
 
