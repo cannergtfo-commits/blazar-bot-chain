@@ -312,8 +312,7 @@ pub fn parse_genesis_id(h: &str) -> Option<crate::Hash32> {
     }
     let h = h.as_bytes();
     let mut out = [0u8; 32];
-    for (b, pair) in out.iter_mut().zip(h.chunks_exact(2)) {
-        let [hi, lo] = pair else { return None };
+    for (b, [hi, lo]) in out.iter_mut().zip(h.as_chunks::<2>().0) {
         *b = nib(*hi)?.checked_mul(16)?.checked_add(nib(*lo)?)?;
     }
     (h.len() == 64).then_some(crate::Hash32(out))
