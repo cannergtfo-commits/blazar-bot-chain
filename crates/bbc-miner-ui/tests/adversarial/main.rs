@@ -1715,6 +1715,11 @@ fn miner_side_modules_of_the_app_have_no_key_paths() {
             !s.contains("wallet::") && !s.contains("crate::wallet"),
             "{f} reaches into the wallet module"
         );
+        // LP-16: signing lives in send.rs only; the miner side never reaches it
+        assert!(
+            !s.contains("send::") && !s.contains("crate::send"),
+            "{f} reaches into the send module"
+        );
     }
     // main.rs dispatches `__miner` before anything else and never touches the wallet
     let main = std::fs::read_to_string(src.join("main.rs")).unwrap();
@@ -1728,14 +1733,24 @@ fn miner_side_modules_of_the_app_have_no_key_paths() {
         m.contains(".stdin(Stdio::piped())"),
         "stdin must stay the watchdog pipe"
     );
-    // only wallet.rs and server.rs may use the wallet APIs
+    // only wallet.rs (create) and send.rs (LP-16: decrypt + sign, `bbc-miner-ui send`) may
+    // handle key material; the web server never calls the send module
     for f in std::fs::read_dir(&src).unwrap().flatten() {
         let name = f.file_name().to_string_lossy().into_owned();
         let s = std::fs::read_to_string(f.path()).unwrap();
-        if s.contains("encrypt_seed") || s.contains("MlDsa65Keypair") {
-            assert_eq!(name, "wallet.rs", "{name} handles key material");
+        if s.contains("encrypt_seed") || s.contains("MlDsa65Keypair") || s.contains("decrypt_seed")
+        {
+            assert!(
+                name == "wallet.rs" || name == "send.rs",
+                "{name} handles key material"
+            );
         }
     }
+    let server = std::fs::read_to_string(src.join("server.rs")).unwrap();
+    assert!(
+        !server.contains("send::") && !server.contains("crate::send"),
+        "the web page must have no signing path"
+    );
 }
 
 // ------------------------------------------------------------------ MU2: session nonce, helper, 429, env, app.js
