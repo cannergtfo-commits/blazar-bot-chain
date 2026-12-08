@@ -53,14 +53,16 @@ Coinbase maturity 120 blocks.
 | Launch-mode check | Workspace tests also run with a sample headline pinned (uncommitted): all pass after the fixes in this branch (miner telemetry schema now allows `"mainnet"`) |
 | CI (final tip fd17a91, 2026-12-08) | `./scripts/ci.sh` OK: workspace 647 passed / 0 failed / 4 ignored; adversarial 394 / 0 / 13; contracts 23 / 0; e2e multi-node 43 PASS / 0 FAIL / 2 SKIP; check-unsafe, build-inputs, cargo deny, cargo audit, secret scan OK. Later commits d3bc6e8 (test lint allows) and fd17a91 (check-unsafe allows release.sh's remap RUSTFLAGS exactly) touch no shipped code |
 | Pre-pin artifacts | `/workspace/bbc-release/0.1.0-beta.1/` built from da9dc23 (Linux musl static, Linux glibc >= 2.28 GPU miner/app, Windows exes from the main PC). Linux reproducible: a second build in a fresh work dir gave identical binary hashes. Windows exes identical across 4 rebuilds (`/Brepro`). BUILDINFO names da9dc23; fd17a91 changes tests/CI scripts only, so the binaries still match the tip |
-| pin-genesis.sh pitfall | The first argument is always taken as the headline: `scripts/pin-genesis.sh --help` would pin `--help`. No `--help` option. Quote the headline |
+| Review fixes (LP-xx) | HoS review of d18aa85 (`security/bbc/review-d18aa85.md`): LP-01 `--network` now applies before per-network defaults; LP-03/04 log file bounded + 0600/0700; LP-06/07 pin-genesis.sh guards (it rejects `-`-headlines, dirty tree, silent re-pin, diff beyond the two pin statements, non-fresh `--out`); LP-08/09 release.sh no `eval`, `env -i`, private work dir; LP-10/15 release.ps1 `/d1trimfile`, stop on error; LP-13 `MAINNET_GENESIS_ID` (node/miner check; the seed's node id is not pinned yet, see below); LP-14 `--version` shows commit + pin state. Open/noted: LP-02 (anchors in a point release), LP-05/11/12, LP-16 (Send) |
 
 **Launch-day steps (owner's go required for each):**
-1. Pick the headline, then `scripts/pin-genesis.sh "<headline>" --out <release dir>`: pins it,
-   runs the gate tests, commits locally, prints the mainnet genesis id, rebuilds Linux.
+1. Pick the headline, then `BBC_ZIG="python3 -m ziglang" scripts/pin-genesis.sh "<headline>" --out <NEW dir>`
+   (a fresh directory, not the pre-pin one): pins the headline and the genesis id, runs the gate
+   tests, commits locally, prints the mainnet genesis id, rebuilds Linux.
 2. Windows: bundle the new commit to the main PC, `scripts\release.ps1`, copy
    `windows-x86_64\` back, `scripts/release.sh --sums-only --out <release dir>`.
-3. HoS check of the pin commit (one constant) and the artifacts' hashes.
+3. HoS check of the pin commit (one file, the two marked statements MAINNET_GENESIS_MESSAGE and
+   MAINNET_GENESIS_ID: `git show --stat` = 1 file) and the artifacts' hashes.
 4. Owner: push / make the repo public, publish the binaries + SHA256SUMS + genesis id.
 5. Owner: open UDP 18645 on the droplet to the public (firewall), switch the droplet node
    to `network = "mainnet"` with `default_seeds = false` (fresh data dir), start it.

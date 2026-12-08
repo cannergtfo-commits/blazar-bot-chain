@@ -10,6 +10,8 @@ in-flight set is bounded by `[limits]` in the TOML config.
 ```
 bbc-node --config node.toml          # or: bbc-node --network regtest
 bbc-node --print-genesis --network testnet   # genesis id as JSON; starts nothing
+# --network overrides `network` from the file; the per-network defaults (e.g. max_reorg_depth
+# 100 on testnet/mainnet) follow it, and a value you set in [limits] is never changed.
 bbc-node --help | --version
 ```
 
@@ -669,7 +671,10 @@ stderr (a relative path is inside `data_dir`). Before a line would take the file
 shift up to `keep_files`, default 5, and the oldest is removed) and starts a new file, so
 the logs use at most about 60 MB. This works on Windows too: the node closes its own
 handle before renaming. If another program holds a rotated file open, the node keeps
-writing to the current file and tries again a little later. For scale, the pre-beta
+writing to the current file and tries again a little later; if that keeps failing, the
+current file is emptied once it reaches twice its limit, so the disk use stays bounded.
+On Linux/macOS the files are created `0600` and new directories `0700` (the logs hold peer
+addresses). For scale, the pre-beta
 soak wrote about 1.75 MB in 2 hours at `info`, about 21 MB a day, so the defaults
 keep roughly the last 2-3 days.
 
