@@ -14,11 +14,21 @@
 
   check-build-inputs.py depinfo
       After the build: every file rustc read for a workspace target (its dep-info `.d`
-      file) lies inside that target's crate directory. This follows the compiler, so
-      #[path] built by macros, hidden behind strings, include!, symlinks, etc. are all
-      seen. Only a short allowlist of shared inputs is exempt (DEPINFO_SHARED). Every
-      lib/bin/test/example target must have at least one dep-info file written by this
-      target directory, so a missing build fails closed.
+      file) lies inside that target's crate directory (or is an allowlisted shared input,
+      DEPINFO_SHARED) AND is tracked by git in THIS checkout (`git ls-files`) AND exists
+      (PB-03). This follows the compiler, so #[path] built by macros, hidden behind strings,
+      include!, symlinks, etc. are all seen; the git check rejects untracked files,
+      gitignored files, and absolute paths into a sibling worktree. Which `.d` files count
+      comes from this build's own artifacts (`cargo build` / `cargo test --no-run
+      --message-format=json`), not from scanning the target directory, so a stale or copied
+      `.d` (or one written by another checkout sharing the target dir) is never counted.
+      Every lib/bin/test/example target must have a dep-info file from this build, so a
+      missing build fails closed.
+
+  check-build-inputs.py selftest
+      Builds a throwaway git repo and proves the depinfo policy rejects each bypass found by
+      the pre-beta audit (untracked, gitignored, sibling-worktree, stale copy, outside file)
+      and accepts a clean tracked input. Needs only git and python; run by scripts/ci.sh.
 
 Exit status 0 = OK, 1 = policy failure, 2 = could not run.
 """
@@ -133,47 +143,25 @@ def parse_depfile(path):
     return None, []
 
 
-def sibling_worktree_roots():
-    """Realpaths of the OTHER checkouts of this repository (git worktrees sharing one
-    .git, plus the main checkout). Read from git's own registry, so an unrelated Cargo
-    project elsewhere on disk never qualifies. Empty if this is not a git checkout."""
-    roots = set()
-    gitdir = os.path.join(ROOT, ".git")
-    common = None
-    if os.path.isdir(gitdir):
-        common = gitdir
-    elif os.path.isfile(gitdir):
-        with open(gitdir, encoding="utf-8", errors="surrogateescape") as f:
-            line = f.read().strip()
-        if line.startswith("gitdir:"):
-            gd = line[len("gitdir:"):].strip()
-            gd = gd if os.path.isabs(gd) else os.path.join(ROOT, gd)
-            # <main>/.git/worktrees/<name>
-            parent = os.path.dirname(os.path.realpath(gd))
-            if os.path.basename(parent) == "worktrees":
-                common = os.path.dirname(parent)
-    if common is None:
-        return roots
-    roots.add(os.path.realpath(os.path.dirname(common)))
-    wt = os.path.join(common, "worktrees")
-    if os.path.isdir(wt):
-        for name in os.listdir(wt):
-            f = os.path.join(wt, name, "gitdir")
-            if os.path.isfile(f):
-                with open(f, encoding="utf-8", errors="surrogateescape") as fh:
-                    p = fh.read().strip()
-                if p:
-                    roots.add(os.path.realpath(os.path.dirname(p)))
-    roots.discard(ROOT)
-    return roots
+def git_tracked(root):
+    """Realpaths of the files git tracks in checkout `root` (`git ls-files`, so untracked and
+    gitignored files are not in it). Exits 2 when `root` is not a usable git checkout:
+    the policy cannot be evaluated without git, and it must not pass silently."""
+    r = subprocess.run(["git", "ls-files", "-z", "--cached"], cwd=root, capture_output=True)
+    if r.returncode != 0:
+        print(f"check-build-inputs: git ls-files failed in {root}: {r.stderr.decode(errors='replace')}")
+        sys.exit(2)
+    names = [n for n in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if n]
+    if not names:
+        print(f"check-build-inputs: git ls-files lists nothing in {root}")
+        sys.exit(2)
+    return {os.path.realpath(os.path.join(root, n)) for n in names}
 
 
-def check_depinfo():
-    m = metadata(no_deps=True)
-    build_dir = os.path.realpath(m.get("build_directory") or m["target_directory"])
-    want = member_dirs()
-    roots = {}  # realpath(src_path) -> (package dir, label)
-    needed = {}
+def workspace_targets(m, want):
+    """realpath(src_path) -> (package dir, label) for every lib/bin/test/example/bench target
+    of a workspace member."""
+    roots = {}
     for p in m["packages"]:
         pdir = os.path.realpath(os.path.dirname(p["manifest_path"]))
         if pdir not in want:
@@ -181,70 +169,184 @@ def check_depinfo():
         for t in p["targets"]:
             if not TARGET_KINDS.intersection(t["kind"]):
                 continue
-            src = os.path.realpath(t["src_path"])
-            roots[src] = (pdir, f"{p['name']}:{t['name']}")
-            needed[src] = 0
+            roots[os.path.realpath(t["src_path"])] = (pdir, f"{p['name']}:{t['name']}")
+    return roots
+
+
+def dep_file_for(filename):
+    """The rustc dep-info file written next to one build output, or None."""
+    d, base = os.path.split(filename)
+    stem = os.path.splitext(base)[0] if base.endswith((".rlib", ".rmeta", ".so", ".exe", ".dll", ".dylib")) else base
+    for cand in (stem, stem[3:] if stem.startswith("lib") else None):
+        if cand and os.path.isfile(os.path.join(d, cand + ".d")):
+            return os.path.join(d, cand + ".d")
+    return None
+
+
+def build_artifact_depfiles(roots):
+    """Dep-info files of THIS build: the outputs cargo reports for the workspace targets in
+    `cargo build` and `cargo test --no-run` (cached by the earlier ci steps; same flags).
+    Returns {src_path: set(depfile)}."""
+    found = {}
+    for args in (
+        ["build", "--workspace", "--all-features"],
+        ["test", "--workspace", "--all-features", "--no-run"],
+    ):
+        r = subprocess.run(
+            ["cargo", *args, "--offline", "--locked", "--message-format=json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            print(f"check-build-inputs: cargo {' '.join(args)} failed:\n{r.stderr}")
+            sys.exit(2)
+        for line in r.stdout.splitlines():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("reason") != "compiler-artifact":
+                continue
+            src = os.path.realpath(msg.get("target", {}).get("src_path", ""))
+            if src not in roots:
+                continue
+            for fn in msg.get("filenames", []):
+                d = dep_file_for(fn)
+                if d:
+                    found.setdefault(src, set()).add(d)
+    return found
+
+
+def evaluate_depinfo(root, tracked, roots, depfiles, shared):
+    """Policy core (pure; used by the real check and by selftest). `depfiles` maps a target's
+    src_path to the dep-info files this build wrote for it. Returns failure strings."""
+    errs = []
+    for src, (pdir, label) in sorted(roots.items()):
+        good = 0
+        for d in sorted(depfiles.get(src, ())):
+            rule, deps = parse_depfile(d)
+            # A dep-info file names itself in its first rule; a copy or rename does not.
+            if rule is None or os.path.realpath(rule) != os.path.realpath(d):
+                continue
+            resolved = [os.path.realpath(x if os.path.isabs(x) else os.path.join(root, x)) for x in deps]
+            if next((x for x in resolved if x.endswith(".rs")), None) != src:
+                continue
+            good += 1
+            for x, raw in zip(resolved, deps):
+                if not (inside(x, pdir) or x in shared):
+                    errs.append(f"{label}: rustc read {raw} outside {os.path.relpath(pdir, root)}")
+                elif x not in tracked:
+                    errs.append(f"{label}: rustc read {raw}, which git does not track in this checkout (untracked, gitignored or another checkout's file)")
+                elif not os.path.exists(x):
+                    errs.append(f"{label}: rustc read {raw}, which does not exist")
+        if good == 0:
+            errs.append(f"no dep-info written by this build for {label} ({os.path.relpath(src, root)}): build first")
+    return sorted(set(errs))
+
+
+def shared_inputs():
     shared = {os.path.join(ROOT, f) for f in DEPINFO_SHARED}
     for g in DEPINFO_SHARED_GLOBS:
         shared.update(os.path.realpath(x) for x in glob.glob(os.path.join(ROOT, g)))
-    checked = skipped = foreign = 0
-    siblings = sibling_worktree_roots()
-    for d in glob.glob(os.path.join(build_dir, "**", "*.d"), recursive=True):
-        rule, deps = parse_depfile(d)
-        if rule is None:
-            continue
-        # Only dep-info written for this build dir by rustc itself: its first rule names
-        # the .d file. (Cargo's own artifact .d files and files copied from another target
-        # dir name something else.)
-        if os.path.realpath(rule) != os.path.realpath(d):
-            skipped += 1
-            continue
-        resolved = [os.path.realpath(x if os.path.isabs(x) else os.path.join(ROOT, x)) for x in deps]
-        # Written by a build of another checkout of this repo sharing the target dir (git
-        # worktrees reuse one CARGO_TARGET_DIR): rustc records the workspace-root shared
-        # files (clippy.toml, ...) of *that* checkout by absolute path. Drop only those
-        # entries; every other file of that dep-info is still checked (relative source
-        # paths resolve to the same crates/ layout here). Only exact shared file names
-        # (DEPINFO_SHARED) at the root of another registered git worktree of this
-        # repository qualify (sibling_worktree_roots), so an out-of-crate include from
-        # anywhere else, even one named Cargo.toml or clippy.toml, is still flagged.
-        keep = [
-            (x, raw)
-            for x, raw in zip(resolved, deps)
-            if not (
-                os.path.isabs(raw)
-                and os.path.basename(x) in DEPINFO_SHARED
-                and os.path.dirname(x) in siblings
-            )
-        ]
-        if len(keep) != len(resolved):
-            foreign += 1
-            resolved = [x for x, _ in keep]
-            deps = [raw for _, raw in keep]
-        root = next((r for r in resolved if r.endswith(".rs")), None)
-        if root not in roots:
-            continue  # not a workspace target (registry crate, other workspace)
-        pdir, label = roots[root]
-        needed[root] += 1
-        checked += 1
-        for x, raw in zip(resolved, deps):
-            if inside(x, pdir) or x in shared:
-                continue
-            fail(f"{label}: rustc read {raw} outside {os.path.relpath(pdir, ROOT)} ({os.path.relpath(d, build_dir)})")
-    for src, n in sorted(needed.items()):
-        if n == 0:
-            fail(f"no dep-info for {roots[src][1]} ({os.path.relpath(src, ROOT)}) in {build_dir}: build first")
+    return shared
+
+
+def check_depinfo():
+    m = metadata(no_deps=True)
+    want = member_dirs()
+    roots = workspace_targets(m, want)
+    tracked = git_tracked(ROOT)
+    depfiles = build_artifact_depfiles(roots)
+    for e in evaluate_depinfo(ROOT, tracked, roots, depfiles, shared_inputs()):
+        fail(e)
     print(
-        f"check-build-inputs depinfo: {checked} dep-info files checked, {skipped} foreign skipped, "
-        f"{foreign} with a sibling worktree's shared files ignored"
+        f"check-build-inputs depinfo: {sum(len(v) for v in depfiles.values())} dep-info files from this build "
+        f"checked for {len(roots)} targets against {len(tracked)} git-tracked files"
     )
 
 
+def selftest():
+    """Every audited bypass must fail; the clean case must pass."""
+    import shutil
+    import tempfile
+
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="bbc-bi-selftest-"))
+    try:
+        repo = os.path.join(tmp, "repo")
+        crate = os.path.join(repo, "crates", "demo")
+        os.makedirs(os.path.join(crate, "src"))
+        for f, body in {
+            "Cargo.toml": "[workspace]\n",
+            "clippy.toml": "",
+            ".gitignore": "target/\n",
+            "crates/demo/Cargo.toml": "[package]\n",
+            "crates/demo/src/lib.rs": "",
+            "crates/demo/src/helper.rs": "",
+        }.items():
+            with open(os.path.join(repo, f), "w") as fh:
+                fh.write(body)
+        git = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)  # noqa: E731
+        git("init", "-q")
+        git("add", "-A")
+        os.makedirs(os.path.join(crate, "target"))  # gitignored, inside the crate
+        for f in ("crates/demo/src/untracked.rs", "crates/demo/target/stale.rs"):
+            with open(os.path.join(repo, f), "w") as fh:
+                fh.write("")
+        sibling = os.path.join(tmp, "sibling-worktree")
+        os.makedirs(sibling)
+        for f in ("Cargo.toml", "clippy.toml"):
+            with open(os.path.join(sibling, f), "w") as fh:
+                fh.write("")
+        elsewhere = os.path.join(tmp, "evil.rs")
+        with open(elsewhere, "w") as fh:
+            fh.write("")
+
+        tracked = git_tracked(repo)
+        src = os.path.join(crate, "src", "lib.rs")
+        roots = {src: (crate, "demo:demo")}
+        shared = {os.path.join(repo, f) for f in DEPINFO_SHARED}
+        out = os.path.join(tmp, "target", "out")
+        os.makedirs(out)
+        base = ["crates/demo/src/lib.rs", "crates/demo/src/helper.rs", "Cargo.toml", "clippy.toml"]
+
+        def dfile(name, deps, rule=None):
+            path = os.path.join(out, name)
+            with open(path, "w") as fh:
+                fh.write(f"{rule or path}: {' '.join(deps)}\n")
+            return path
+
+        def run(deps=None, depfiles=None, rule=None):
+            d = depfiles if depfiles is not None else {src: {dfile("demo-1.d", deps, rule)}}
+            return evaluate_depinfo(repo, tracked, roots, d, shared)
+
+        cases = [
+            ("clean tracked inputs", run(base), False),
+            ("untracked file inside the crate", run(base + ["crates/demo/src/untracked.rs"]), True),
+            ("gitignored file inside the crate", run(base + ["crates/demo/target/stale.rs"]), True),
+            ("missing (deleted) file", run(base + ["crates/demo/src/gone.rs"]), True),
+            ("file outside every crate", run(base + [elsewhere]), True),
+            ("another checkout's Cargo.toml (sibling worktree)", run(base + [os.path.join(sibling, "Cargo.toml")]), True),
+            ("another checkout's clippy.toml replacing ours", run(base[:3] + [os.path.join(sibling, "clippy.toml")]), True),
+            ("no dep-info from this build (stale copy left behind)", run(depfiles={}), True),
+            ("renamed copy of a dep-info file (rule names another file)", run(base, rule=os.path.join(out, "other.d")), True),
+        ]
+        bad = 0
+        for name, errs, expect_fail in cases:
+            ok = bool(errs) == expect_fail
+            bad += not ok
+            print(f"  [{'ok' if ok else 'WRONG'}] {name}: {'rejected' if errs else 'accepted'}")
+        if bad:
+            fail(f"selftest: {bad} case(s) behaved wrongly")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("metadata", "depinfo"):
+    if len(sys.argv) != 2 or sys.argv[1] not in ("metadata", "depinfo", "selftest"):
         print(__doc__)
         return 2
-    {"metadata": check_metadata, "depinfo": check_depinfo}[sys.argv[1]]()
+    {"metadata": check_metadata, "depinfo": check_depinfo, "selftest": selftest}[sys.argv[1]]()
     if failed:
         return 1
     print(f"check-build-inputs {sys.argv[1]}: OK")

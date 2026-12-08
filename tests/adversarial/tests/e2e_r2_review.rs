@@ -212,7 +212,10 @@ async fn proxied_listener_is_fail_closed_even_through_a_hop_by_hop_proxy() {
         (String::new(), "bbc_getWork"),
     ] {
         let (st, body) = blocking(move || raw(p, &hdrs, m)).await;
-        assert!(!served(&body), "E2R-a: proxied listener served {m}: {st} {body}");
+        assert!(
+            !served(&body),
+            "E2R-a: proxied listener served {m}: {st} {body}"
+        );
     }
     let (st, body) = blocking(move || raw(p, "", "bbc_chainInfo")).await;
     assert!(served(&body), "reads still served: {st} {body}");
@@ -229,11 +232,7 @@ async fn proxied_callers_have_their_own_rate_buckets() {
         per_sec: 1,
         ..RateConfig::default()
     };
-    let a = listener(ServerConfig {
-        rate,
-        ..peer_cfg()
-    })
-    .await;
+    let a = listener(ServerConfig { rate, ..peer_cfg() }).await;
     let mut limited = 0;
     for _ in 0..12 {
         let (st, _) =
@@ -258,7 +257,11 @@ async fn proxied_callers_have_their_own_rate_buckets() {
     let mut limited = 0;
     for _ in 0..12 {
         let (st, _) = blocking(move || {
-            raw(p, "X-Forwarded-For: 203.0.113.5, 198.51.100.7\r\n", "bbc_chainInfo")
+            raw(
+                p,
+                "X-Forwarded-For: 203.0.113.5, 198.51.100.7\r\n",
+                "bbc_chainInfo",
+            )
         })
         .await;
         if st.contains(" 429") {
@@ -507,7 +510,10 @@ mod node {
         // E2R-e (fixed): oldest first, so the whole chain (deploy + burns) comes back, up
         // to the per-sender pending gas cap (the deploy's 5M gas counts against it).
         let fits = 1 + usize::try_from((cap - 5_000_000) / G).unwrap();
-        assert_eq!(pending, fits, "deploy + burns re-admitted up to the gas cap");
+        assert_eq!(
+            pending, fits,
+            "deploy + burns re-admitted up to the gas cap"
+        );
         assert!(hold < 1.0, "longest chain-lock hold {hold:.3} s");
         eprintln!(
             "F1 r3 reorg: disconnected {xh} blocks ({k} burns + deploy) in {reorg:.2} s; {holds} later chunks; longest hold {hold:.3} s; {pending} pending after"
@@ -624,7 +630,10 @@ mod node {
             "F1 r3 worst reorg: 1 disconnected block ({K} × {g} gas, one sender): reorg hold {dt:.2} s re-admitted {at_reorg}; later chunks ≤ {worst:.3} s each; {pending} pending after (unbudgeted it was ≈ {:.1} block gas limits in one hold)",
             (K * (K + 1) / 2 * g) as f64 / bgl as f64
         );
-        assert!(dt < 1.0 && worst < 1.0, "holds bounded: {dt:.3} / {worst:.3}");
+        assert!(
+            dt < 1.0 && worst < 1.0,
+            "holds bounded: {dt:.3} / {worst:.3}"
+        );
         assert_eq!(
             pending,
             usize::try_from(K).unwrap(),

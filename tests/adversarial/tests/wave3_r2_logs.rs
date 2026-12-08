@@ -179,7 +179,10 @@ async fn get_logs_budget_cursor_has_no_gaps_or_duplicates() {
     let (reference, calls) = follow(&full, 256, 2);
     assert_eq!(calls, 1);
     assert_eq!(reference.len(), total, "{reference:?}");
-    assert!(!reference.iter().any(|r| r.3.contains("null")), "{reference:?}");
+    assert!(
+        !reference.iter().any(|r| r.3.contains("null")),
+        "{reference:?}"
+    );
     let mut sorted = reference.clone();
     sorted.sort();
     sorted.dedup();

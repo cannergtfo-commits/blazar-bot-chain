@@ -152,7 +152,10 @@ mod rate {
         let limited = codes.iter().filter(|c| **c == 429).count();
         let rejected = codes.iter().filter(|c| **c == 400 || **c == 415).count();
         assert_eq!(rejected + limited, 8, "{codes:?}");
-        assert!(limited >= 2, "expected the burst-5 bucket to start 429-ing: {codes:?}");
+        assert!(
+            limited >= 2,
+            "expected the burst-5 bucket to start 429-ing: {codes:?}"
+        );
         assert!(rejected >= 5 && rejected <= 6, "{codes:?}");
 
         // Each listed error path returns 400 or 415 when the bucket is not empty.

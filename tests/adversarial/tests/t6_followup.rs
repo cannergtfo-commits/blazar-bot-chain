@@ -517,6 +517,18 @@ fn ci_depinfo_and_metadata_checks_follow_cargo_and_rustc() {
             "{tag}: {}",
             String::from_utf8_lossy(&o.stderr)
         );
+        // The depinfo policy compares rustc's inputs with `git ls-files` (PB-03): the scratch
+        // workspace is a git checkout with everything tracked, so only the out-of-crate
+        // reads are what the check can flag here.
+        write(&d.join(".gitignore"), "target/\n");
+        for g in [&["init", "-q"][..], &["add", "-A"][..]] {
+            let o = Command::new("git")
+                .args(g)
+                .current_dir(&d)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{tag}: git {g:?}");
+        }
         let check = |what: &str| {
             let mut c = Command::new("python3");
             c.arg(d.join("scripts/check-build-inputs.py")).arg(what);

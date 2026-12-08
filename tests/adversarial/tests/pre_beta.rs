@@ -39,5 +39,8 @@ fn njs_client_key_self_test_passes() {
         String::from_utf8_lossy(&out.stderr)
     );
     let src = std::fs::read_to_string(root().join("scripts/bbc-proxy-client-key.njs")).unwrap();
-    assert!(src.contains("valid_ipv4(s) ? s : FALLBACK_KEY"), "E6-b IPv4 check missing");
+    assert!(
+        src.contains("valid_ipv4(s) ? s : FALLBACK_KEY"),
+        "E6-b IPv4 check missing"
+    );
 }

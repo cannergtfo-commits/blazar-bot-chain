@@ -54,11 +54,20 @@ fn nat64_and_compat_non_global_ipv4_stay_ipv6() {
         let mut n = NetState::new(&NodeConfig::default(), 1);
         n.cool_down(ip(s), id(1), now);
         assert!(n.ip_cooling(&ip(s), now), "{s}: keyed as IPv6, is cooled");
-        assert!(!n.ip_cooling(&ip("127.0.0.1"), now), "{s} must not cool loopback");
+        assert!(
+            !n.ip_cooling(&ip("127.0.0.1"), now),
+            "{s} must not cool loopback"
+        );
     }
-    assert!(matches!(canonical_ip(ip("64:ff9b::10.1.2.3")), IpAddr::V6(_)));
+    assert!(matches!(
+        canonical_ip(ip("64:ff9b::10.1.2.3")),
+        IpAddr::V6(_)
+    ));
     assert!(matches!(canonical_ip(ip("::192.168.0.1")), IpAddr::V6(_)));
-    assert_eq!(canonical_ip(ip("64:ff9b::198.51.100.7")), ip("198.51.100.7"));
+    assert_eq!(
+        canonical_ip(ip("64:ff9b::198.51.100.7")),
+        ip("198.51.100.7")
+    );
     assert!(canonical_ip(ip("::ffff:127.0.0.1")).is_loopback());
 }
 

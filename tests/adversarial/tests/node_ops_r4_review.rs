@@ -247,7 +247,10 @@ fn ipv6_bans_and_cooldowns_share_the_64_key() {
         n.bans.ip_banned(&ip("2001:db8:1:2::2"), now),
         "R4N-c fixed: the ban covers the /64"
     );
-    assert!(!n.bans.ip_banned(&ip("2001:db8:1:3::1"), now), "another /64 is free");
+    assert!(
+        !n.bans.ip_banned(&ip("2001:db8:1:3::1"), now),
+        "another /64 is free"
+    );
     n.cool_down(ip("2001:db8:1:2::1"), id(1), now);
     assert!(n.ip_cooling(&ip("2001:db8:1:2::2"), now));
     assert!(!n.ip_cooling(&ip("2001:db8:1:3::1"), now));

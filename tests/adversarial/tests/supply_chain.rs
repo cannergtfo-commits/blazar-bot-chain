@@ -72,7 +72,8 @@ fn dual_verify_second_verifier_is_in_the_shipped_graph() {
     for t in SHIPPED_TARGETS {
         let tree = tree(t);
         assert!(
-            tree.lines().any(|l| l.starts_with("libcrux-ml-dsa v0.0.12")),
+            tree.lines()
+                .any(|l| l.starts_with("libcrux-ml-dsa v0.0.12")),
             "libcrux-ml-dsa (dual-verify) missing from the graph for {t}"
         );
     }
@@ -98,7 +99,13 @@ fn deny_toml_targets_match_this_list() {
 #[test]
 fn shipped_packages_never_enable_deterministic_signing() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    for pkg in ["bbc-node", "bbc-miner", "bbc-miner-ui", "bbc-sdk", "bbc-mcp"] {
+    for pkg in [
+        "bbc-node",
+        "bbc-miner",
+        "bbc-miner-ui",
+        "bbc-sdk",
+        "bbc-mcp",
+    ] {
         let out = Command::new(env!("CARGO"))
             .args([
                 "tree",

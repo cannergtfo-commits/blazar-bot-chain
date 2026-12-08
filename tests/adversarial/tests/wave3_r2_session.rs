@@ -482,12 +482,7 @@ fn session_token_mint_needs_and_counts_against_token_cap() {
     let me = f.a.addr;
     let e = ex_rej(&mut f, 2, &mint(&me, u128::MAX - 1));
     assert_eq!(e, TxError::Session(SessionError::OutOfScope));
-    let mut f = fx(
-        500,
-        50,
-        u128::MAX,
-        &[mint_scope, scope_token_cap(&id, 100)],
-    );
+    let mut f = fx(500, 50, u128::MAX, &[mint_scope, scope_token_cap(&id, 100)]);
     direct(&mut f, 1, create());
     let e = ex_rej(&mut f, 2, &mint(&me, 101));
     assert_eq!(e, TxError::Session(SessionError::CapExceeded));

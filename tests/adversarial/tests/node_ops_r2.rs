@@ -127,7 +127,10 @@ async fn bandwidth_bound_honest_sync_peer_completes() {
     };
     eprintln!("overrun_disconnects={od} bans={bans} synced_to={h}/{n}");
     assert_eq!((bans, od), (0, 0), "no ban, no overrun disconnect");
-    assert!(synced, "honest sync peer was throttled or dropped (synced {h}/{n})");
+    assert!(
+        synced,
+        "honest sync peer was throttled or dropped (synced {h}/{n})"
+    );
     a.shutdown();
     b.shutdown();
 }
@@ -180,7 +183,10 @@ async fn invalid_pow_header_still_bans() {
     let (mut est, _keep) = raw_peer(&a, addr, 0x62).await;
     let _ = est.send.send(&Message::Headers(vec![h])).await;
     let x = a.clone();
-    assert!(wait_for(10, || x.net.lock().unwrap().bans_issued == 1).await, "no ban");
+    assert!(
+        wait_for(10, || x.net.lock().unwrap().bans_issued == 1).await,
+        "no ban"
+    );
     a.shutdown();
 }
 
@@ -198,8 +204,8 @@ async fn just_under_budget_peer_is_tolerated_not_scored() {
     let t0 = Instant::now();
     let mut i = 0u64;
     while t0.elapsed() < Duration::from_secs(14) {
-        let _ = tokio::time::timeout(Duration::from_millis(50), est.send.send(&Message::Ping(i)))
-            .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(50), est.send.send(&Message::Ping(i))).await;
         i += 1;
         tokio::time::sleep(Duration::from_millis(62)).await;
     }
@@ -285,7 +291,10 @@ async fn older_reorg_bases_are_verified_and_bounded() {
     let rep = b.recovery().unwrap().0.clone();
     assert_eq!(rep.snapshot, Some(64));
     assert_eq!(rep.extra_reorg_bases, 1, "{rep:?}");
-    assert!(rep.rejected_snapshots.iter().any(|(h, _)| *h == 48), "{rep:?}");
+    assert!(
+        rep.rejected_snapshots.iter().any(|(h, _)| *h == 48),
+        "{rep:?}"
+    );
     let count = b.chain.lock().unwrap().snapshot_count();
     assert!(count <= 3, "bases bounded by kept: {count}");
     b.shutdown();
@@ -351,10 +360,12 @@ fn logger_escapes_invisibles_by_category() {
     let v = "a\u{034F}b\u{FE0F}c\u{115F}d\u{3164}e\u{FFA0}f\u{0600}g\u{180B}h";
     tracing::subscriber::with_default(lg, || tracing::info!(target: "t", v, "m"));
     let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    let raw = ['\u{034F}', '\u{FE0F}', '\u{115F}', '\u{3164}', '\u{FFA0}', '\u{0600}', '\u{180B}']
-        .iter()
-        .filter(|c| out.contains(**c))
-        .count();
+    let raw = [
+        '\u{034F}', '\u{FE0F}', '\u{115F}', '\u{3164}', '\u{FFA0}', '\u{0600}', '\u{180B}',
+    ]
+    .iter()
+    .filter(|c| out.contains(**c))
+    .count();
     assert_eq!(raw, 0, "invisible characters escaped by category (R4)");
     // The fixed set is escaped.
     assert!(!out.contains('\u{202E}'));
@@ -418,7 +429,16 @@ async fn requested_block_credit_is_single_use() {
     }
     assert_eq!(a.tip().0, 3, "synced from the raw peer");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let score = || x.net.lock().unwrap().peers.values().map(|p| p.score).max().unwrap_or(999);
+    let score = || {
+        x.net
+            .lock()
+            .unwrap()
+            .peers
+            .values()
+            .map(|p| p.score)
+            .max()
+            .unwrap_or(999)
+    };
     assert!(
         wait_for(5, || score() >= 10).await,
         "the second copy of a requested block is Unrequested (R3), score {}",
