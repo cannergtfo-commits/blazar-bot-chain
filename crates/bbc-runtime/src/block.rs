@@ -452,14 +452,15 @@ fn apply_block_inner<S: StateWrite>(
     // (4) pay outputs, move the release out of the pool, unclaimed tips to the vault.
     for (a, v) in coinbase {
         credit(j, *a, *v)?;
-        // Locked until block `height + coinbase_maturity` (SPEC §4.6).
-        if params.coinbase_maturity > 0 {
-            let unlock = env
-                .height
-                .checked_add(params.coinbase_maturity)
-                .ok_or(BlockError::Overflow)?;
-            crate::maturity::record(j, a, unlock, *v);
-        }
+    }
+    // Locked until block `height + coinbase_maturity` (SPEC §4.6). Recorded once per
+    // block, linear in the number of outputs (HoS F5).
+    if params.coinbase_maturity > 0 {
+        let unlock = env
+            .height
+            .checked_add(params.coinbase_maturity)
+            .ok_or(BlockError::Overflow)?;
+        crate::maturity::record_block(j, coinbase, unlock);
     }
     let pool_addr = miner_pool_address();
     let mut pool_acct = j.account(&pool_addr);
@@ -478,6 +479,10 @@ fn apply_block_inner<S: StateWrite>(
     credit(j, vault_address(), tips_unclaimed)?;
     check_pool(j, &child)?;
     save_pool(j, &child);
+    // The vault runs before the parent record moves to this block, so any helper that
+    // derives the executing height from the parent (`maturity::current_height`) still
+    // sees `env.height` here (HoS F4). The parent record is written last.
+    vault::on_block(j, settlement.vault_inflow, env.height)?;
     save_parent(
         j,
         &ParentRecord {
@@ -487,7 +492,6 @@ fn apply_block_inner<S: StateWrite>(
             timestamp: env.timestamp,
         },
     );
-    vault::on_block(j, settlement.vault_inflow, env.height)?;
 
     let leaves: Vec<Hash32> = receipts.iter().map(receipt_leaf).collect();
     Ok(BlockOutcome {
