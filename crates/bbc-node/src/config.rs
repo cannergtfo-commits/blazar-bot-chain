@@ -509,8 +509,21 @@ fn redact_hex(m: &str) -> String {
 impl NodeConfig {
     /// Parse and validate TOML.
     pub fn from_toml(s: &str) -> Result<NodeConfig, ConfigError> {
+        Self::from_toml_for(s, None)
+    }
+
+    /// [`Self::from_toml`] with the command line's `--network` applied BEFORE the
+    /// per-network defaults are resolved: an absent `limits.max_reorg_depth` becomes the
+    /// final network's default (testnet/mainnet 100), an explicit value is never changed.
+    pub fn from_toml_for(
+        s: &str,
+        network_override: Option<&str>,
+    ) -> Result<NodeConfig, ConfigError> {
         let mut c: NodeConfig =
             toml::from_str(s).map_err(|e| ConfigError::Parse(parse_error(s, &e)))?;
+        if let Some(n) = network_override {
+            c.network = n.to_string();
+        }
         // Per-network default for the reorg guard when the key is absent (the struct
         // default is the regtest value). Parsing succeeded above, so this re-parse does too.
         let set = toml::from_str::<toml::Table>(s)
@@ -778,6 +791,16 @@ mod tests {
         assert_eq!(t.limits.max_reorg_depth, 300);
         let r = NodeConfig::from_toml("[limits]\nmax_reorg_depth = 4\n").unwrap();
         assert_eq!(r.limits.max_reorg_depth, 4);
+        // `--network` is applied before the default is resolved; explicit values stay.
+        let o = NodeConfig::from_toml_for("", Some("testnet")).unwrap();
+        assert_eq!(o.limits.max_reorg_depth, DEFAULT_MAX_REORG_DEPTH);
+        let o = NodeConfig::from_toml_for("network = \"regtest\"\n", Some("testnet")).unwrap();
+        assert_eq!(o.limits.max_reorg_depth, DEFAULT_MAX_REORG_DEPTH);
+        let o =
+            NodeConfig::from_toml_for("[limits]\nmax_reorg_depth = 30\n", Some("testnet")).unwrap();
+        assert_eq!(o.limits.max_reorg_depth, 30);
+        let o = NodeConfig::from_toml_for("network = \"testnet\"\n", Some("regtest")).unwrap();
+        assert_eq!(o.limits.max_reorg_depth, REGTEST_MAX_REORG_DEPTH);
         // The header bound never undercuts the guard.
         let big = NodeConfig::from_toml("[limits]\nmax_reorg_depth = 5000\n").unwrap();
         assert_eq!(big.limits.header_depth(), 5_000);

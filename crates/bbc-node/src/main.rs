@@ -60,27 +60,15 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut cfg = match config {
-        Some(p) => {
-            let s = std::fs::read_to_string(&p)
-                .unwrap_or_else(|e| fail(&format!("cannot read config {p}: {e}")));
-            NodeConfig::from_toml(&s).unwrap_or_else(|e| fail(&e.to_string()))
-        }
-        None => NodeConfig::default(),
+    // `--network` is applied while the config is parsed, so the per-network defaults
+    // (max_reorg_depth) are resolved for the final network; explicit values are kept.
+    let body = match config {
+        Some(p) => std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| fail(&format!("cannot read config {p}: {e}"))),
+        None => String::new(),
     };
-    if let Some(n) = network {
-        cfg.network = n;
-        if cfg.network != "regtest" {
-            // The default max_reorg_depth depends on the network (config.rs).
-            cfg.limits.max_reorg_depth = cfg
-                .limits
-                .max_reorg_depth
-                .max(bbc_node::config::default_max_reorg_depth(&cfg.network));
-        }
-    }
-    if let Err(e) = cfg.validate() {
-        fail(&e.to_string());
-    }
+    let cfg = NodeConfig::from_toml_for(&body, network.as_deref())
+        .unwrap_or_else(|e| fail(&e.to_string()));
     if only_genesis {
         print_genesis(cfg);
         return;

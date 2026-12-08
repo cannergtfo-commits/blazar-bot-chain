@@ -48,11 +48,11 @@ fn healthy_rotation_is_bounded() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// LP-03: if the oldest rotated name cannot be removed (here `n.log.2` is a non-empty
+/// LP-03 (fixed): if the oldest rotated name cannot be removed (here `n.log.2` is a non-empty
 /// directory; on Windows an antivirus or viewer handle does the same), every rotation
 /// fails and the live file grows without bound (the retry only waits max/8 bytes).
 #[test]
-fn finding_lp03_permanent_rotation_failure_is_unbounded() {
+fn finding_lp03_permanent_rotation_failure_stays_bounded() {
     let d = tmp("stuck");
     let p = d.join("n.log");
     let (max, keep) = (1000u64, 2u32);
@@ -70,17 +70,18 @@ fn finding_lp03_permanent_rotation_failure_is_unbounded() {
         "stuck rotation: wrote {written} B, live file {live} B (max {max}), rotations {}",
         f.rotations()
     );
-    // Current behaviour: never rotated, file holds everything. Fixed behaviour: live <= ~2*max.
+    // Fixed (LP-03): never rotated (the shift keeps failing), but the live file is
+    // truncated at 2*max so it stays bounded.
     assert_eq!(f.rotations(), 0);
-    assert!(live > 100 * max);
+    assert!(live <= 2 * max + max / 8 + 100, "live file {live} B");
+    assert!(total(&d) < 4 * max + 1000, "dir total {}", total(&d));
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// LP-04: the log file and its rotations are created with the process umask default
-/// (no 0600), and the parent directories with the default mode.
+/// LP-04 (fixed): the log file and its rotations are created 0600, new directories 0700.
 #[cfg(target_os = "linux")]
 #[test]
-fn finding_lp04_log_files_use_default_mode() {
+fn finding_lp04_log_files_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let umask = std::fs::read_to_string("/proc/self/status")
         .unwrap()
@@ -105,9 +106,10 @@ fn finding_lp04_log_files_use_default_mode() {
         .mode()
         & 0o777;
     println!("umask {umask:03o}: live {live:03o}, rotated {old:03o}, dir {dir:03o}");
-    assert_eq!(live, 0o666 & !umask);
-    assert_eq!(old, 0o666 & !umask);
-    assert_eq!(dir, 0o777 & !umask);
+    // Fixed (LP-04): owner-only, whatever the umask.
+    assert_eq!(live, 0o600 & !umask);
+    assert_eq!(old, 0o600 & !umask);
+    assert_eq!(dir, 0o700 & !umask);
     std::fs::remove_dir_all(&d).unwrap();
 }
 

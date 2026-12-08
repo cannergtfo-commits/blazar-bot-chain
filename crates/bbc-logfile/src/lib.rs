@@ -12,6 +12,10 @@
 //!   another `max_bytes / 8` bytes instead of losing lines.
 //! * Write one whole line per `write` call (`write_all(line)`), not `writeln!`: a
 //!   formatted write may arrive in pieces, and rotation happens between calls.
+//! * If rotation keeps failing, the live file is truncated once it reaches
+//!   `2 * max_bytes`, so disk use stays bounded (the lines in it are lost).
+//! * Unix: files are created `0600` and missing directories `0700` (logs hold peer
+//!   addresses and the payout address).
 //! * A single line longer than `max_bytes` is still written whole (into a fresh file).
 //! * `keep = 0`: the file is truncated instead of shifted.
 
@@ -47,8 +51,32 @@ fn rotated(path: &Path, n: u32) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// `OpenOptions` for a log file: create, owner-only (`0600`) on Unix.
+fn options() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    o.create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
 fn open_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+    options().append(true).open(path)
+}
+
+/// Create the missing parent directories, owner-only (`0700`) on Unix.
+fn create_dirs(dir: &Path) -> io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
 }
 
 impl RotatingFile {
@@ -69,7 +97,7 @@ impl RotatingFile {
     pub fn open_unchecked(path: impl Into<PathBuf>, max_bytes: u64, keep: u32) -> io::Result<Self> {
         let path = path.into();
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+            create_dirs(dir)?;
         }
         let file = open_append(&path)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -107,15 +135,7 @@ impl RotatingFile {
         let shifted = self.shift();
         // Whatever happened, keep a writable file.
         let reopen = if shifted.is_ok() {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)
-                .and_then(|f| {
-                    drop(f);
-                    open_append(&self.path)
-                })
+            self.truncate_live()
         } else {
             open_append(&self.path)
         };
@@ -123,6 +143,12 @@ impl RotatingFile {
         self.size = f.metadata().map(|m| m.len()).unwrap_or(0);
         self.file = Some(f);
         shifted
+    }
+
+    /// Empty the live file and reopen it for appending.
+    fn truncate_live(&self) -> io::Result<File> {
+        drop(options().write(true).truncate(true).open(&self.path)?);
+        open_append(&self.path)
     }
 
     fn shift(&self) -> io::Result<()> {
@@ -158,6 +184,16 @@ impl RotatingFile {
             }
             Err(_) => {
                 self.retry_at = self.size.saturating_add((self.max_bytes / 8).max(1));
+                // Rotation is stuck (a locked or unremovable rotated file): never let the
+                // live file grow past twice its limit; start it over instead.
+                if self.size >= self.max_bytes.saturating_mul(2) {
+                    self.file = None;
+                    if let Ok(f) = self.truncate_live() {
+                        self.file = Some(f);
+                        self.size = 0;
+                        self.retry_at = 0;
+                    }
+                }
             }
         }
     }

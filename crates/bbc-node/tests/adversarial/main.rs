@@ -98,11 +98,9 @@ fn finding_lp01_network_override_depth() {
     println!(
         "override of regtest config: {a} (want 100); explicit 30 + override: {b}; explicit 30, no override: {c}"
     );
-    assert_eq!(
-        a, 1000,
-        "LP-01 fixed? override should give the network default 100"
-    );
-    assert_eq!(b, 100);
+    // Fixed (LP-01): the override gives the network's default; explicit values stay.
+    assert_eq!(a, 100);
+    assert_eq!(b, 30);
     assert_eq!(c, 30);
     let _ = std::fs::remove_dir_all(&d);
 }
