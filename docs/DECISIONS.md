@@ -364,6 +364,9 @@ overturn any of these before launch.
   marker names another chain is refused with a "regenesis: move the old data dir aside"
   message, never overwritten. A pre-marker dir is adopted only if its stored blocks
   connect to this genesis; otherwise it is refused too.
+  PB2-03: the marker carries `rules=N` (`CHAIN_RULES`). Mainnet refuses unmarked dirs with
+  blocks and older-rules dirs; testnet/regtest replays them from genesis instead of
+  trusting stored snapshots. A newer `rules` value is refused on every network.
 * **Anchors on a fresh network:** `bbc_getReorgAlerts.anchor` reports the block
   `recommended_confirmations` deep with its chain work. Operators pin it as `checkpoint`
   + `min_chain_work` (config) or in `RELEASE_CHECKPOINTS` / `RELEASE_MIN_CHAIN_WORK`

@@ -90,3 +90,79 @@ async fn link_check_uses_header_log_and_never_writes() {
     drop(n);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// PB2-03: the marker records the consensus-rules version. A dir of this chain from older
+/// rules (the unversioned v1 marker, or a lower `rules=`) is adopted on testnet/regtest only
+/// by replaying every block from genesis (its snapshots are deleted, never trusted), and the
+/// marker is rewritten; a newer rules version is refused; mainnet refuses both kinds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_rules_dir_is_replayed_from_genesis_not_trusted() {
+    use bbc_node::node::{CHAIN_RULES, ChainMark, adoption_replays, check_chain_file};
+    let d = dir("rules");
+    let mut c = cfg(162);
+    c.data_dir = Some(d.clone());
+    c.limits.state_snapshot_interval = 16;
+    let n = Node::new(c.clone()).unwrap();
+    mine(&n, 20, 1).await;
+    let g = n.chain.lock().unwrap().genesis_id();
+    drop(n);
+    let body = std::fs::read_to_string(d.join(CHAIN_FILE)).unwrap();
+    assert!(body.ends_with(&format!("rules={CHAIN_RULES}\n")), "{body}");
+    assert_eq!(
+        check_chain_file(&d, "regtest", &g).unwrap(),
+        ChainMark::Current
+    );
+    // Same chain, current rules: the snapshot is trusted (no full replay).
+    let n = Node::new(c.clone()).unwrap();
+    let r = n.recovery().unwrap().0.clone();
+    assert!(r.snapshot.is_some() && r.replayed < 20, "{r:?}");
+    drop(n);
+    // The unversioned (pre-PB2-03) marker = rules 1: full replay, marker upgraded.
+    let legacy = body.replace(&format!("rules={CHAIN_RULES}\n"), "");
+    std::fs::write(d.join(CHAIN_FILE), &legacy).unwrap();
+    assert_eq!(
+        check_chain_file(&d, "regtest", &g).unwrap(),
+        ChainMark::OlderRules(1)
+    );
+    let n = Node::new(c.clone()).unwrap();
+    let r = n.recovery().unwrap().0.clone();
+    assert_eq!((r.snapshot, r.replayed, n.tip().0), (None, 20, 20), "{r:?}");
+    drop(n);
+    assert_eq!(std::fs::read_to_string(d.join(CHAIN_FILE)).unwrap(), body);
+    // A newer rules version is refused, not downgraded.
+    let newer = body.replace(
+        &format!("rules={CHAIN_RULES}\n"),
+        &format!("rules={}\n", CHAIN_RULES + 1),
+    );
+    std::fs::write(d.join(CHAIN_FILE), &newer).unwrap();
+    let e = Node::new(c.clone()).err().expect("refuse").to_string();
+    assert!(e.contains("newer release"), "{e}");
+    assert_eq!(std::fs::read_to_string(d.join(CHAIN_FILE)).unwrap(), newer);
+    // Garbage after the prefix is "another chain".
+    std::fs::write(d.join(CHAIN_FILE), legacy.clone() + "rules=x\n").unwrap();
+    assert!(Node::new(c).is_err());
+    // Policy table (mainnet cannot be configured in this release, so tested directly).
+    assert_eq!(
+        adoption_replays("mainnet", ChainMark::Current, true),
+        Ok(false)
+    );
+    assert_eq!(
+        adoption_replays("mainnet", ChainMark::Missing, false),
+        Ok(false)
+    );
+    assert!(adoption_replays("mainnet", ChainMark::Missing, true).is_err());
+    assert!(adoption_replays("mainnet", ChainMark::OlderRules(1), true).is_err());
+    assert_eq!(
+        adoption_replays("testnet", ChainMark::OlderRules(1), true),
+        Ok(true)
+    );
+    assert_eq!(
+        adoption_replays("testnet", ChainMark::Missing, true),
+        Ok(true)
+    );
+    assert_eq!(
+        adoption_replays("regtest", ChainMark::Missing, false),
+        Ok(false)
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}

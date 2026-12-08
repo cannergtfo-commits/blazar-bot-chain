@@ -1286,6 +1286,19 @@ impl ChainManager {
         }
     }
 
+    /// PB2-03: delete every stored state snapshot, so the next [`Self::recover`] replays all
+    /// blocks from genesis (used when adopting a dir written under older consensus rules).
+    /// Returns how many were removed.
+    pub fn forget_snapshots(&mut self) -> usize {
+        let mut n = 0usize;
+        for (h, id) in self.store.snapshots() {
+            if self.store.remove_snapshot(h, &id).is_ok() {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
     /// PB2-01: forget header `id` (and its subtree) because no peer served its body after
     /// repeated stall timeouts. Not provable misbehaviour, so the ids are NOT marked
     /// invalid: a peer may announce them again later (and then has to serve them). Never

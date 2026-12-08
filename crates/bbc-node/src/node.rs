@@ -212,23 +212,47 @@ pub fn release_min_chain_work(network: &str) -> Option<&'static str> {
 /// reject. Not secret; written atomically.
 pub const CHAIN_FILE: &str = "CHAIN";
 
-fn chain_file_body(network: &str, genesis: &Hash32) -> String {
+/// Consensus-rules version recorded in [`CHAIN_FILE`] (HoS PB2-03). Bump it with every
+/// consensus rule change, so a data dir written under older rules is never adopted with its
+/// old-rule snapshot state. 1 = the unversioned marker (up to 9b2b5a0, before PB-09);
+/// 2 = PB-09 (channel SUBMIT_STATE deadline) and later.
+pub const CHAIN_RULES: u32 = 2;
+
+fn chain_file_prefix(network: &str, genesis: &Hash32) -> String {
     format!(
         "BBC chain v1\nnetwork={network}\ngenesis={}\n",
         genesis.to_hex()
     )
 }
 
-/// Refuse a data dir whose [`CHAIN_FILE`] names another chain. `Ok(true)` when the file
-/// exists and matches, `Ok(false)` when there is none yet (fresh or pre-F6 dir).
+fn chain_file_body(network: &str, genesis: &Hash32) -> String {
+    format!(
+        "{}rules={CHAIN_RULES}\n",
+        chain_file_prefix(network, genesis)
+    )
+}
+
+/// What a data dir's [`CHAIN_FILE`] says about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainMark {
+    /// This chain, current rules.
+    Current,
+    /// No marker (fresh or pre-F6 dir).
+    Missing,
+    /// This chain (network + genesis), but written under older consensus rules.
+    OlderRules(u32),
+}
+
+/// Refuse a data dir whose [`CHAIN_FILE`] names another chain (or rules newer than this
+/// release); otherwise say whether it is current, missing or from older rules.
 pub fn check_chain_file(
     dir: &std::path::Path,
     network: &str,
     genesis: &Hash32,
-) -> Result<bool, NodeError> {
+) -> Result<ChainMark, NodeError> {
     let path = dir.join(CHAIN_FILE);
     let Ok(meta) = std::fs::metadata(&path) else {
-        return Ok(false);
+        return Ok(ChainMark::Missing);
     };
     if meta.len() > 4_096 {
         return Err(NodeError::Config(format!(
@@ -239,13 +263,56 @@ pub fn check_chain_file(
     let got = std::fs::read_to_string(&path)
         .map_err(|e| NodeError::Config(format!("cannot read {}: {e}", path.display())))?;
     if got == chain_file_body(network, genesis) {
-        return Ok(true);
+        return Ok(ChainMark::Current);
+    }
+    let prefix = chain_file_prefix(network, genesis);
+    if let Some(rest) = got.strip_prefix(&prefix) {
+        let rules = if rest.is_empty() {
+            Some(1)
+        } else {
+            rest.strip_prefix("rules=")
+                .and_then(|r| r.strip_suffix('\n'))
+                .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|r| r.parse::<u32>().ok())
+        };
+        match rules {
+            Some(r) if r < CHAIN_RULES => return Ok(ChainMark::OlderRules(r)),
+            Some(r) if r > CHAIN_RULES => {
+                return Err(NodeError::Config(format!(
+                    "data dir {} was written by a newer release (consensus rules {r}, this release has {CHAIN_RULES}); use that release or start with an empty data dir",
+                    dir.display()
+                )));
+            }
+            _ => {}
+        }
     }
     Err(NodeError::Config(format!(
         "data dir {} belongs to another chain (its {CHAIN_FILE} file does not match {network} genesis {}); the chain was probably reset (regenesis). Move the old data dir aside and start with an empty one",
         dir.display(),
         genesis.to_hex()
     )))
+}
+
+/// PB2-03 adoption policy for a data dir that is not [`ChainMark::Current`]: `Ok(true)`
+/// means "adopt, but replay every block from genesis" (testnet/regtest), `Ok(false)` means
+/// nothing to adopt (current marker, or an empty/fresh dir), `Err(why)` means refuse
+/// (mainnet never adopts an unmarked dir with blocks or a dir from older rules).
+pub fn adoption_replays(
+    network: &str,
+    mark: ChainMark,
+    holds_blocks: bool,
+) -> Result<bool, String> {
+    let old = match mark {
+        ChainMark::Current => return Ok(false),
+        ChainMark::Missing if !holds_blocks => return Ok(false),
+        ChainMark::Missing => format!("no {CHAIN_FILE} marker"),
+        ChainMark::OlderRules(r) => format!("consensus rules {r}, this release has {CHAIN_RULES}"),
+    };
+    if network == "mainnet" {
+        Err(old)
+    } else {
+        Ok(true)
+    }
 }
 
 fn write_chain_file(
@@ -366,15 +433,17 @@ impl Node {
             }
             // F6: never replay another chain's blocks (pre-regenesis data dirs).
             let genesis = c.genesis_id();
-            let marked = match &node.cfg.data_dir {
+            let mark = match &node.cfg.data_dir {
                 Some(dir) => check_chain_file(dir, &node.cfg.network, &genesis)?,
-                None => true,
+                None => ChainMark::Current,
             };
+            let marked = mark == ChainMark::Current;
+            let holds_blocks = c.store().tip().is_some_and(|t| t != genesis);
             // PB-01: decide whether an unmarked (pre-F6) dir is ours BEFORE recovery, which
             // rewrites the stored tip and compacts the header log. A refused dir must stay
             // byte-for-byte as it was, so the operator can keep it as the rollback copy.
             if let (false, Some(dir)) = (marked, &node.cfg.data_dir)
-                && c.store().tip().is_some_and(|t| t != genesis)
+                && holds_blocks
                 && !c.stored_chain_links_to_genesis()
             {
                 return Err(NodeError::Config(format!(
@@ -384,12 +453,34 @@ impl Node {
                     genesis.to_hex()
                 )));
             }
+            // PB2-03: never adopt another rule set's state on mainnet; on testnet/regtest
+            // adopt it only by replaying every block from genesis under the current rules
+            // (the stored snapshots were computed under the old rules, so they go).
+            if let Some(dir) = &node.cfg.data_dir
+                && adoption_replays(&node.cfg.network, mark, holds_blocks)
+                    .map_err(|why| {
+                        NodeError::Config(format!(
+                            "data dir {} was written by an older release ({why}); mainnet never adopts it. Move it aside and start with an empty data dir",
+                            dir.display()
+                        ))
+                    })?
+            {
+                let n = c.forget_snapshots();
+                tracing::warn!(
+                    target: "bbc_node::node",
+                    ?mark,
+                    rules = CHAIN_RULES,
+                    snapshots_removed = n,
+                    "data dir from an older release: replaying every block from genesis under the current rules"
+                );
+            }
             let t = std::time::Instant::now();
             let rep = c.recover(&node.gate, unix_now());
             let took = t.elapsed();
             crate::logging::recovery(&rep, took);
             if let (false, Some(dir)) = (marked, &node.cfg.data_dir) {
-                // A pre-F6 dir that linked to our genesis (checked above): adopt it.
+                // A pre-F6 dir that linked to our genesis (checked above), or this chain
+                // under older rules (replayed above): adopt it under the current rules.
                 write_chain_file(dir, &node.cfg.network, &genesis)?;
             }
             let _ = node.recovery.set((rep, took));

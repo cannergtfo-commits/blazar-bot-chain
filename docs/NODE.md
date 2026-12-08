@@ -19,6 +19,11 @@ dir (`BBC chain v1`, network, genesis id) and refuses a dir whose `CHAIN` names 
 chain, or a dir without one whose blocks do not connect to this genesis. After a
 regenesis (the pre-beta testnet genesis is 2026-12-08T00:00:00Z) move the old dir aside
 and start with an empty one; nothing is deleted or rewritten automatically.
+The marker also records `rules=N` (`node::CHAIN_RULES`, PB2-03). On mainnet a dir with
+blocks but no marker, or with an older `rules`, is refused. On testnet/regtest such a dir
+is replayed from genesis under the current rules (stored state snapshots are discarded,
+blocks are kept) and the marker is then rewritten. A dir marked by a newer release is
+refused everywhere. Bump `CHAIN_RULES` in any release that changes validity rules.
 
 Example `node.toml` (every key optional):
 
