@@ -86,6 +86,9 @@ pub mod contexts {
 ///
 /// Strict: lengths must match exactly, inactive schemes are rejected, and nothing is
 /// "best effort". Constant inputs give constant results (deterministic).
+///
+/// ML-DSA-65 is **dual-verified**: RustCrypto `ml-dsa` and `libcrux-ml-dsa` must both
+/// accept (consensus rule; docs/ML-DSA-PREMAINNET.md section A).
 pub fn verify_signature(
     scheme: SigScheme,
     pk: &[u8],
@@ -110,13 +113,29 @@ pub fn verify_signature(
             let enc = EncodedVerifyingKey::<MlDsa65>::try_from(pk)
                 .map_err(|_| CryptoError::BadPublicKeyLength)?;
             let vk = VerifyingKey::<MlDsa65>::decode(&enc);
-            let sig =
-                Signature::<MlDsa65>::try_from(sig).map_err(|_| CryptoError::InvalidSignature)?;
-            if vk.verify_with_context(msg, ctx, &sig) {
-                Ok(())
-            } else {
-                Err(CryptoError::InvalidSignature)
+            let sig_bytes = sig;
+            let sig = Signature::<MlDsa65>::try_from(sig_bytes)
+                .map_err(|_| CryptoError::InvalidSignature)?;
+            if !vk.verify_with_context(msg, ctx, &sig) {
+                return Err(CryptoError::InvalidSignature);
             }
+            // Dual-verify (docs/ML-DSA-PREMAINNET.md A): until the verifier is audited, a
+            // signature is valid only if the independent libcrux implementation accepts
+            // it too. A bug that makes one implementation accept a forgery is then not
+            // enough; it must be present in both. Lengths were checked above.
+            let lpk: [u8; ML_DSA_65_PK_LEN] = pk
+                .try_into()
+                .map_err(|_| CryptoError::BadPublicKeyLength)?;
+            let lsig: [u8; ML_DSA_65_SIG_LEN] = sig_bytes
+                .try_into()
+                .map_err(|_| CryptoError::InvalidSignature)?;
+            libcrux_ml_dsa::ml_dsa_65::verify(
+                &libcrux_ml_dsa::ml_dsa_65::MLDSA65VerificationKey::new(lpk),
+                msg,
+                ctx,
+                &libcrux_ml_dsa::ml_dsa_65::MLDSA65Signature::new(lsig),
+            )
+            .map_err(|_| CryptoError::InvalidSignature)
         }
         SigScheme::SlhDsaSha2_128s => Err(CryptoError::UnsupportedScheme(scheme.id())),
     }

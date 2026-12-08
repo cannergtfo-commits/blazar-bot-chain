@@ -24,6 +24,10 @@ subtle = { version = "2.6", default-features = false }
 getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"], optional = true }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"], optional = true }
+# Second, independent ML-DSA-65 verifier (formally verified arithmetic/NTT/serialisation;
+# portable backend only, no SIMD features). Consensus accepts a signature only if BOTH
+# `ml-dsa` and `libcrux-ml-dsa` accept it (docs/ML-DSA-PREMAINNET.md A, "dual-verify").
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 
 [dev-dependencies]
 proptest.workspace = true
@@ -32,8 +36,6 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 ml-dsa = { workspace = true, features = ["getrandom"] }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
-# Differential reference for ML-DSA-65 (formally verified arithmetic/NTT/serialisation).
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 
 [lints]
 workspace = true

@@ -1,12 +1,26 @@
-//! Gate-B review item 2: RUSTSEC-2026-0173 (proc-macro-error2, unmaintained) is ignored
-//! globally in deny.toml/.cargo/audit.toml because it is reached only through the
-//! libcrux-ml-dsa *dev*-dependency. An ignore is global, so pin the justification: fail
-//! if the crate (or libcrux / hax) ever enters the normal or build graph of the workspace.
+//! Supply chain pins for the ML-DSA verifiers.
+//!
+//! Gate-B review item 2 (RUSTSEC-2026-0173, proc-macro-error2, unmaintained): since the
+//! pre-beta dual-verify change (docs/ML-DSA-PREMAINNET.md A), `libcrux-ml-dsa` is a
+//! **normal** dependency of `bbc-crypto` and must be in the shipped graph. The advisory's
+//! crate is reached only through libcrux's `[target.'cfg(hax)'.dependencies]` (the hax
+//! verification toolchain), which no real target enables. cargo-audit ignores it with that
+//! reason (.cargo/audit.toml); cargo-deny evaluates `[graph] targets` and needs no ignore.
+//! These tests fail if that justification stops being true for any shipped target.
 
 use std::process::Command;
 
-#[test]
-fn test_oracle_crates_never_reach_shipped_binaries() {
+/// Targets we ship or lint (keep in sync with deny.toml `[graph] targets`).
+const SHIPPED_TARGETS: &[&str] = &[
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+];
+
+fn tree(target: &str) -> String {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let out = Command::new(env!("CARGO"))
         .args([
@@ -15,7 +29,7 @@ fn test_oracle_crates_never_reach_shipped_binaries() {
             "--workspace",
             "--all-features",
             "--target",
-            "all",
+            target,
             "-e",
             "normal,build",
             "--prefix",
@@ -29,12 +43,50 @@ fn test_oracle_crates_never_reach_shipped_binaries() {
         "cargo tree failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let tree = String::from_utf8_lossy(&out.stdout);
+    let tree = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(tree.contains("bbc-node"), "unexpected cargo tree output");
-    for banned in ["proc-macro-error2", "libcrux", "hax-lib"] {
+    tree
+}
+
+#[test]
+fn hax_toolchain_crates_never_reach_shipped_binaries() {
+    for t in SHIPPED_TARGETS {
+        let tree = tree(t);
+        for banned in [
+            "proc-macro-error2",
+            "proc-macro-error-attr2",
+            "hax-lib",
+            "core-models",
+            "crabgrind",
+        ] {
+            assert!(
+                !tree.lines().any(|l| l.starts_with(banned)),
+                "{banned} is in the shipped dependency graph for {t}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dual_verify_second_verifier_is_in_the_shipped_graph() {
+    for t in SHIPPED_TARGETS {
+        let tree = tree(t);
         assert!(
-            !tree.lines().any(|l| l.starts_with(banned)),
-            "{banned} is in the shipped dependency graph"
+            tree.lines().any(|l| l.starts_with("libcrux-ml-dsa v0.0.12")),
+            "libcrux-ml-dsa (dual-verify) missing from the graph for {t}"
         );
     }
+}
+
+#[test]
+fn deny_toml_targets_match_this_list() {
+    let deny = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../deny.toml"))
+        .expect("deny.toml");
+    for t in SHIPPED_TARGETS {
+        assert!(deny.contains(&format!("\"{t}\"")), "deny.toml lacks {t}");
+    }
+    assert!(
+        !deny.contains("RUSTSEC-2026-0173\""),
+        "deny.toml must not need the RUSTSEC-2026-0173 ignore"
+    );
 }

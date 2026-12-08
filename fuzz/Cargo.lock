@@ -172,6 +172,7 @@ version = "0.0.1"
 dependencies = [
  "bech32",
  "getrandom 0.4.3",
+ "libcrux-ml-dsa",
  "ml-dsa",
  "sha3",
  "subtle",
@@ -237,6 +238,7 @@ dependencies = [
 name = "bbc-miner"
 version = "0.0.1"
 dependencies = [
+ "bbc-consensus",
  "bbc-crypto",
  "bbc-miner-gpu",
  "bbc-pow",

@@ -1,17 +1,28 @@
 # cargo-deny policy. Run: cargo deny check
 [graph]
 all-features = true
+# Evaluate the graph for the targets we ship (and lint). Target-specific deps behind
+# custom cfgs that no real target sets (libcrux's `cfg(hax)` verification toolchain deps:
+# hax-lib, core-models, proc-macro-error2) are then out of the graph, as they are out of
+# every build. Pinned by tests/adversarial/tests/supply_chain.rs.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "x86_64-pc-windows-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+]
 
 [advisories]
 # Any RustSec advisory (vulnerability, unmaintained, unsound, yanked) fails CI unless
 # explicitly ignored here with a reason and an expiry note.
 version = 2
 yanked = "deny"
-ignore = [
-  # See .cargo/audit.toml: unmaintained proc-macro reached only via the test-only
-  # libcrux-ml-dsa dev-dependency (differential oracle). Added 2026-12-06 (T1).
-  { id = "RUSTSEC-2026-0173", reason = "dev-only proc-macro via libcrux-ml-dsa test oracle" },
-]
+# RUSTSEC-2026-0173 (proc-macro-error2) needs no ignore here: with the `targets` above it
+# is not in the graph (reached only through libcrux's `cfg(hax)` deps). cargo-audit reads
+# Cargo.lock without cfg evaluation, so .cargo/audit.toml keeps a reasoned ignore.
+ignore = []
 
 [licenses]
 version = 2

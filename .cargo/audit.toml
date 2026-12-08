@@ -1,9 +1,13 @@
 # cargo-audit configuration. Every ignore needs a reason and a review trigger.
 [advisories]
 ignore = [
-  # proc-macro-error2 (unmaintained, no vulnerability). Pulled only by hax-lib-macros, a
-  # build-time proc-macro of libcrux-ml-dsa, which is a TEST-ONLY dev-dependency of
-  # bbc-crypto (differential ML-DSA oracle, R27-M1). Never linked into node/miner/wallet
-  # binaries. Revisit when libcrux drops it or on any libcrux bump. Added 2026-12-06 (T1).
+  # proc-macro-error2 (unmaintained, no vulnerability). libcrux-ml-dsa is a normal
+  # dependency of bbc-crypto since dual-verify (docs/ML-DSA-PREMAINNET.md A), but
+  # proc-macro-error2 is reached only via hax-lib-macros under libcrux's
+  # `[target.'cfg(hax)'.dependencies]`: the hax verification toolchain sets that cfg, no
+  # real target does, so it is never compiled into any build. cargo-audit reads Cargo.lock
+  # without cfg evaluation, hence this ignore; cargo-deny evaluates targets and needs none.
+  # Pinned by tests/adversarial/tests/supply_chain.rs. Revisit on any libcrux bump.
+  # Added 2026-12-06 (T1), re-justified 2026-12-07 (pre-beta dual-verify).
   "RUSTSEC-2026-0173",
 ]
