@@ -28,7 +28,7 @@ and the PCs were not touched.
 | Keystore | wallets flag key files below the default Argon2 cost | no |
 | Anchors | `bbc_getReorgAlerts.anchor` = candidate checkpoint + chain work; `RELEASE_MIN_CHAIN_WORK` table next to `RELEASE_CHECKPOINTS` | no |
 | R-FM-M1 | `bbc_getEconomicsMonitor` (miner / full-block / base-fee / stake concentration, alert codes); `fee_split_live` true everywhere | no |
-| Mainnet profile | `network = "mainnet"` refused until `MAINNET_GENESIS_TIMESTAMP` is pinned; constants verified by `beta_mainnet_profile_constants` | — |
+| Mainnet profile | `network = "mainnet"` refused until `mainnet_launched()` (timestamp **and** headline pinned); constants verified by `beta_mainnet_profile_constants` and `mainnet_params_carry_no_test_values` | — |
 
 **Beta-mainnet economics (verified, unchanged):** no premine (genesis refuses mainnet
 allocations), 2.5 BBC initial reward, halving every 4,200,000 blocks (30 s blocks, ~4
@@ -37,6 +37,33 @@ is never minted), **no tail emission**, **nothing burned**: each tx's base fee i
 50/50 (odd unit to the vault) between the miner pool (released to miners over 2,880
 blocks) and the holder vault; tips go 100% to the block's miner through the coinbase.
 Coinbase maturity 120 blocks.
+
+## 1b. Launch prep (2026-12-08, local `main`, not pushed)
+
+| Item | What changed |
+|---|---|
+| Genesis time | `MAINNET_GENESIS_TIMESTAMP = Some(1797195600)` = **2026-12-13T21:00:00Z** (Sun 1:00 PM PST), owner's pick |
+| Genesis headline | `MAINNET_GENESIS_MESSAGE` (placeholder `None` until launch day): 1..=128 printable ASCII, committed as the mainnet genesis `mix_hash = H("BBC/v1/genesis-message", msg)`. Mainnet starts only when both are pinned (`mainnet_launched()`), which also unlocks mainnet in the miner (bbc1 payout) and the miner app. Testnet/regtest genesis ids unchanged |
+| Seed | built-in mainnet seed `64.23.185.55:18645` (`default_seeds`, mainnet only). Still firewalled to the owner's IPs: opening UDP 18645 to the public is a separate owner decision |
+| Log rotation | `[log] file / max_file_mb (10) / keep_files (5)` in the node; `mine --log-file / --log-max-mb / --log-keep` in the miner (crate `bbc-logfile`, Windows-safe). systemd: journald limits (docs/NODE.md "Logging") |
+| Strict CLI | `bbc-node` refuses unknown options / stray args (exit 2); `--help`, `--version`, `--print-genesis` start nothing. Miner: `--version`, `<cmd> --help` |
+| Docs | `docs/QUICKSTART.md` (newcomers), `docs/RELEASE.md` (reproducible builds) |
+| Release | `scripts/release.sh` (Linux musl static + glibc 2.28 GPU), `scripts/release.ps1` (Windows), version `0.1.0-beta.1` |
+
+**Launch-day steps (owner's go required for each):**
+1. Pick the headline, then `scripts/pin-genesis.sh "<headline>" --out <release dir>`: pins it,
+   runs the gate tests, commits locally, prints the mainnet genesis id, rebuilds Linux.
+2. Windows: bundle the new commit to the main PC, `scripts\release.ps1`, copy
+   `windows-x86_64\` back, `scripts/release.sh --sums-only --out <release dir>`.
+3. HoS check of the pin commit (one constant) and the artifacts' hashes.
+4. Owner: push / make the repo public, publish the binaries + SHA256SUMS + genesis id.
+5. Owner: open UDP 18645 on the droplet to the public (firewall), switch the droplet node
+   to `network = "mainnet"` with `default_seeds = false` (fresh data dir), start it.
+6. Start nodes, then miners at/after 21:00 UTC.
+
+**Known gap: no Send in the app or CLI.** Users can mine, check balances and back up the
+wallet; sending needs the SDK. A send command / screen is a signing feature and needs
+HoS review before it ships.
 
 ## 2. Remaining (not done on this branch)
 
@@ -54,8 +81,8 @@ Coinbase maturity 120 blocks.
     no zeroization evidence, Argon2 OWASP review at the tag, bug bounty (docs/ML-DSA-PREMAINNET.md).
   * Demand elasticity ε (R-FM-M1 go/no-go) needs a real fee market to measure; watch
     `bbc_getEconomicsMonitor` during the beta instead.
-* **Miner app mainnet:** `bbc-miner-ui` settings still refuse `mainnet`; enable it in the
-  same release commit that pins the mainnet genesis (plus mainnet `bbc1` address checks).
+* **Miner app mainnet:** done (gated on `mainnet_launched()`): the headline pin commit
+  enables mainnet and `bbc1` addresses in the miner and the app.
 * **Miner code-signing certificate, legal review:** skipped by the owner.
 
 * **Known beta limits accepted by the owner on 2026-12-08** (HoS review of 337131a,
@@ -89,8 +116,8 @@ Coinbase maturity 120 blocks.
 ## 4. Live session runbook (couple of hours)
 
 Before the session (one machine, any order):
-1. Build release binaries from the reviewed `pre-beta` tip: `cargo build --release -p
-   bbc-node -p bbc-miner -p bbc-miner-ui` (or the existing release scripts).
+1. Build release binaries from the reviewed tip: `scripts/release.sh` (Linux) and
+   `scripts/release.ps1` (Windows), docs/RELEASE.md.
 2. `bbc-miner selftest` on each PC (verifier vectors + a real ProgPoW solve).
 
 Rehearsal on the regenesised testnet (genesis 2026-12-08T00:00:00Z):
@@ -110,9 +137,9 @@ Rehearsal on the regenesised testnet (genesis 2026-12-08T00:00:00Z):
    `enforced` once synced past it.
 
 Beta-mainnet launch (separate, after the rehearsal is clean and the owner says go):
-6. Release commit: set `MAINNET_GENESIS_TIMESTAMP = Some(<launch time, a few hours ahead>)`,
-   enable mainnet in the miner app, rebuild, re-run `scripts/ci.sh`. Publish binaries and
-   the genesis id.
+6. Release commit: the timestamp is pinned (2026-12-13T21:00:00Z); run
+   `scripts/pin-genesis.sh "<headline>"` (pins the headline, which enables mainnet in the
+   node, miner and app), rebuild (§1b), publish binaries, SHA256SUMS and the genesis id.
 7. Start the nodes (fresh mainnet data dirs; no `genesis_alloc`, which mainnet refuses),
    then the miners at/after the genesis time.
 8. After the first `recommended_confirmations + 1` blocks (120 + 1 with the default N =

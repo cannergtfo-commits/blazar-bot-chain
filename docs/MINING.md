@@ -1,9 +1,10 @@
-# Mining BBC (testnet / regtest only)
+# Mining BBC
 
-> **Read this first.** Blazar Bot Chain has **no mainnet and no token launch**. Mining
-> today runs against a local regtest node or a test network. Testnet coins have **no
-> value** and may be reset at any time. Nothing here promises, estimates or implies
-> earnings. The miner refuses mainnet (`bbc1…`) addresses until a mainnet exists.
+> **Read this first.** Mining runs against a node on your own PC: regtest, testnet, or the
+> beta mainnet in a launch build (one that pins the mainnet genesis; other builds refuse
+> `bbc1…` addresses). Testnet coins have **no value** and may be reset at any time.
+> Nothing here promises, estimates or implies earnings. New users: start with
+> [QUICKSTART.md](QUICKSTART.md).
 
 `bbc-miner` is one binary for gamers (GPU) and agents (JSON in, JSON out). Prefer a window to a command line? The
 [miner app](MINER-APP.md) wraps this same miner in a small local page. It needs only a
@@ -183,6 +184,11 @@ bbc-miner mine --address rbbc1… --backend cpu --max-blocks 1 --max-seconds 600
   `found`, `submit`, `error`, `bench`, `check`, `summary`, `stop`). Schema:
   `crates/bbc-miner/telemetry.schema.json` (validated in tests).
 * Bounded runs: `--max-blocks`, `--max-seconds`, `--max-retries`.
+* Log file: `--log-file PATH` appends every event as a JSON line (whatever `--json` says),
+  rotated by size: `--log-max-mb` (default 10) and `--log-keep` older files (default 5,
+  `PATH.1` .. `PATH.5`). Use it instead of redirecting stdout into an ever-growing file.
+* `bbc-miner --version`, `bbc-miner <command> --help`. Unknown commands and flags are
+  usage errors (exit 2).
 * A failed submit (node busy, rate-limited, transient error) is retried with backoff and,
   if it still fails, that one solution is dropped and mining continues (an `error` event
   with `"fatal":false`).

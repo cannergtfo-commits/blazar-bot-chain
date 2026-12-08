@@ -384,3 +384,18 @@ overturn any of these before launch.
   and stops treating any caller as local until restart. Residual: a proxy that strips or
   never adds those headers is indistinguishable from a local client; the docs say to run
   proxies only in front of an `rpc_trust_loopback = false` listener.
+
+### P-3 Beta mainnet genesis: pinned time, launch-day headline in `mix_hash` (2026-12-08)
+* `MAINNET_GENESIS_TIMESTAMP = Some(1_797_195_600)` (2026-12-13T21:00:00Z), the owner's
+  launch time. Mainnet still starts only when `MAINNET_GENESIS_MESSAGE` is pinned too
+  (`params::mainnet_launched()`); the node, the miner (`bbc1` payout, mainnet params) and
+  the miner app all use that one gate.
+* The headline (Bitcoin-style) is committed in the genesis header's `mix_hash` =
+  `tagged_hash("BBC/v1/genesis-message", msg)`. Why there: the header format stays as is
+  (no new field, no encoding change), the genesis has no PoW so `mix_hash` is unused, and
+  `ChainIndex::new` checks only height, `prev_id`, chain id and target. The field is
+  part of `id()`, so the headline is part of the genesis id. Mainnet only: testnet and
+  regtest keep `mix_hash = 0` (ids unchanged). Rules: 1..=128 bytes printable ASCII,
+  no leading/trailing space (a bad pin does not compile). The plain text is in the
+  release (`bbc-node --print-genesis --network mainnet`); anyone can recompute the hash.
+* Launch-day step: `scripts/pin-genesis.sh "<headline>"` (docs/RELEASE.md).

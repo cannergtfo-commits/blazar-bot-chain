@@ -9,10 +9,18 @@ in-flight set is bounded by `[limits]` in the TOML config.
 
 ```
 bbc-node --config node.toml          # or: bbc-node --network regtest
+bbc-node --print-genesis --network testnet   # genesis id as JSON; starts nothing
+bbc-node --help | --version
 ```
 
-Mainnet is refused (`MainnetNotPinned`) until a release pins
-`params::MAINNET_GENESIS_TIMESTAMP` (DECISIONS P-1, docs/BETA-MAINNET-CHECKLIST.md).
+The command line is strict: an unknown option (`--conifg`), a missing value, a repeated
+option or a stray argument prints the error and the usage and exits with code 2. It
+never starts a default node. `--help`, `--version` and `--print-genesis` start nothing.
+
+Mainnet is refused (`MainnetNotPinned`) until the build pins both
+`params::MAINNET_GENESIS_TIMESTAMP` (pinned: 2026-12-13T21:00:00Z) and
+`params::MAINNET_GENESIS_MESSAGE` (the launch headline, set on launch day with
+`scripts/pin-genesis.sh`; DECISIONS P-1, docs/BETA-MAINNET-CHECKLIST.md).
 
 **Data dir and regenesis (P-1, HoS F6 / W3R3-a).** The node writes `CHAIN` in its data
 dir (`BBC chain v1`, network, genesis id) and refuses a dir whose `CHAIN` names another
@@ -28,7 +36,7 @@ refused everywhere. Bump `CHAIN_RULES` in any release that changes validity rule
 Example `node.toml` (every key optional):
 
 ```toml
-network = "regtest"          # regtest | testnet
+network = "regtest"          # regtest | testnet | mainnet (launch builds only)
 data_dir = "/var/lib/bbc"    # omit = in-memory store
 p2p_bind = "0.0.0.0:18645"
 rpc_bind = "127.0.0.1:8645"  # loopback only: a non-loopback address is a config error
@@ -40,7 +48,9 @@ rpc_trust_loopback = true    # false: no caller on rpc_bind is ever local (behin
 # rpc_proxy_client_header = "x-forwarded-for"  # rate-limit key (right-most); set "x-real-ip" for X-Real-IP-only proxies
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
-seeds = []                   # addrman seeds
+seeds = []                   # addrman seeds (added to the built-in ones)
+default_seeds = true         # mainnet: also use the built-in seed 64.23.185.55:18645
+                             # (set false on the seed itself or a private network)
 checkpoint = [1000, "<block id hex>"]   # overrides the release checkpoint (node::RELEASE_CHECKPOINTS)
 min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)
 genesis_timestamp = 0          # 0 = the network's pinned genesis; non-zero: private devnet (regtest/testnet only)
@@ -81,6 +91,9 @@ mining_per_sec = 1000       # 1..=50000, <= mining_burst
 [log]
 filter = "info"             # or e.g. "info,bbc_node::net=debug"; env BBC_LOG overrides
 format = "text"             # text | json; env BBC_LOG_FORMAT overrides
+# file = "logs/node.log"    # log to this file instead of stderr (relative = inside data_dir)
+max_file_mb = 10            # rotate when the file would pass this size (1..=1024)
+keep_files = 5              # rotated files kept: node.log.1 .. node.log.5 (0..=100)
 ```
 
 Unknown keys are an error (`deny_unknown_fields`), so a typo cannot silently fall back
@@ -648,7 +661,46 @@ Operators can also keep reaching their node over loopback or an SSH tunnel (`ssh
 
 Structured logs via `tracing` with the node's own subscriber (`src/logging.rs`):
 text or JSON lines on stderr (stdout keeps the one JSON status line). `[log] filter`
-/ `format`, overridden by `BBC_LOG` / `BBC_LOG_FORMAT`. Targets and events:
+/ `format`, overridden by `BBC_LOG` / `BBC_LOG_FORMAT`.
+
+**Log files and rotation.** With `[log] file` set, lines go to that file instead of
+stderr (a relative path is inside `data_dir`). Before a line would take the file past
+`max_file_mb` (default 10 MiB), the node renames `node.log` to `node.log.1` (older ones
+shift up to `keep_files`, default 5, and the oldest is removed) and starts a new file, so
+the logs use at most about 60 MB. This works on Windows too: the node closes its own
+handle before renaming. If another program holds a rotated file open, the node keeps
+writing to the current file and tries again a little later. For scale, the pre-beta
+soak wrote about 1.75 MB in 2 hours at `info`, about 21 MB a day, so the defaults
+keep roughly the last 2-3 days.
+
+**systemd (the droplet seed).** Leave `file` unset: stderr goes to journald. Cap the
+journal instead of rotating files, either globally in `/etc/systemd/journald.conf`:
+
+```ini
+[Journal]
+SystemMaxUse=500M
+SystemMaxFileSize=50M
+MaxRetentionSec=14day
+```
+
+or for BBC only with a journal namespace (`LogNamespace=bbc` in the unit plus
+`/etc/systemd/journald@bbc.conf` with the same keys). If the unit appends to a file
+instead (`StandardOutput=append:/var/log/bbc/node.log`), use logrotate with
+`copytruncate` (the node keeps its file descriptor open):
+
+```
+/var/log/bbc/*.log {
+    size 20M
+    rotate 5
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+```
+
+These are operator steps; nothing in this repo changes a host's journald or logrotate
+settings. Targets and events:
 
 * `bbc_node::net`: peer connected / disconnected (direction, duration, reason), handshake
   failures (our own error enum only), refusals, bans (violation, score, duration, by id

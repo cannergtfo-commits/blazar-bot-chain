@@ -5,7 +5,7 @@
 #
 # Output (DIR defaults to dist/release/<version>):
 #   linux-x86_64-musl/  bbc-node, bbc-miner, bbc-miner-ui   static (musl), CPU mining only
-#   linux-x86_64-gnu/   bbc-miner, bbc-miner-ui             glibc, CUDA + OpenCL + CPU
+#   linux-x86_64-gnu/   bbc-miner, bbc-miner-ui             glibc >= 2.28, CUDA + OpenCL + CPU
 #   BUILDINFO-linux.txt commit, toolchain, flags
 #   SHA256SUMS          every file under DIR (also windows-x86_64/ if copied in)
 #
@@ -77,8 +77,11 @@ for a in "\$@"; do
 done
 eval exec $zig cc -target x86_64-linux-musl \$args
 ZCC
+# glibc build: link against glibc 2.28 symbols (Debian 10 / Ubuntu 20.04 / RHEL 8 and
+# newer) instead of whatever the build host has.
+sed -e 's/-target x86_64-linux-musl/-target x86_64-linux-gnu.2.28/' "$bin/zcc" > "$bin/zcc-gnu"
 printf '#!/bin/sh\nexec %s ar "$@"\n' "$zig" > "$bin/zar"
-chmod +x "$bin/zcc" "$bin/zar"
+chmod +x "$bin/zcc" "$bin/zcc-gnu" "$bin/zar"
 zig_version="$($zig version)"
 
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
@@ -102,6 +105,8 @@ env CARGO_TARGET_DIR="$tgt" \
 
 echo "== glibc GPU: bbc-miner bbc-miner-ui (cuda, opencl)"
 env CARGO_TARGET_DIR="$tgt" RUSTFLAGS="$remap" \
+  CC_x86_64_unknown_linux_gnu="$bin/zcc-gnu" AR_x86_64_unknown_linux_gnu="$bin/zar" \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$bin/zcc-gnu" \
   cargo "+$toolchain" build "${common[@]}" --target x86_64-unknown-linux-gnu \
     -p bbc-miner --bin bbc-miner -p bbc-miner-ui --bin bbc-miner-ui \
     --features bbc-miner/cuda,bbc-miner/opencl,bbc-miner-ui/cuda,bbc-miner-ui/opencl
@@ -121,7 +126,7 @@ date     $(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ) (SOURCE_DATE_EPOCH)
 rustc    $(rustc "+$toolchain" --version)
 zig      $zig_version
 musl     x86_64-unknown-linux-musl, +crt-static, zig cc as CC/linker; CPU mining only
-gnu      x86_64-unknown-linux-gnu, features cuda+opencl (drivers loaded at run time)
+gnu      x86_64-unknown-linux-gnu (glibc >= 2.28, zig cc linker), features cuda+opencl (drivers loaded at run time)
 flags    --locked --release, strip=symbols, remapped paths (/bbc, /cargo, /rustup, /target)
 INFO
 cd "$repo"

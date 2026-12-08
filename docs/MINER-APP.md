@@ -1,10 +1,10 @@
-# BBC Miner app (testnet / regtest only)
+# BBC Miner app
 
-> **Read this first.** Blazar Bot Chain has **no mainnet and no token launch**. The app
-> mines **testnet** (coins have no value and may be reset) or a private **regtest** chain.
-> The Mainnet button is locked until a mainnet genesis exists. Nothing here estimates or
-> promises earnings: the numbers shown are statistics for a solo miner at the current
-> difficulty.
+> **Read this first.** The app mines **testnet** (coins have no value and may be reset),
+> a private **regtest** chain, or the **beta mainnet** in a launch build (a build that pins
+> the mainnet genesis; in other builds the Mainnet button is locked). Nothing here
+> estimates or promises earnings: the numbers shown are statistics for a solo miner at
+> the current difficulty. New users: [QUICKSTART.md](QUICKSTART.md).
 
 `bbc-miner-ui` is one small program with a window in your browser: pick a wallet, pick a
 node, press **Start mining**. It runs the same miner as the command line
@@ -44,7 +44,7 @@ address in time cannot use the app; start the program again to get a fresh one.
 
 ## Using it
 
-1. **Network.** Testnet or Regtest. Mainnet is shown with a lock.
+1. **Network.** Mainnet (launch builds only; otherwise shown with a lock), Testnet or Regtest.
 2. **Wallet.**
    * *Create a new wallet:* choose a password (12+ characters; common or repeated
      passwords are refused). The key is generated on this PC in a short-lived helper
@@ -53,10 +53,10 @@ address in time cannot use the app; start the program again to get a fresh one.
      creation confirm that you have actually saved a copy. The page shows the address
      and where the file is. It never shows the key.
      **Back the file up and remember the password: there is no recovery.**
-   * *Use an address I already have:* paste a `tbbc1…` (testnet) or `rbbc1…` (regtest)
-     address. The app then holds **no key** (receive-only); whoever has the key controls
+   * *Use an address I already have:* paste a `bbc1…` (mainnet), `tbbc1…` (testnet) or
+     `rbbc1…` (regtest) address. The app then holds **no key** (receive-only); whoever has the key controls
      the coins.
-   * A `bbc1…` mainnet address is refused until mainnet exists.
+   * A `bbc1…` mainnet address is refused by builds that do not pin the mainnet genesis.
 3. **Node.** *Local node* (`http://127.0.0.1:8645/rpc`) or a *Node URL*. The URL must be a
    loopback IP literal or `localhost` (host names that need DNS are refused; use a
    tunnel for remote nodes).
