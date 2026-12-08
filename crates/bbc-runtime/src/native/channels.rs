@@ -18,8 +18,9 @@
 //! moves the deadline to `height + dispute_blocks`, but never past `close_start +
 //! 2 × dispute_blocks` (HoS W3-D: a participant holding many intermediate states can no
 //! longer delay `SETTLE` by N windows; the honest party ends extensions by submitting the
-//! latest state within the first window). After the deadline, anyone may `SETTLE` (a
-//! watchtower), paying the latest state.
+//! latest state within the first window). A `SUBMIT_STATE` at or after the deadline is
+//! refused (`Expired`, PB-09). After the deadline, anyone may `SETTLE` (a watchtower),
+//! paying the latest state.
 //!
 //! Signers are bound at JOIN/OPEN time by a key commitment `H("BBC/v1/channel-key",
 //! scheme ‖ pk)` of the participant's then-current account key, so a later key rotation
@@ -337,6 +338,12 @@ impl Op {
                 let mut c = load(ctx.state, ch)?;
                 if c.phase == PHASE_OPENING {
                     return Err(NativeError::WrongState);
+                }
+                // PB-09: the dispute window is a window. Once the deadline has passed a
+                // higher state is too late (anyone may SETTLE from then on), instead of
+                // racing the settle transaction.
+                if c.phase == PHASE_CLOSING && height >= c.deadline {
+                    return Err(NativeError::Expired);
                 }
                 check_state(ctx, ch, &c, state, sigs)?;
                 c.seq = state.seq;

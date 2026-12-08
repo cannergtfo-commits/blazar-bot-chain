@@ -891,15 +891,20 @@ fn channel_dispute_extensions_are_bounded_to_two_windows() {
     assert_eq!(channels::load(&s, &ch).unwrap().close_start, 20);
     let mut h = 259;
     for seq in 1..=6u64 {
-        run(
+        let r = run(
             &mut s,
             h,
             A,
             CHANNELS,
             5,
             &signed_state(&ch, seq, false, &[500, 500], &[&p, &q]),
-        )
-        .unwrap();
+        );
+        if h >= deadline(&s) {
+            // PB-09: past the (capped) deadline nothing extends it any more.
+            assert_eq!(r, Err(NativeError::Expired), "seq {seq} at {h}");
+            break;
+        }
+        r.unwrap();
         let d = deadline(&s);
         assert!(d <= 500, "extension past two windows: {d}");
         h = d.saturating_sub(1).max(h + 1);
@@ -911,6 +916,48 @@ fn channel_dispute_extensions_are_bounded_to_two_windows() {
     );
     run(&mut s, 500, A, CHANNELS, 7, &ch).unwrap();
     assert_eq!(s.account(&module_address(CHANNELS)).balance.0, 0);
+}
+
+#[test]
+fn channel_submit_state_after_the_deadline_is_refused() {
+    // PB-09: a fully co-signed higher state no longer lands once the dispute window is over.
+    let (p, q) = (player(1), player(2));
+    let mut s = MemoryState::default();
+    keyed(&mut s, &p);
+    keyed(&mut s, &q);
+    let ch: [u8; 32] = run(
+        &mut s,
+        10,
+        p.addr,
+        CHANNELS,
+        1,
+        &open_args(1, &[(p.addr, 500), (q.addr, 500)]),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    run(&mut s, 10, q.addr, CHANNELS, 2, &ch).unwrap();
+    run(&mut s, 20, q.addr, CHANNELS, 6, &ch).unwrap(); // deadline 260
+    let late = signed_state(&ch, 3, false, &[900, 100], &[&p, &q]);
+    // The last block of the window still accepts it...
+    let early = signed_state(&ch, 2, false, &[600, 400], &[&p, &q]);
+    run(&mut s, 259, A, CHANNELS, 5, &early).unwrap();
+    // ...the window now ends at 259 + 240 (capped at 20 + 480 = 500): 499 is in, 500 is out.
+    let d = channels::load(&s, &ch).unwrap().deadline;
+    assert_eq!(d, 499);
+    assert_eq!(
+        run(&mut s, d, A, CHANNELS, 5, &late),
+        Err(NativeError::Expired)
+    );
+    assert_eq!(
+        run(&mut s, d + 50, A, CHANNELS, 5, &late),
+        Err(NativeError::Expired)
+    );
+    assert_eq!(channels::load(&s, &ch).unwrap().seq, 2, "state unchanged");
+    // SETTLE pays the state that made it in time.
+    let pb = s.account(&p.addr).balance.0;
+    run(&mut s, d, A, CHANNELS, 7, &ch).unwrap();
+    assert_eq!(s.account(&p.addr).balance.0 - pb, 600);
 }
 
 #[test]
