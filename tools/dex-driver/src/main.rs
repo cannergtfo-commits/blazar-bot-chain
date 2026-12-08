@@ -217,14 +217,53 @@ fn u128_of(v: &Value) -> u128 {
     }
 }
 
+/// Parse `http://host:port[/path]`, resolve `host`, and return the same URL with the host
+/// replaced by the resolved IP literal. Refuses unless EVERY resolved address is a loopback
+/// IP (`127.0.0.0/8` or `::1`, incl. IPv4-mapped): a string prefix such as `127.evil.example`
+/// or `localhost.evil.example` is not loopback, only the resolved address is.
+fn loopback_base(base: &str) -> R<String> {
+    let rest = base
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .ok_or("RPC URL must start with http://")?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if hostport.contains('@') {
+        return Err("RPC URL must not contain userinfo".into());
+    }
+    let hostport = if hostport.starts_with('[') && hostport.contains("]:")
+        || (!hostport.starts_with('[') && hostport.contains(':'))
+    {
+        hostport.to_string()
+    } else {
+        return Err("RPC URL needs an explicit port (http://127.0.0.1:PORT)".into());
+    };
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&hostport)
+        .map_err(|e| format!("resolve {hostport}: {e}"))?
+        .collect();
+    let first = addrs.first().ok_or("RPC host resolved to no address")?;
+    if !addrs.iter().all(|a| is_loopback_ip(&a.ip())) {
+        return Err("RPC must be loopback (use an SSH tunnel for a remote node)".into());
+    }
+    Ok(format!("http://{first}{path}"))
+}
+
+fn is_loopback_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v| v.is_loopback())
+        }
+    }
+}
+
 impl Node {
     fn connect(base: &str) -> R<Node> {
-        let base = base.trim_end_matches('/').to_string();
-        let host = base.trim_start_matches("http://");
-        if !(host.starts_with("127.") || host.starts_with("localhost") || host.starts_with("[::1]"))
-        {
-            return Err("RPC must be loopback (use an SSH tunnel for a remote node)".into());
-        }
+        // Resolve once, require every address to be loopback, and pin the verified IP
+        // literal as the base for every later request (no second DNS lookup, DX-10).
+        let base = loopback_base(base)?;
         let ci = rpc(&base, "bbc_chainInfo", json!([]))?;
         let net = match ci["network"].as_str() {
             Some("testnet") => Network::Testnet,
@@ -879,4 +918,74 @@ fn cmd_state(o: &Opts) -> R<()> {
         serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_accepts_only_resolved_loopback_ips() {
+        assert_eq!(
+            loopback_base("http://127.0.0.1:18443").unwrap(),
+            "http://127.0.0.1:18443"
+        );
+        assert_eq!(
+            loopback_base("http://127.0.0.1:18443/").unwrap(),
+            "http://127.0.0.1:18443"
+        );
+        assert_eq!(
+            loopback_base("http://127.9.8.7:1/rpc").unwrap(),
+            "http://127.9.8.7:1/rpc"
+        );
+        assert_eq!(
+            loopback_base("http://[::1]:18443").unwrap(),
+            "http://[::1]:18443"
+        );
+        // localhost resolves to loopback only; the result is pinned to the IP literal
+        let l = loopback_base("http://localhost:18443").unwrap();
+        assert!(
+            l == "http://127.0.0.1:18443" || l == "http://[::1]:18443",
+            "{l}"
+        );
+    }
+
+    #[test]
+    fn loopback_refuses_look_alike_hosts_and_remote_ips() {
+        for bad in [
+            // the old string-prefix check let these through
+            "http://127.0.0.1.nip.invalid:18443",
+            "http://localhost.invalid:18443",
+            "http://127.evil.invalid:18443",
+            // numeric non-loopback and loopback-looking userinfo tricks
+            "http://8.8.8.8:18443",
+            "http://10.0.0.1:18443",
+            "http://0.0.0.0:18443",
+            "http://[::]:18443",
+            "http://[2001:4860:4860::8888]:18443",
+            "http://127.0.0.1@8.8.8.8:18443",
+            "http://localhost@8.8.8.8:18443",
+            "https://127.0.0.1:18443",
+            "http://127.0.0.1",
+        ] {
+            assert!(loopback_base(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn loopback_ip_classes() {
+        for ok in ["127.0.0.1", "127.255.255.254", "::1", "::ffff:127.0.0.1"] {
+            assert!(is_loopback_ip(&ok.parse().unwrap()), "{ok}");
+        }
+        for no in [
+            "0.0.0.0",
+            "128.0.0.1",
+            "192.168.1.5",
+            "::",
+            "::2",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_loopback_ip(&no.parse().unwrap()), "{no}");
+        }
+    }
 }
