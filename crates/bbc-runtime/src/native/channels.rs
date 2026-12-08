@@ -13,8 +13,13 @@
 //! Closing: `CLOSE` with a `final` state signed by everyone pays out at once.
 //! Otherwise a participant `START_CLOSE`s (with the best stored state, initially the
 //! deposits at seq 0) or anyone `SUBMIT_STATE`s a fully co-signed state with a higher
-//! seq; each higher state restarts the dispute window. After the window, anyone may
-//! `SETTLE` (a watchtower), paying the latest state.
+//! seq. The first move into closing opens the dispute window (`close_start`,
+//! `deadline = close_start + dispute_blocks`); each higher state submitted while closing
+//! moves the deadline to `height + dispute_blocks`, but never past `close_start +
+//! 2 × dispute_blocks` (HoS W3-D: a participant holding many intermediate states can no
+//! longer delay `SETTLE` by N windows; the honest party ends extensions by submitting the
+//! latest state within the first window). After the deadline, anyone may `SETTLE` (a
+//! watchtower), paying the latest state.
 //!
 //! Signers are bound at JOIN/OPEN time by a key commitment `H("BBC/v1/channel-key",
 //! scheme ‖ pk)` of the participant's then-current account key, so a later key rotation
@@ -288,6 +293,7 @@ impl Op {
                     seq: 0,
                     balances: Vec::new(),
                     deadline: 0,
+                    close_start: 0,
                 };
                 join(ctx, &mut c, &caller, &escrow)?;
                 ctx.put(CHANNELS, &chan_key(&id), Some(&c.encode()))?;
@@ -335,10 +341,23 @@ impl Op {
                 check_state(ctx, ch, &c, state, sigs)?;
                 c.seq = state.seq;
                 c.balances.clone_from(&state.balances);
-                c.phase = PHASE_CLOSING;
-                c.deadline = height
+                let window_end = height
                     .checked_add(c.dispute_blocks)
                     .ok_or(NativeError::Overflow)?;
+                if c.phase == PHASE_CLOSING {
+                    // Bounded extension (W3-D): at most two windows from the close start,
+                    // and never earlier than the current deadline.
+                    let cap = c
+                        .dispute_blocks
+                        .checked_mul(2)
+                        .and_then(|w| c.close_start.checked_add(w))
+                        .ok_or(NativeError::Overflow)?;
+                    c.deadline = c.deadline.max(window_end.min(cap));
+                } else {
+                    c.phase = PHASE_CLOSING;
+                    c.close_start = height;
+                    c.deadline = window_end;
+                }
                 ctx.put(CHANNELS, &chan_key(ch), Some(&c.encode()))?;
                 Ok(Vec::new())
             }
@@ -351,6 +370,7 @@ impl Op {
                     return Err(NativeError::Unauthorized);
                 }
                 c.phase = PHASE_CLOSING;
+                c.close_start = height;
                 c.deadline = height
                     .checked_add(c.dispute_blocks)
                     .ok_or(NativeError::Overflow)?;
@@ -520,6 +540,9 @@ pub struct Channel {
     pub balances: Vec<u128>,
     /// End of the dispute window (closing).
     pub deadline: u64,
+    /// Height at which the channel entered closing (0 before). Bounds extensions to
+    /// `close_start + 2 × dispute_blocks` (W3-D).
+    pub close_start: u64,
 }
 
 impl Channel {
@@ -550,6 +573,7 @@ impl Channel {
             put_u128(&mut v, *b);
         }
         put_u64(&mut v, self.deadline);
+        put_u64(&mut v, self.close_start);
         v
     }
     /// Strict decode.
@@ -585,6 +609,7 @@ impl Channel {
             balances.push(r.u128()?);
         }
         let deadline = r.u64()?;
+        let close_start = r.u64()?;
         r.done().then_some(Channel {
             phase,
             rules,
@@ -593,6 +618,7 @@ impl Channel {
             seq,
             balances,
             deadline,
+            close_start,
         })
     }
 }

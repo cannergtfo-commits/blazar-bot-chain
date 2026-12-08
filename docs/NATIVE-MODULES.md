@@ -66,10 +66,10 @@ signalled field only. A burned unique id is never re-minted.
 | 2 | JOIN | `channel` |
 | 3 | CANCEL | `channel` (before all joined; refunds) |
 | 4 | CLOSE | `channel state sigs` (final, everyone signed) |
-| 5 | SUBMIT_STATE | `channel state sigs` (higher seq; restarts the window) |
+| 5 | SUBMIT_STATE | `channel state sigs` (higher seq; first one opens the window, later ones extend it to `height + dispute_blocks`, capped at `close_start + 2 × dispute_blocks`, HoS W3-D) |
 | 6 | START_CLOSE | `channel` (participant) |
 | 7 | SETTLE | `channel` (anyone, after the window) |
-| 8 | INFO | `channel` |
+| 8 | INFO | `channel` → record: `phase rules dispute_blocks n n×(addr key deposit joined) seq m m×balance deadline close_start` |
 
 `state = seq u64 final u8 n u8 n×balance u128`, `sig = scheme u8 pk(u16) sig(u16)` per
 participant in channel order, signed over `H("BBC/v1/channel-state-msg", chain_id ‖ genesis

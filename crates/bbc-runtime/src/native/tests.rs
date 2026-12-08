@@ -865,6 +865,73 @@ fn channel_dispute_takes_the_highest_state_after_the_window() {
 }
 
 #[test]
+fn channel_dispute_extensions_are_bounded_to_two_windows() {
+    // HoS W3-D: a participant holding many co-signed intermediate states submits them one
+    // at a time just before each deadline. Extensions stop at close_start + 2 × window.
+    let (p, q) = (player(1), player(2));
+    let mut s = MemoryState::default();
+    keyed(&mut s, &p);
+    keyed(&mut s, &q);
+    let ch: [u8; 32] = run(
+        &mut s,
+        10,
+        p.addr,
+        CHANNELS,
+        1,
+        &open_args(1, &[(p.addr, 500), (q.addr, 500)]),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    run(&mut s, 10, q.addr, CHANNELS, 2, &ch).unwrap();
+    // q starts closing at 20 (window 240: deadline 260, cap 20 + 480 = 500).
+    run(&mut s, 20, q.addr, CHANNELS, 6, &ch).unwrap();
+    let deadline = |s: &MemoryState| channels::load(s, &ch).unwrap().deadline;
+    assert_eq!(deadline(&s), 260);
+    assert_eq!(channels::load(&s, &ch).unwrap().close_start, 20);
+    let mut h = 259;
+    for seq in 1..=6u64 {
+        run(
+            &mut s,
+            h,
+            A,
+            CHANNELS,
+            5,
+            &signed_state(&ch, seq, false, &[500, 500], &[&p, &q]),
+        )
+        .unwrap();
+        let d = deadline(&s);
+        assert!(d <= 500, "extension past two windows: {d}");
+        h = d.saturating_sub(1).max(h + 1);
+    }
+    assert_eq!(deadline(&s), 500);
+    assert_eq!(
+        run(&mut s, 499, A, CHANNELS, 7, &ch),
+        Err(NativeError::TooEarly)
+    );
+    run(&mut s, 500, A, CHANNELS, 7, &ch).unwrap();
+    assert_eq!(s.account(&module_address(CHANNELS)).balance.0, 0);
+}
+
+#[test]
+fn channel_record_round_trips_with_close_start() {
+    let c = channels::Channel {
+        phase: 2,
+        rules: [7; 32],
+        dispute_blocks: 240,
+        parts: Vec::new(),
+        seq: 3,
+        balances: vec![1, 2],
+        deadline: 400,
+        close_start: 160,
+    };
+    let b = c.encode();
+    assert_eq!(channels::Channel::decode(&b), Some(c));
+    // The pre-W3-D layout (no close_start) is refused, not misread.
+    assert_eq!(channels::Channel::decode(&b[..b.len() - 8]), None);
+}
+
+#[test]
 fn channel_states_do_not_replay_across_chains_and_keys_are_bound() {
     let (p, q, r) = (player(1), player(2), player(3));
     let mut s = MemoryState::default();
