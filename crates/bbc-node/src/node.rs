@@ -365,24 +365,26 @@ impl Node {
                 Some(dir) => check_chain_file(dir, &node.cfg.network, &genesis)?,
                 None => true,
             };
-            // Read before recovery, which may rewrite the stored tip when it truncates.
-            let stored_tip = c.store().tip();
+            // PB-01: decide whether an unmarked (pre-F6) dir is ours BEFORE recovery, which
+            // rewrites the stored tip and compacts the header log. A refused dir must stay
+            // byte-for-byte as it was, so the operator can keep it as the rollback copy.
+            if let (false, Some(dir)) = (marked, &node.cfg.data_dir)
+                && c.store().tip().is_some_and(|t| t != genesis)
+                && !c.stored_chain_links_to_genesis()
+            {
+                return Err(NodeError::Config(format!(
+                    "data dir {} holds blocks that do not connect to this release's {} genesis {}; the chain was probably reset (regenesis). Move the old data dir aside and start with an empty one (nothing was modified)",
+                    dir.display(),
+                    node.cfg.network,
+                    genesis.to_hex()
+                )));
+            }
             let t = std::time::Instant::now();
             let rep = c.recover(&node.gate, unix_now());
             let took = t.elapsed();
             crate::logging::recovery(&rep, took);
             if let (false, Some(dir)) = (marked, &node.cfg.data_dir) {
-                // A pre-F6 dir: adopt it only if its stored tip is genesis or recovery
-                // connected it to our genesis; otherwise it holds another chain.
-                let foreign = stored_tip.is_some_and(|t| t != genesis && rep.height == 0);
-                if foreign {
-                    return Err(NodeError::Config(format!(
-                        "data dir {} holds blocks that do not connect to this release's {} genesis {}; the chain was probably reset (regenesis). Move the old data dir aside and start with an empty one",
-                        dir.display(),
-                        node.cfg.network,
-                        genesis.to_hex()
-                    )));
-                }
+                // A pre-F6 dir that linked to our genesis (checked above): adopt it.
                 write_chain_file(dir, &node.cfg.network, &genesis)?;
             }
             let _ = node.recovery.set((rep, took));

@@ -178,7 +178,7 @@ fn sighash_binds_chain_id_and_genesis() {
 }
 
 // ---------------------------------------------------------------------------------------
-// PB-01: a refused pre-F6 (no CHAIN file) foreign data dir is mutated before the refusal.
+// PB-01: a refused pre-F6 (no CHAIN file) foreign data dir must not be mutated.
 // ---------------------------------------------------------------------------------------
 
 mod chain_dir {
@@ -272,35 +272,9 @@ mod chain_dir {
     }
 }
 
-/// PB-01 (LOW), documents the gap at e6f8064 (passes while it exists; flip when fixed):
-/// the refused start rewrote the stored tip and compacted the header log of the old chain,
-/// so the old binary/config can no longer recover its chain from the moved-aside dir.
+/// PB-01 (fixed): a refused start leaves the dir untouched (tip and headers.log byte for
+/// byte) and the old chain recoverable under its original config.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finding_pb01_refused_foreign_dir_is_mutated_before_refusal() {
-    let s = chain_dir::setup("finding");
-    let (before, after) = chain_dir::refused_start(&s);
-    let tip_changed = before[0] != after[0];
-    let log_changed = before[1] != after[1];
-    let recovered = chain_dir::old_tip_after(&s);
-    eprintln!(
-        "PB-01: tip changed={tip_changed} headers.log changed={log_changed} original config afterwards: {recovered:?} (chain had {} blocks)",
-        chain_dir::N
-    );
-    // Observed at e6f8064: both files rewritten, and the ORIGINAL config is now refused
-    // too ("do not connect") because the stored tip points at the other genesis and the
-    // compacted header log no longer holds the old chain.
-    assert!(
-        tip_changed && log_changed,
-        "gap fixed? flip to the expected_ test"
-    );
-    assert!(recovered.is_err(), "gap fixed? flip to the expected_ test");
-    let _ = std::fs::remove_dir_all(&s.dir);
-}
-
-/// PB-01 expected behaviour (fails at e6f8064): a refused start leaves the dir untouched
-/// and the old chain recoverable. Run with `--ignored`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "PB-01 open: fails until the pre-F6 adoption check runs before recover() writes"]
 async fn expected_pb01_refused_foreign_dir_is_untouched() {
     let s = chain_dir::setup("expected");
     let (before, after) = chain_dir::refused_start(&s);

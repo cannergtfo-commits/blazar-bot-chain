@@ -2184,6 +2184,48 @@ impl ChainManager {
         rep.rejected_snapshots.extend(scratch.rejected_snapshots);
     }
 
+    /// Read-only: does the stored tip's chain link back to this chain's genesis?
+    ///
+    /// Used before [`Self::recover`] to decide whether an unmarked (pre-F6) data dir is ours
+    /// (PB-01): `recover()` rewrites the tip pointer and compacts the header log, so a
+    /// refusal that needs `recover()` first would damage the "kept for rollback" copy of
+    /// another chain. Follows `prev_id` links through the block files (header only, no
+    /// writes); a link missing there is looked up in the header log (the only mutation is
+    /// cutting a torn tail off that cache). `true` when there is no stored tip.
+    #[must_use]
+    pub fn stored_chain_links_to_genesis(&self) -> bool {
+        let Some(tip) = self.store.tip() else {
+            return true;
+        };
+        let genesis = self.genesis_id;
+        let mut log: Option<std::collections::HashMap<Hash32, Hash32>> = None;
+        let mut cur = tip;
+        for _ in 0..100_000_000u32 {
+            if cur == genesis {
+                return true;
+            }
+            let prev = match self.store.get_header(&cur) {
+                Some(h) => h.prev_id,
+                None => {
+                    let map = log.get_or_insert_with(|| {
+                        let mut m = std::collections::HashMap::new();
+                        self.store.for_each_header(&mut |h| {
+                            m.insert(h.id(), h.prev_id);
+                            true
+                        });
+                        m
+                    });
+                    match map.get(&cur) {
+                        Some(p) => *p,
+                        None => return false,
+                    }
+                }
+            };
+            cur = prev;
+        }
+        false
+    }
+
     /// Recover the active chain from the store (start-up).
     ///
     /// 1. Pick the newest persistent snapshot that passes every check in
