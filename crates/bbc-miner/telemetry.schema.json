@@ -11,7 +11,7 @@
       "properties": {
         "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "start" },
         "version": { "type": "string" }, "backend": { "enum": ["cpu", "cuda", "opencl"] },
-        "threads": { "type": "integer", "minimum": 1 }, "network": { "enum": ["testnet", "regtest"] },
+        "threads": { "type": "integer", "minimum": 1 }, "network": { "enum": ["mainnet", "testnet", "regtest"] },
         "algo": { "enum": ["progpow-0.9.4-bbc", "dev-sha3"] }, "payout": { "type": "string" }, "rpc": { "type": "string" }
       }
     },
