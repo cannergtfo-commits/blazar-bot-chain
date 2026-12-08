@@ -180,12 +180,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbc-example-dex-math"
+version = "0.0.1"
+dependencies = [
+ "bbc-contract-sdk",
+]
+
+[[package]]
 name = "bbc-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
  "bbc-consensus",
+ "bbc-contract-sdk",
  "bbc-crypto",
+ "bbc-example-dex-math",
  "bbc-gpu-ffi",
  "bbc-mempool",
  "bbc-miner",
@@ -199,6 +208,7 @@ dependencies = [
  "bbc-vm",
  "libcrux-ml-dsa",
  "libfuzzer-sys",
+ "num-bigint",
  "serde_json",
  "sha3",
  "tracing",
@@ -237,6 +247,7 @@ dependencies = [
 name = "bbc-miner"
 version = "0.0.1"
 dependencies = [
+ "bbc-consensus",
  "bbc-crypto",
  "bbc-miner-gpu",
  "bbc-pow",

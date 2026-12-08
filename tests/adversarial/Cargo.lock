@@ -139,7 +139,9 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "bbc-consensus",
+ "bbc-contract-sdk",
  "bbc-crypto",
+ "bbc-example-dex-math",
  "bbc-gpu-ffi",
  "bbc-mcp",
  "bbc-mempool",
@@ -154,6 +156,7 @@ dependencies = [
  "bbc-types",
  "bbc-vm",
  "hex",
+ "num-bigint",
  "proptest",
  "serde_json",
  "tokio",
@@ -188,6 +191,13 @@ dependencies = [
  "subtle",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "bbc-example-dex-math"
+version = "0.0.1"
+dependencies = [
+ "bbc-contract-sdk",
 ]
 
 [[package]]
