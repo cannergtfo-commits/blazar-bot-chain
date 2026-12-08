@@ -308,7 +308,19 @@ impl Node {
         let txid = tx.body.txid().to_hex();
         let raw = hex::encode(tx.to_canonical_bytes());
         let sent = Instant::now();
-        let r = self.call("bbc_sendRawTransaction", json!([raw]))?;
+        // A young test wallet may still be waiting for coinbase maturity: retry for a while.
+        let r = loop {
+            match self.call("bbc_sendRawTransaction", json!([raw.clone()])) {
+                Err(e)
+                    if e.contains("ImmatureCoinbase")
+                        && sent.elapsed() < Duration::from_secs(900) =>
+                {
+                    eprintln!("{label}: waiting for coinbase maturity ...");
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                other => break other?,
+            }
+        };
         if r["txid"].as_str() != Some(txid.as_str()) {
             return Err(format!("{label}: node returned txid {r}, expected {txid}"));
         }
@@ -451,10 +463,28 @@ fn cmd_demo(o: &Opts) -> R<()> {
             .to_le_bytes(),
     );
 
-    // 1. two tokens, factory, router
     let supply = 1_000_000 * E18;
-    let deploy =
-        |code: &Vec<u8>, init: Vec<u8>, tag: u8, label: &str, txs: &mut Vec<Value>| -> R<Address> {
+    let resumed = o
+        .get("resume")
+        .ok()
+        .map(|f| -> R<(Plan, Value)> {
+            let p = load_plan(&n, f)?;
+            let v: Value = serde_json::from_slice(&std::fs::read(f).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            Ok((p, v))
+        })
+        .transpose()?;
+    let (plan, p) = if let Some((p, v)) = resumed {
+        eprintln!("resuming with existing contracts {v}");
+        (v, p)
+    } else {
+        // 1. two tokens, factory, router
+        let deploy = |code: &Vec<u8>,
+                      init: Vec<u8>,
+                      tag: u8,
+                      label: &str,
+                      txs: &mut Vec<Value>|
+         -> R<Address> {
             let mut s = salt;
             s[31] = tag;
             let addr = contract_addr(&me, &s, code);
@@ -483,52 +513,55 @@ fn cmd_demo(o: &Opts) -> R<()> {
             txs.push(r);
             Ok(addr)
         };
-    let ta = deploy(
-        &token,
-        cat(&[&le(supply), &le(supply)]),
-        1,
-        "deploy token A",
-        &mut txs,
-    )?;
-    let tb = deploy(
-        &token,
-        cat(&[&le(supply), &le(supply)]),
-        2,
-        "deploy token B",
-        &mut txs,
-    )?;
-    let f = deploy(&factory, vec![], 3, "deploy factory", &mut txs)?;
-    let rt = deploy(&router, f.0.to_vec(), 4, "deploy router", &mut txs)?;
-    let plan = json!({
-        "network": format!("{:?}", n.net), "genesis": n.genesis_hex,
-        "token_a": ta.encode(n.net), "token_b": tb.encode(n.net),
-        "factory": f.encode(n.net), "router": rt.encode(n.net), "trader": me.encode(n.net),
-    });
-    std::fs::write(
-        o.get("plan")?,
-        serde_json::to_vec_pretty(&plan).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    let p = Plan {
-        token_a: ta,
-        token_b: tb,
-        factory: f,
-        router: rt,
-    };
-    eprintln!("plan {plan}");
-
-    // 2. approvals
-    for (t, l) in [(ta, "approve A"), (tb, "approve B")] {
-        let r = n.send(
-            &w,
-            call_action(&t, "approve", cat(&[&rt.0, &le(u128::MAX)])),
-            CALL_GAS,
-            E18 / 20,
-            l,
+        let ta = deploy(
+            &token,
+            cat(&[&le(supply), &le(supply)]),
+            1,
+            "deploy token A",
+            &mut txs,
         )?;
-        ok_receipt(&r)?;
-        txs.push(r);
-    }
+        let tb = deploy(
+            &token,
+            cat(&[&le(supply), &le(supply)]),
+            2,
+            "deploy token B",
+            &mut txs,
+        )?;
+        let f = deploy(&factory, vec![], 3, "deploy factory", &mut txs)?;
+        let rt = deploy(&router, f.0.to_vec(), 4, "deploy router", &mut txs)?;
+        let plan = json!({
+            "network": format!("{:?}", n.net), "genesis": n.genesis_hex,
+            "token_a": ta.encode(n.net), "token_b": tb.encode(n.net),
+            "factory": f.encode(n.net), "router": rt.encode(n.net), "trader": me.encode(n.net),
+        });
+        std::fs::write(
+            o.get("plan")?,
+            serde_json::to_vec_pretty(&plan).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let p = Plan {
+            token_a: ta,
+            token_b: tb,
+            factory: f,
+            router: rt,
+        };
+        eprintln!("plan {plan}");
+
+        // 2. approvals
+        for (t, l) in [(ta, "approve A"), (tb, "approve B")] {
+            let r = n.send(
+                &w,
+                call_action(&t, "approve", cat(&[&rt.0, &le(u128::MAX)])),
+                CALL_GAS,
+                E18 / 20,
+                l,
+            )?;
+            ok_receipt(&r)?;
+            txs.push(r);
+        }
+        (plan, p)
+    };
+    let (ta, tb, f, rt) = (p.token_a, p.token_b, p.factory, p.router);
 
     // 3. liquidity 100k A : 50k B
     let (h, _) = n.tip()?;
