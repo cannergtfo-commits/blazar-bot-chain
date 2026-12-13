@@ -20,7 +20,7 @@ option or a stray argument prints the error and the usage and exits with code 2.
 never starts a default node. `--help`, `--version` and `--print-genesis` start nothing.
 
 Mainnet is refused (`MainnetNotPinned`) until the build pins both
-`params::MAINNET_GENESIS_TIMESTAMP` (pinned: 2026-12-13T21:00:00Z) and
+`params::MAINNET_GENESIS_TIMESTAMP` (set on launch day by `scripts/pin-genesis.sh --timestamp`) and
 `params::MAINNET_GENESIS_MESSAGE` (the launch headline, set on launch day with
 `scripts/pin-genesis.sh`; DECISIONS P-1, docs/BETA-MAINNET-CHECKLIST.md).
 

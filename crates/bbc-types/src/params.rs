@@ -223,9 +223,11 @@ pub const TESTNET_GENESIS_TIMESTAMP: u64 = 1_796_688_000;
 // Changing either after launch is a different chain.
 // =====================================================================================
 
-/// Mainnet (beta) genesis timestamp: **2026-12-13T21:00:00Z** (Sunday 1:00 PM PST),
-/// picked by the owner on 2026-12-08. Nodes refuse `network = "mainnet"` until
-/// [`MAINNET_GENESIS_MESSAGE`] is pinned too.
+/// Mainnet (beta) genesis timestamp (Unix seconds), the owner's launch time. Written by
+/// `scripts/pin-genesis.sh --timestamp EPOCH` together with the headline and the id (the id
+/// commits it); the value in this file is the one the build uses. Nodes refuse
+/// `network = "mainnet"` until [`MAINNET_GENESIS_MESSAGE`] and the id are pinned too.
+// PIN-GENESIS-TIMESTAMP: the next statement is rewritten by scripts/pin-genesis.sh.
 pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some(1_797_195_600);
 
 /// Mainnet genesis headline (Bitcoin-style news headline, picked on launch day).
@@ -471,8 +473,10 @@ mod tests {
 
     #[test]
     fn mainnet_genesis_pin_is_well_formed() {
-        // 2026-12-13T21:00:00Z, the owner's launch time.
-        assert_eq!(MAINNET_GENESIS_TIMESTAMP, Some(1_797_195_600));
+        // The owner's launch time (set by pin-genesis.sh): after the testnet genesis,
+        // before the year 2100.
+        let ts = MAINNET_GENESIS_TIMESTAMP.unwrap();
+        assert!(ts > TESTNET_GENESIS_TIMESTAMP && ts < 4_102_444_800);
         assert!(valid_genesis_message(
             "The Times 03/Jan/2009 Chancellor on brink of second bailout for banks"
         ));

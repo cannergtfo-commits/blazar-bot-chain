@@ -888,15 +888,18 @@ mod tests {
         let d =
             NodeConfig::from_toml("network = \"testnet\"\ngenesis_timestamp = 1800000000").unwrap();
         assert_eq!(d.genesis_time().unwrap(), 1_800_000_000);
-        // Never on mainnet. Mainnet is pinned to 2026-12-13T21:00:00Z, but it starts only
-        // once the headline is pinned too.
-        assert_eq!(p::MAINNET_GENESIS_TIMESTAMP, Some(1_797_195_600));
+        // Never on mainnet. Mainnet has its pinned timestamp, but it starts only once the
+        // headline and id are pinned too.
+        assert!(p::MAINNET_GENESIS_TIMESTAMP.is_some());
         let mn = NodeConfig {
             network: "mainnet".into(),
             ..NodeConfig::default()
         };
         if p::mainnet_launched() {
-            assert_eq!(mn.genesis_time().unwrap(), 1_797_195_600);
+            assert_eq!(
+                Some(mn.genesis_time().unwrap()),
+                p::MAINNET_GENESIS_TIMESTAMP
+            );
         } else {
             assert_eq!(mn.genesis_time(), Err(ConfigError::MainnetNotPinned));
         }

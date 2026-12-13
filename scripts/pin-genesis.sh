@@ -2,7 +2,7 @@
 # Launch-day step: pin the mainnet genesis headline, print the mainnet genesis id, pin that
 # id too, and rebuild the Linux release artifacts + SHA256SUMS.
 #
-#   scripts/pin-genesis.sh "<headline>" [--out DIR] [--force] [--no-test] [--no-build] [--no-commit]
+#   scripts/pin-genesis.sh "<headline>" [--timestamp EPOCH] [--out DIR] [--force] [--no-test] [--no-build] [--no-commit]
 #   scripts/pin-genesis.sh --help
 #
 # Guards (a mistake changes the chain, so the script is strict):
@@ -11,9 +11,15 @@
 #     leading/trailing space;
 #   * the git tree must be clean (tracked files) and MAINNET_GENESIS_MESSAGE must still be
 #     `None`; a re-pin needs --force;
-#   * after the edit, crates/bbc-types/src/params.rs must differ from HEAD ONLY in the two
-#     marked statements (MAINNET_GENESIS_MESSAGE and MAINNET_GENESIS_ID); nothing else in
-#     that file or any other file may change; a failure before the commit restores the file;
+#   * after the edit, crates/bbc-types/src/params.rs must differ from HEAD ONLY in the three
+#     marked statements (MAINNET_GENESIS_TIMESTAMP, MAINNET_GENESIS_MESSAGE and
+#     MAINNET_GENESIS_ID); nothing else in that file or any other file may change (the tests
+#     that mention the timestamp read the constant); a failure before the commit restores
+#     the file;
+#   * --timestamp EPOCH (Unix seconds, digits only) sets the genesis time in the same commit
+#     as the headline and the id (the id commits the timestamp). It must be at most 10
+#     minutes in the past and at most 7 days ahead of now: a genesis time in the past makes
+#     ASERT think the chain is behind schedule (floor difficulty until it catches up);
 #   * a build needs a fresh --out directory (empty or missing), so a pre-pin binary can never
 #     be mixed into the launch release.
 #
@@ -29,19 +35,20 @@
 #    windows-x86_64/ folder into the same release dir, then `scripts/release.sh --sums-only
 #    --out DIR` to refresh SHA256SUMS.
 #
-# The genesis timestamp is pinned separately (MAINNET_GENESIS_TIMESTAMP). Mainnet starts
-# only when message and timestamp are pinned. Starting nodes is a separate, manual step.
+# Without --timestamp the timestamp already in params.rs is kept. Mainnet starts only when
+# timestamp, message and id are pinned. Starting nodes is a separate, manual step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-  echo 'usage: scripts/pin-genesis.sh "<headline>" [--out DIR] [--force] [--no-test] [--no-build] [--no-commit]' >&2
+  echo 'usage: scripts/pin-genesis.sh "<headline>" [--timestamp EPOCH] [--out DIR] [--force] [--no-test] [--no-build] [--no-commit]' >&2
   echo '       (the headline may not start with "-"; see the header of this script)' >&2
 }
-msg=""; have_msg=0; out=""; force=0; do_test=1; do_build=1; do_commit=1
+msg=""; have_msg=0; ts=""; out=""; force=0; do_test=1; do_build=1; do_commit=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo/!p}' "$0"; exit 0 ;;
+    --timestamp) ts="${2:?--timestamp needs Unix seconds}"; shift 2 ;;
     --out) out="${2:?--out needs a dir}"; shift 2 ;;
     --force) force=1; shift ;;
     --no-test) do_test=0; shift ;;
@@ -54,6 +61,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 if [[ $have_msg == 0 || -z "$msg" ]]; then usage; exit 2; fi
+if [[ -n "$ts" ]]; then
+  now="$(date +%s)"
+  if ! [[ "$ts" =~ ^[1-9][0-9]{9}$ ]]; then echo "--timestamp must be Unix seconds (10 digits), got: $ts" >&2; exit 2; fi
+  if (( ts < now - 600 )); then echo "refusing: --timestamp $ts is more than 10 minutes in the past (now $now); ASERT would treat the chain as behind schedule" >&2; exit 2; fi
+  if (( ts > now + 604800 )); then echo "refusing: --timestamp $ts is more than 7 days ahead (now $now)" >&2; exit 2; fi
+fi
 
 params=crates/bbc-types/src/params.rs
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "not a git work tree" >&2; exit 1; }
@@ -96,7 +109,25 @@ open(path, "w", encoding="utf-8").write(src[:m.start()] + new + src[m.end():])
 PY
 }
 
-# Only the two pin statements may differ from HEAD: blank both in the old and new text and
+# Rewrites the MAINNET_GENESIS_TIMESTAMP statement to Some(<BBC_PIN_TS>), grouped with
+# underscores like the rest of the file (1_797_195_600).
+rewrite_ts() {
+  python3 - "$params" <<'PY'
+import os, re, sys
+ts = os.environ["BBC_PIN_TS"]
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+pat = re.compile(r'(// PIN-GENESIS-TIMESTAMP[^\n]*\n)pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some\([0-9_]+\);\n')
+ms = list(pat.finditer(src))
+if len(ms) != 1:
+    sys.exit(f"PIN-GENESIS-TIMESTAMP marker / statement not found exactly once in {path}")
+g = f"{int(ts):,}".replace(",", "_")
+m = ms[0]
+open(path, "w", encoding="utf-8").write(src[:m.start()] + m.group(1) + f"pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some({g});\n" + src[m.end():])
+PY
+}
+
+# Only the three pin statements may differ from HEAD: blank both in the old and new text and
 # compare the rest byte for byte; and no other file may have changed.
 verify_diff() {
   local others
@@ -105,11 +136,12 @@ verify_diff() {
   git show "HEAD:$params" > "$tmpdir/old.rs"
   python3 - "$tmpdir/old.rs" "$params" <<'PY'
 import re, sys
-pat = re.compile(r'(// PIN-GENESIS-(?:MESSAGE|ID)[^\n]*\n)pub const MAINNET_GENESIS_(?:MESSAGE|ID): Option<&str> =\s*(?:None|Some\(\s*"(?:[^"\\]|\\.)*"\s*\));\n')
+pat = re.compile(r'(// PIN-GENESIS-(?:MESSAGE|ID)[^\n]*\n)pub const MAINNET_GENESIS_(?:MESSAGE|ID): Option<&str> =\s*(?:None|Some\(\s*"(?:[^"\\]|\\.)*"\s*\));\n|(// PIN-GENESIS-TIMESTAMP[^\n]*\n)pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some\([0-9_]+\);\n')
 old, new = (open(p, encoding="utf-8").read() for p in sys.argv[1:3])
-bo, bn = pat.sub(lambda m: m.group(1) + "<pin>\n", old), pat.sub(lambda m: m.group(1) + "<pin>\n", new)
-if len(pat.findall(old)) != 2 or len(pat.findall(new)) != 2 or bo != bn:
-    sys.exit("params.rs differs from HEAD outside the two pin statements")
+blank = lambda m: (m.group(1) or m.group(2)) + "<pin>\n"
+bo, bn = pat.sub(blank, old), pat.sub(blank, new)
+if len(pat.findall(old)) != 3 or len(pat.findall(new)) != 3 or bo != bn:
+    sys.exit("params.rs differs from HEAD outside the three pin statements")
 PY
 }
 
@@ -125,6 +157,12 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# 0. The timestamp (optional): written first, because the genesis id commits it.
+if [[ -n "$ts" ]]; then
+  BBC_PIN_TS="$ts" rewrite_ts
+  echo "pinned genesis timestamp: $ts ($(date -u -d "@$ts" '+%Y-%m-%dT%H:%M:%SZ'))"
+fi
 
 # 1. The headline.
 BBC_GENESIS_MSG="$msg" python3 - <<'PY'
@@ -163,7 +201,8 @@ fi
 # 4. Commit. The restore trap stays armed until the commit succeeded (LP-21).
 if [[ $do_commit == 1 ]]; then
   git add "$params"
-  git commit -q -m "launch: pin the mainnet genesis headline and id" \
+  git commit -q -m "launch: pin the mainnet genesis timestamp, headline and id" \
+    -m "MAINNET_GENESIS_TIMESTAMP = $(sed -n 's/^pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = \(.*\);$/\1/p' "$params")" \
     -m "MAINNET_GENESIS_MESSAGE = \"$msg\"" -m "MAINNET_GENESIS_ID = \"$id\"" -- "$params"
   echo "committed $(git rev-parse --short HEAD) (local only; not pushed)"
 fi

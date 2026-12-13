@@ -97,7 +97,10 @@ fn mainnet_pinned_genesis_id_is_the_real_one() {
     }
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["timestamp"], 1_797_195_600u64);
+    assert_eq!(
+        Some(v["timestamp"].as_u64().unwrap()),
+        bbc_types::params::MAINNET_GENESIS_TIMESTAMP
+    );
     assert_eq!(v["genesis_id"], v["pinned_genesis_id"], "{v}");
     assert_eq!(
         bbc_types::params::mainnet_genesis_id().map(|h| h.to_hex()),
@@ -128,7 +131,10 @@ fn print_genesis_matches_the_pinned_networks() {
     if bbc_types::params::mainnet_launched() {
         assert_eq!(o.status.code(), Some(0));
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-        assert_eq!(v["timestamp"], 1_797_195_600u64);
+        assert_eq!(
+            Some(v["timestamp"].as_u64().unwrap()),
+            bbc_types::params::MAINNET_GENESIS_TIMESTAMP
+        );
         let m = bbc_types::params::MAINNET_GENESIS_MESSAGE.unwrap();
         assert_eq!(v["message"], m);
         assert_eq!(

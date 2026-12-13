@@ -74,11 +74,12 @@ scripts/release.sh --sums-only --out /path/to/release/<version>
 
 ## Launch day (beta mainnet)
 
-The genesis time is already pinned (`MAINNET_GENESIS_TIMESTAMP`, 2026-12-13T21:00:00Z).
-The headline is pinned on the day:
+`MAINNET_GENESIS_TIMESTAMP` in the repo is a placeholder (the original 1 PM PST pick, in the
+past for a later launch). The timestamp, headline and id are pinned together on the day, in
+one commit (add `--timestamp EPOCH`, at most 10 minutes in the past; see pin-genesis.sh):
 
 ```sh
-scripts/pin-genesis.sh "<headline, 1-128 printable ASCII characters>" --out /path/to/NEW/release/dir
+scripts/pin-genesis.sh "<headline, 1-128 printable ASCII characters>" --timestamp <unix seconds> --out /path/to/NEW/release/dir
 ```
 
 The release dir must be new or empty (never reuse the pre-pin folder). The script refuses a

@@ -42,7 +42,7 @@ Coinbase maturity 120 blocks.
 
 | Item | What changed |
 |---|---|
-| Genesis time | `MAINNET_GENESIS_TIMESTAMP = Some(1797195600)` = **2026-12-13T21:00:00Z** (Sun 1:00 PM PST), owner's pick |
+| Genesis time | `MAINNET_GENESIS_TIMESTAMP = Some(1797195600)` = 2026-12-13T21:00:00Z (Sun 1:00 PM PST), owner's first pick; **re-pinned at launch** with `pin-genesis.sh --timestamp` (late launch: ASERT floor-difficulty credit equals the delay) |
 | Genesis headline | `MAINNET_GENESIS_MESSAGE` (placeholder `None` until launch day): 1..=128 printable ASCII, committed as the mainnet genesis `mix_hash = H("BBC/v1/genesis-message", msg)`. Mainnet starts only when both are pinned (`mainnet_launched()`), which also unlocks mainnet in the miner (bbc1 payout) and the miner app. Testnet/regtest genesis ids unchanged |
 | Seed | built-in mainnet seed `64.23.185.55:18645` (`default_seeds`, mainnet only). Still firewalled to the owner's IPs: opening UDP 18645 to the public is a separate owner decision |
 | Log rotation | `[log] file / max_file_mb (10) / keep_files (5)` in the node; `mine --log-file / --log-max-mb / --log-keep` in the miner (crate `bbc-logfile`, Windows-safe). systemd: journald limits (docs/NODE.md "Logging") |

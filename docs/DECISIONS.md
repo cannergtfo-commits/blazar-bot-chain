@@ -387,7 +387,8 @@ overturn any of these before launch.
 
 ### P-3 Beta mainnet genesis: pinned time, launch-day headline in `mix_hash` (2026-12-08)
 * `MAINNET_GENESIS_TIMESTAMP = Some(1_797_195_600)` (2026-12-13T21:00:00Z), the owner's
-  launch time. Mainnet still starts only when `MAINNET_GENESIS_MESSAGE` is pinned too
+  first pick; for a later launch it is re-pinned with the headline and id by
+  `pin-genesis.sh --timestamp` (one commit, three statements, params.rs only; P-5). Mainnet still starts only when `MAINNET_GENESIS_MESSAGE` is pinned too
   (`params::mainnet_launched()`); the node, the miner (`bbc1` payout, mainnet params) and
   the miner app all use that one gate.
 * The headline (Bitcoin-style) is committed in the genesis header's `mix_hash` =
