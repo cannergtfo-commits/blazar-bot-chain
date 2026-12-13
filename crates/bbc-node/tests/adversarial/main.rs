@@ -136,7 +136,7 @@ fn pin(root: &Path, args: &[&str]) -> (bool, String) {
         std::fs::copy(&script, sdir.join("pin-genesis.sh")).unwrap();
         std::fs::write(
             &params,
-            "// PIN-GENESIS-MESSAGE: the next statement is rewritten by scripts/pin-genesis.sh.\npub const MAINNET_GENESIS_MESSAGE: Option<&str> = None;\n\n// PIN-GENESIS-ID: the next statement is rewritten by scripts/pin-genesis.sh.\npub const MAINNET_GENESIS_ID: Option<&str> = None;\n",
+            "// PIN-GENESIS-TIMESTAMP: the next statement is rewritten by scripts/pin-genesis.sh.\npub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some(1_797_195_600);\n\n// PIN-GENESIS-MESSAGE: the next statement is rewritten by scripts/pin-genesis.sh.\npub const MAINNET_GENESIS_MESSAGE: Option<&str> = None;\n\n// PIN-GENESIS-ID: the next statement is rewritten by scripts/pin-genesis.sh.\npub const MAINNET_GENESIS_ID: Option<&str> = None;\n",
         )
         .unwrap();
         let stub = bin.join("cargo");
@@ -185,6 +185,40 @@ fn pin(root: &Path, args: &[&str]) -> (bool, String) {
     (o.status.success(), after)
 }
 
+/// `--timestamp` is the third pin statement: written with the headline and id, refused when
+/// it is stale, malformed or far ahead, and the diff guard still allows nothing else.
+#[test]
+fn pin_genesis_timestamp_option() {
+    let d = tmp("pin-ts");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for bad in [now - 3600, now + 30 * 86_400] {
+        let (ok, s) = pin(&d, &["Real headline", "--timestamp", &bad.to_string()]);
+        assert!(!ok, "timestamp {bad} must be refused");
+        assert!(
+            s.contains("= None;") && s.contains("Some(1_797_195_600)"),
+            "{s}"
+        );
+    }
+    let (ok, _) = pin(&d, &["Real headline", "--timestamp", "12abc"]);
+    assert!(!ok);
+    let t = now + 300;
+    let (ok, s) = pin(&d, &["Real headline", "--timestamp", &t.to_string()]);
+    assert!(ok, "valid timestamp refused");
+    let g = {
+        let x = t.to_string();
+        format!("{}_{}_{}", &x[..1], &x[1..4], &x[4..7]) + "_" + &x[7..]
+    };
+    assert!(
+        s.contains(&format!("Option<u64> = Some({g});")),
+        "timestamp not written: {s}"
+    );
+    assert!(s.contains("Some(\"Real headline\")"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// LP-06 / LP-07 (fixed): a dash argument is never the headline, a pinned headline needs
 /// --force to change, and quoting stays inert.
 #[test]
@@ -194,10 +228,12 @@ fn finding_lp06_lp07_pin_genesis_script() {
         let (ok, s) = pin(&d, &[dash]);
         println!(
             "`pin-genesis.sh {dash}` ok={ok}: {}",
-            s.lines().nth(1).unwrap()
+            s.lines()
+                .find(|l| l.contains("MAINNET_GENESIS_MESSAGE"))
+                .unwrap()
         );
         assert!(
-            s.contains("= None;") && !s.contains("Some("),
+            s.contains("= None;") && !s.contains("Some(\""),
             "{dash} must not pin"
         );
         if dash != "--help" && dash != "-h" {
@@ -242,7 +278,12 @@ fn finding_lp06_lp07_pin_genesis_script() {
     let nasty = "a \"quoted\" \\ back $(touch /tmp/lp-pwned) `id` ; x";
     let (ok, s) = pin(&d2, &[nasty]);
     assert!(ok);
-    println!("nasty headline literal: {}", s.lines().nth(1).unwrap());
+    println!(
+        "nasty headline literal: {}",
+        s.lines()
+            .find(|l| l.contains("MAINNET_GENESIS_MESSAGE"))
+            .unwrap()
+    );
     assert!(s.contains(r#"Some("a \"quoted\" \\ back $(touch /tmp/lp-pwned) `id` ; x")"#));
     assert!(!Path::new("/tmp/lp-pwned").exists());
     // Non-ASCII / control bytes / edge spaces / leading dash are refused (params.rs stays None).
