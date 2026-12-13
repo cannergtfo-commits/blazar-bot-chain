@@ -128,7 +128,10 @@ fn max_reorg_depth_defaults() {
         t.limits.recommended_confirmations(),
         100 + CONFIRMATION_MARGIN
     );
-    assert!(bbc_node::NodeConfig::from_toml("network = \"mainnet\"").is_err());
+    assert_eq!(
+        bbc_node::NodeConfig::from_toml("network = \"mainnet\"").is_err(),
+        !bbc_types::params::mainnet_launched()
+    );
 }
 
 /// ML-DSA-65 sighash: a signature over the signing message for (chain, genesis) never

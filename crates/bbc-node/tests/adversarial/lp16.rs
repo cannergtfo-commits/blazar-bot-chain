@@ -24,25 +24,29 @@ fn lp17_lp19_unpinned_mainnet_refuses_and_leaves_nothing_on_disk() {
         ),
     )
     .unwrap();
-    let o = Command::new(BIN)
-        .args([
-            "--config",
-            d.join("node.toml").to_str().unwrap(),
-            "--network",
-            "mainnet",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&o.stderr);
-    println!("mainnet start: {:?} {err}", o.status.code());
+    // A launched build would START a real mainnet node here (and block forever dialling the
+    // seed), so the refusal check only runs on a not-yet-pinned build.
     if !launched {
-        assert!(!o.status.success());
-        assert!(
-            err.contains("not launched") || err.contains("not pinned"),
-            "{err}"
-        );
-        assert!(!data.exists(), "refused start created the data dir");
+        let o = Command::new(BIN)
+            .args([
+                "--config",
+                d.join("node.toml").to_str().unwrap(),
+                "--network",
+                "mainnet",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        println!("mainnet start: {:?} {err}", o.status.code());
+        if !launched {
+            assert!(!o.status.success());
+            assert!(
+                err.contains("not launched") || err.contains("not pinned"),
+                "{err}"
+            );
+            assert!(!data.exists(), "refused start created the data dir");
+        }
     }
     // --print-genesis: refused unless timestamp and headline are pinned
     let o = Command::new(BIN)

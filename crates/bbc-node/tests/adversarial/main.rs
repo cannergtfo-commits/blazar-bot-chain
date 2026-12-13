@@ -308,4 +308,5 @@ fn finding_lp06_lp07_pin_genesis_script() {
 }
 
 mod lp16;
+mod pinverify;
 mod recheck;
