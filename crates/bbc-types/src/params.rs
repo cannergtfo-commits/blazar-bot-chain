@@ -228,14 +228,16 @@ pub const TESTNET_GENESIS_TIMESTAMP: u64 = 1_796_688_000;
 /// commits it); the value in this file is the one the build uses. Nodes refuse
 /// `network = "mainnet"` until [`MAINNET_GENESIS_MESSAGE`] and the id are pinned too.
 // PIN-GENESIS-TIMESTAMP: the next statement is rewritten by scripts/pin-genesis.sh.
-pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some(1_797_195_600);
+pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some(1_797_206_400);
 
 /// Mainnet genesis headline (Bitcoin-style news headline, picked on launch day).
 /// `None` = **PLACEHOLDER, not pinned**: mainnet stays refused. Committed into the genesis
 /// id as the genesis header's `mix_hash` = `H("BBC/v1/genesis-message", message)`
 /// ([`genesis_message_commitment`]); 1..=[`GENESIS_MESSAGE_MAX`] printable ASCII bytes.
 // PIN-GENESIS-MESSAGE: the next statement is rewritten by scripts/pin-genesis.sh.
-pub const MAINNET_GENESIS_MESSAGE: Option<&str> = None;
+pub const MAINNET_GENESIS_MESSAGE: Option<&str> = Some(
+    "CNBC 13/Dec/2026 What is neuralese? Why Microsoft is worried about how AI agents communicate",
+);
 
 /// Mainnet genesis id (64 lowercase hex digits) that this build expects: the node refuses to
 /// start on mainnet with a different genesis, and the miner refuses templates from a node
@@ -243,7 +245,8 @@ pub const MAINNET_GENESIS_MESSAGE: Option<&str> = None;
 /// it from [`MAINNET_GENESIS_MESSAGE`] and checks it with the tests). It is NOT part of the
 /// genesis itself.
 // PIN-GENESIS-ID: the next statement is rewritten by scripts/pin-genesis.sh.
-pub const MAINNET_GENESIS_ID: Option<&str> = None;
+pub const MAINNET_GENESIS_ID: Option<&str> =
+    Some("738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd");
 
 /// Longest genesis headline, in bytes.
 pub const GENESIS_MESSAGE_MAX: usize = 128;
