@@ -181,13 +181,30 @@ fn empty_coinbase_follows_official_subsidy_boundaries() {
     }
     Job::from_work(&work(&rt, era15, &[]), &pol_rt).expect("regtest era 15 empty");
 
-    // Mainnet is not in official_params: an empty coinbase is refused (fail closed).
+    // Before the pin, mainnet is not in official_params: an empty coinbase is refused (fail
+    // closed). In a pinned (launch) build mainnet follows its official schedule: slow start
+    // keeps the subsidy of heights 1-3 below the dust floor, so an empty coinbase is legitimate
+    // there, and a height whose subsidy reaches the floor still refuses it.
     let mn = ChainParams::mainnet();
-    let e = Job::from_work(&work(&mn, 1, &[]), &policy_for(&mn)).expect_err("mainnet empty");
-    assert!(
-        matches!(e, MinerError::BadWork(ref m) if m.contains("unknown network") || m.contains("dust floor")),
-        "{e:?}"
-    );
+    if bbc_types::params::mainnet_launched() {
+        for h in [1u64, 2, 3] {
+            assert!(block_reward(&mn, h) < DUST, "mainnet h{h} slow start");
+            Job::from_work(&work(&mn, h, &[]), &policy_for(&mn))
+                .unwrap_or_else(|e| panic!("pinned mainnet h{h} empty (subsidy below dust): {e:?}"));
+        }
+        for h in [4u64, 5, 100] {
+            assert!(block_reward(&mn, h) >= DUST, "mainnet h{h}");
+            dust_err(Job::from_work(&work(&mn, h, &[]), &policy_for(&mn)).expect_err("mainnet empty"));
+        }
+        Job::from_work(&work(&mn, era15, &[]), &policy_for(&mn))
+            .expect("pinned mainnet era 15 empty (subsidy below dust)");
+    } else {
+        let e = Job::from_work(&work(&mn, 1, &[]), &policy_for(&mn)).expect_err("mainnet empty");
+        assert!(
+            matches!(e, MinerError::BadWork(ref m) if m.contains("unknown network") || m.contains("dust floor")),
+            "{e:?}"
+        );
+    }
 }
 
 /// TD2-a: a non-empty output below the dust floor (including zero) is refused by
