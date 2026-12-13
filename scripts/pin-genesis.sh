@@ -97,7 +97,7 @@ path = sys.argv[1]
 src = open(path, encoding="utf-8").read()
 pat = re.compile(
     r'(// ' + re.escape(mark) + r'[^\n]*\n)pub const ' + re.escape(name) + r': Option<&str> =\s*'
-    r'(None|Some\(\s*"(?:[^"\\]|\\.)*"\s*\));\n')
+    r'(None|Some\(\s*"(?:[^"\\]|\\.)*"\s*,?\s*\));\n')
 ms = list(pat.finditer(src))
 if len(ms) != 1:
     sys.exit(f"{mark} marker / statement not found exactly once in {path}")
@@ -136,7 +136,7 @@ verify_diff() {
   git show "HEAD:$params" > "$tmpdir/old.rs"
   python3 - "$tmpdir/old.rs" "$params" <<'PY'
 import re, sys
-pat = re.compile(r'(// PIN-GENESIS-(?:MESSAGE|ID)[^\n]*\n)pub const MAINNET_GENESIS_(?:MESSAGE|ID): Option<&str> =\s*(?:None|Some\(\s*"(?:[^"\\]|\\.)*"\s*\));\n|(// PIN-GENESIS-TIMESTAMP[^\n]*\n)pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some\([0-9_]+\);\n')
+pat = re.compile(r'(// PIN-GENESIS-(?:MESSAGE|ID)[^\n]*\n)pub const MAINNET_GENESIS_(?:MESSAGE|ID): Option<&str> =\s*(?:None|Some\(\s*"(?:[^"\\]|\\.)*"\s*,?\s*\));\n|(// PIN-GENESIS-TIMESTAMP[^\n]*\n)pub const MAINNET_GENESIS_TIMESTAMP: Option<u64> = Some\([0-9_]+\);\n')
 old, new = (open(p, encoding="utf-8").read() for p in sys.argv[1:3])
 blank = lambda m: (m.group(1) or m.group(2)) + "<pin>\n"
 bo, bn = pat.sub(blank, old), pat.sub(blank, new)
