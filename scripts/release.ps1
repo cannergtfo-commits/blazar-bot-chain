@@ -45,6 +45,20 @@ Remove-Item -Force $tar
 
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { "$env:USERPROFILE\.rustup" }
+# Any cargo config file can change the output (rustc wrapper, rustflags, [profile.release],
+# [env], [target.*] linker, [source], [patch]; LP-18, LP-25): refuse one in CARGO_HOME,
+# ~\.cargo, or a .cargo folder in the source dir, the work dir or any of their parents.
+$cfgDirs = @($cargoHome, "$env:USERPROFILE\.cargo")
+foreach ($start in @($src, $Work)) {
+    $d = $start
+    while ($d) { $cfgDirs += (Join-Path $d ".cargo"); $d = Split-Path -Parent $d }
+}
+foreach ($dir in $cfgDirs) {
+    foreach ($n in "config", "config.toml") {
+        $c = Join-Path $dir $n
+        if (Test-Path -LiteralPath $c) { Write-Host "refusing: cargo config file $c exists (it could change the build); move it away or use a clean CARGO_HOME"; exit 1 }
+    }
+}
 # rustc applies the LAST matching prefix: general first, specific after.
 $env:RUSTFLAGS = "--remap-path-prefix=$Work=/work --remap-path-prefix=$src=/bbc --remap-path-prefix=$tgt=/target --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$rustupHome=/rustup -C link-arg=/Brepro"
 # Build with only our settings: no ambient flags / wrappers.

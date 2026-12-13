@@ -283,6 +283,52 @@ fn lp08_lp09_release_script_without_eval_and_clean_env() {
         refused && !envdump.exists(),
         "LP-18 fixed? the dotted key must be refused"
     );
+    // LP-25: ANY cargo config file is refused (profile, [env], [target], ancestors), not
+    // only the wrapper / rustflags keys.
+    for (i, (dir, body)) in [
+        ("cargo-home", "[profile.release]\nopt-level = 0\n"),
+        ("cargo-home", "[env]\nCC = \"/tmp/evil-cc\"\n"),
+        (
+            "cargo-home",
+            "[target.x86_64-unknown-linux-musl]\nlinker = \"/tmp/evil\"\n",
+        ),
+        ("anc/.cargo", "[profile.release]\nopt-level = 0\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ch2 = root.join(format!("ch25-{i}"));
+        let cfgdir = if dir == "cargo-home" {
+            ch2.clone()
+        } else {
+            root.join(format!("anc{i}/.cargo"))
+        };
+        std::fs::create_dir_all(&ch2).unwrap();
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("config.toml"), body).unwrap();
+        let w = if dir == "cargo-home" {
+            root.join(format!("w25-{i}"))
+        } else {
+            root.join(format!("anc{i}/work"))
+        };
+        let _ = std::fs::remove_file(&envdump);
+        let o = Command::new("bash")
+            .arg(&script)
+            .args(["--allow-dirty", "--out"])
+            .arg(root.join(format!("out25-{i}")))
+            .arg("--work")
+            .arg(&w)
+            .env("PATH", &path)
+            .env("BBC_ZIG", bin.join("zig"))
+            .env("CARGO_HOME", &ch2)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("refusing") && !envdump.exists(),
+            "LP-25 case {i} not refused: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
     // And the build env blanks the wrapper variables (empty = disabled).
     let text = std::fs::read_to_string(&script).unwrap();
     assert!(text.contains("\"RUSTC_WRAPPER=\"") && text.contains("\"RUSTC_WORKSPACE_WRAPPER=\""));

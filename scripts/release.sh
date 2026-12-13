@@ -113,14 +113,26 @@ tgt="$work/target"
 # rustc applies the LAST matching prefix: general first, specific after.
 remap="--remap-path-prefix=$work=/work --remap-path-prefix=$src=/bbc --remap-path-prefix=$tgt=/target --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup"
 common=(--locked --release --config profile.release.strip=true)
-# Cargo / rustc configuration that could change the output: a rustc wrapper in a cargo config
-# file would run on every compile. (RUSTFLAGS from the environment overrides config rustflags.)
-for c in "$cargo_home/config" "$cargo_home/config.toml" "$HOME/.cargo/config" "$HOME/.cargo/config.toml"; do
-  # Plain key at line start or the dotted form `build.rustc-wrapper = ...` (LP-18).
-  if [[ -f "$c" ]] && grep -qE '^[[:space:]]*(build\.)?(rustc-wrapper|rustc-workspace-wrapper|rustflags)[[:space:]]*=' "$c"; then
-    echo "refusing: $c sets rustc-wrapper / rustflags; use a clean CARGO_HOME for release builds" >&2
-    exit 1
-  fi
+# Cargo configuration that could change the output (LP-18, LP-25): ANY cargo config file can
+# (rustc wrapper, rustflags, [profile.release], [env] CC=..., [target.*] linker, [source],
+# [patch]), so none may exist where cargo would read it: $CARGO_HOME, ~/.cargo, and a
+# `.cargo/config(.toml)` in the source dir, the work dir or any of their ancestors.
+# (RUSTFLAGS from the environment overrides config rustflags; the env -i list below clears the rest.)
+cargo_cfg_dirs=("$cargo_home" "$HOME/.cargo")
+for d in "$src" "$work"; do
+  while :; do
+    cargo_cfg_dirs+=("$d/.cargo")
+    [[ "$d" == / || -z "$d" ]] && break
+    d="$(dirname "$d")"
+  done
+done
+for dir in "${cargo_cfg_dirs[@]}"; do
+  for c in "$dir/config" "$dir/config.toml"; do
+    if [[ -e "$c" ]]; then
+      echo "refusing: cargo config file $c exists (it could change the build: profile, env, linker, wrapper, flags, sources); move it away or use a clean CARGO_HOME and a work dir with no .cargo in its path" >&2
+      exit 1
+    fi
+  done
 done
 # The build runs in an empty environment plus this allow-list: no ambient RUSTFLAGS,
 # CARGO_ENCODED_RUSTFLAGS, RUSTC_WRAPPER, CARGO_BUILD_*, CC/CFLAGS ... can leak in.
