@@ -329,7 +329,7 @@ fn send_bin(args: &[&str], stdin: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let _ = c.stdin.take().unwrap().write_all(stdin.as_bytes()); // the child may exit first (EPIPE)
     let o = c.wait_with_output().unwrap();
     (
         o.status.code().unwrap_or(-1),
