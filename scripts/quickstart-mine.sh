@@ -108,9 +108,17 @@ done
 mkdir -p "$DIR/bin" "$DIR/data"
 chmod 700 "$DIR" "$DIR/bin" "$DIR/data"
 
+# Temp download file: removed on any exit, including Ctrl+C and kill. Stale ones from an
+# earlier interrupted run are removed here (plain files only).
+TMP_DL=""
+trap 'rm -f "$TMP_DL"' EXIT
+trap 'exit 130' INT TERM HUP
+find "$DIR/bin" -maxdepth 1 -type f -name '.dl.*' -delete 2>/dev/null || true
+
 fetch_verified() { # asset sha256
   local asset="$1" want="$2" path="$DIR/bin/$1" got tmp
   [ ! -L "$path" ] || die "$path is a symlink. Refusing to use it; remove it and run again."
+  [ ! -e "$path" ] || [ -f "$path" ] || die "$path exists but is not a regular file. Refusing to use it; remove it and run again."
   if [ -f "$path" ]; then
     got="$(sha256sum "$path" | cut -d' ' -f1)"
     if [ "$got" = "$want" ]; then echo "ok (already downloaded, sha256 matches): $asset"; return 0; fi
@@ -120,6 +128,7 @@ fetch_verified() { # asset sha256
   # fresh, unpredictable temp file in the same directory (mktemp creates it exclusively,
   # so it is never a symlink), then renamed into place only after the hash matches
   tmp="$(mktemp "$DIR/bin/.dl.XXXXXX")" || die "could not create a temporary file in $DIR/bin"
+  TMP_DL="$tmp"
   curl -fL --proto '=https' --tlsv1.2 --retry 3 -sS -o "$tmp" "$BASE/$asset" \
     || { rm -f "$tmp"; die "download failed: $BASE/$asset"; }
   got="$(sha256sum "$tmp" | cut -d' ' -f1)"
@@ -128,8 +137,10 @@ fetch_verified() { # asset sha256
     die "SHA-256 mismatch for $asset (got $got, expected $want). Refusing to run it."
   fi
   [ ! -L "$path" ] || { rm -f "$tmp"; die "$path is a symlink. Refusing to replace it."; }
+  [ ! -e "$path" ] || [ -f "$path" ] || { rm -f "$tmp"; die "$path is not a regular file. Refusing to replace it."; }
   chmod 0755 "$tmp"
   mv -f "$tmp" "$path"
+  TMP_DL=""
   echo "ok (sha256 matches): $asset"
 }
 
@@ -198,6 +209,7 @@ fi
 
 NODE_PID=""
 cleanup() {
+  rm -f "$TMP_DL"
   if [ -n "$NODE_PID" ] && kill -0 "$NODE_PID" 2>/dev/null; then
     echo "stopping the node (pid $NODE_PID)"
     kill "$NODE_PID" 2>/dev/null || true

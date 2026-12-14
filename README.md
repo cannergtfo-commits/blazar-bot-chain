@@ -41,7 +41,7 @@ values, starts a node, checks the genesis id, waits for sync and mines to **your
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
-sha256sum quickstart-mine.sh     # must be 616c9d4147220d810b07f4bdd19286ff4726dd7d54ed25ced467aebb0ee846f7
+sha256sum quickstart-mine.sh     # must be 2ba8bcf6ab981529a82b47ceb066ade72394dc9100a94047fe66d5d23de77bdc
 less quickstart-mine.sh          # read it first
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2
 ```
