@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# quickstart-mine.sh: start CPU mining on BBC mainnet (Linux x86_64) in about a minute.
+# quickstart-mine.sh: set up CPU mining on BBC mainnet (Linux x86_64) in about a minute.
 #
 #   scripts/quickstart-mine.sh --address bbc1... [--threads N] [--dir DIR]
 #
@@ -37,6 +37,7 @@ P2P_PORT=18645
 MAX_SECONDS=""
 SYNC_TIMEOUT=900
 DOWNLOAD_ONLY=0
+MINE_BEFORE_SYNC=0
 
 usage() {
   cat <<'EOF'
@@ -44,11 +45,15 @@ Usage: quickstart-mine.sh --address bbc1... [options]
 
   --address ADDR      your mainnet payout address (bbc1...). Required, never generated here.
   --threads N         CPU threads to mine with (default 1)
-  --dir DIR           where files and chain data live (default ~/bbc-mainnet)
+  --dir DIR           where files and chain data live (default ~/bbc-mainnet). Letters,
+                      digits and . _ - / + : = @ % , only. An existing node.toml here is
+                                          An existing node.toml here is reused only if it is the one this
+                      script wrote for the same ports; otherwise the script refuses.
   --rpc-port N        local node RPC port, loopback only (default 8645)
   --p2p-port N        UDP port the node listens on (default 18645)
   --max-seconds S     stop mining after S seconds (default: until Ctrl+C)
-  --sync-timeout S    give up waiting for the node to catch up after S seconds (default 900)
+  --sync-timeout S    stop waiting for the node to catch up after S seconds (default 900)
+  --mine-before-sync  if the node has not caught up by then, mine anyway (default: stop)
   --download-only     download and verify the two binaries, then exit
   -h, --help          this text
 EOF
@@ -66,6 +71,7 @@ while [ $# -gt 0 ]; do
     --max-seconds) [ $# -ge 2 ] || die "--max-seconds needs a value"; MAX_SECONDS="$2"; shift 2 ;;
     --sync-timeout) [ $# -ge 2 ] || die "--sync-timeout needs a value"; SYNC_TIMEOUT="$2"; shift 2 ;;
     --download-only) DOWNLOAD_ONLY=1; shift ;;
+    --mine-before-sync) MINE_BEFORE_SYNC=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
   esac
@@ -79,7 +85,7 @@ if [ -n "$MAX_SECONDS" ]; then
   case "$MAX_SECONDS" in ''|*[!0-9]*) die "--max-seconds needs a number" ;; esac
 fi
 
-[ "$(uname -s)" = "Linux" ] || die "this script is for Linux; on Windows see README.md ('Mine BBC on a CPU in 60 seconds')"
+[ "$(uname -s)" = "Linux" ] || die "this script is for Linux; on Windows see README.md ('Set up CPU mining in about a minute')"
 case "$(uname -m)" in x86_64|amd64) ;; *) die "this script only has x86_64 binaries (found $(uname -m))" ;; esac
 command -v curl >/dev/null || die "curl is required"
 command -v sha256sum >/dev/null || die "sha256sum is required"
@@ -90,6 +96,11 @@ if [ "$DOWNLOAD_ONLY" -eq 0 ]; then
   printf '%s' "$ADDRESS" | grep -Eq '^bbc1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38,90}$' \
     || die "'$ADDRESS' does not look like a BBC mainnet address (bbc1...)"
 fi
+
+[ -n "$DIR" ] || die "--dir must not be empty"
+case "$DIR" in
+  *[!A-Za-z0-9._/+:=@%,-]*) die "--dir may only contain letters, digits and . _ - / + : = @ % , (got: $DIR)" ;;
+esac
 
 mkdir -p "$DIR/bin" "$DIR/data"
 chmod 700 "$DIR" "$DIR/data"
@@ -130,15 +141,24 @@ rpc_call() { # method params-json
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" "$RPC"
 }
 
-if curl -s -m 2 "http://127.0.0.1:$RPC_PORT/health" >/dev/null 2>&1; then
-  die "something already answers on 127.0.0.1:$RPC_PORT. Stop it or pick --rpc-port."
+# Busy-port check: (1) a TCP connect to the port, (2) the listener list from ss, if present.
+# Anything listening there means stop, even if it does not answer /health.
+port_busy() { # port
+  local p="$1"
+  if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then return 0; fi
+  if command -v ss >/dev/null 2>&1; then
+    if ss -Hltn 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]\$p\$"; then return 0; fi
+  fi
+  if curl -s -m 2 "http://127.0.0.1:$p/health" >/dev/null 2>&1; then return 0; fi
+  return 1
+}
+if port_busy "$RPC_PORT"; then
+  die "port 127.0.0.1:$RPC_PORT is already in use. Stop what is using it or pick --rpc-port."
 fi
 
 CONF="$DIR/node.toml"
-if [ -e "$CONF" ]; then
-  echo "using existing $CONF (not overwritten)"
-else
-  cat > "$CONF" <<EOF
+write_conf() { # $1 = file
+  cat > "$1" <<EOF
 network = "mainnet"
 data_dir = "$DIR/data"
 p2p_bind = "0.0.0.0:$P2P_PORT"
@@ -148,6 +168,24 @@ rpc_allow_writes = true   # lets the miner on THIS machine submit blocks; the RP
 [log]
 file = "node.log"         # inside data_dir
 EOF
+}
+if [ -L "$CONF" ]; then
+  die "$CONF is a symlink. Refusing to use it."
+elif [ -e "$CONF" ]; then
+  # Reuse an existing config only if it is exactly what this script writes for these
+  # settings (so a second run in the same folder works). Anything edited or foreign is
+  # refused; it is never overwritten.
+  EXPECTED="$CONF.expected.$$"
+  write_conf "$EXPECTED"
+  if cmp -s "$EXPECTED" "$CONF"; then
+    rm -f "$EXPECTED"
+    echo "using existing $CONF (identical to the one this script writes)"
+  else
+    rm -f "$EXPECTED"
+    die "$CONF exists and differs from the config this script would write (other network, ports or settings). Not changing it. Move it away, or use another --dir / matching --rpc-port and --p2p-port."
+  fi
+else
+  write_conf "$CONF"
 fi
 
 NODE_PID=""
@@ -204,7 +242,11 @@ done
 if [ "$synced" -eq 1 ]; then
   echo "node is caught up at height $h"
 else
-  echo "warning: the node has not caught up after $SYNC_TIMEOUT s; mining anyway (blocks may come out stale)" >&2
+  if [ "$MINE_BEFORE_SYNC" -eq 1 ]; then
+    echo "warning: the node has not caught up after $SYNC_TIMEOUT s; mining anyway because --mine-before-sync was given (blocks may come out stale)" >&2
+  else
+    die "the node has not caught up after $SYNC_TIMEOUT s. Not mining (a stale tip wastes work). Check the network, raise --sync-timeout, or pass --mine-before-sync."
+  fi
 fi
 
 echo "mining to $ADDRESS on $THREADS CPU thread(s). Press Ctrl+C to stop."

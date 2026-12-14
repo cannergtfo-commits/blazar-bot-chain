@@ -57,13 +57,16 @@ Fastest path on Linux x86_64 (never creates a key; you pass an address):
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
+sha256sum quickstart-mine.sh     # must be 4a68badb5eea5a232321410077be2b1eac9944ac73f76f51879b877e8e28fb6f
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2     # add --max-seconds 600 to bound it
 ```
+
+The link resolves only after this branch is on `main`. If the sha256 differs, do not run the file.
 
 It downloads the pinned CPU binaries, verifies sha256, writes `node.toml`, starts the node,
 checks chain id and genesis id, waits until the tip is recent, then runs
 `bbc-miner mine --backend cpu --genesis-hash <pinned>`. Manual steps for Linux and Windows are in
-[README.md](README.md#mine-bbc-on-a-cpu-in-60-seconds).
+[README.md](README.md#set-up-cpu-mining-in-about-a-minute).
 
 Verified miner CLI (`bbc-miner --help`):
 
@@ -91,7 +94,7 @@ Expected hashes per block = 2^256 / target. At launch the target sat at its easi
 about 120 H/s per CPU thread (`bbc-miner bench --backend cpu --threads 2` gave 241 H/s). That is
 roughly a year per block for one thread and about a month for 16 threads, and longer as more
 miners join. One gaming GPU reaches about 17 MH/s. Block rewards are also tiny early on
-(height 50 pays about 0.0012 BBC) because of the linear ramp. **CPU mining is participation, not a
+(height 50 pays about 0.00145 BBC) because of the linear ramp. **CPU mining is participation, not a
 reliable way to earn gas.** No earnings, price or value is promised. Measure with `bench` and
 compute your own estimate.
 
@@ -132,7 +135,10 @@ curl -s -X POST $API/api/wallet/create -H "$H1" -H "$H2" \
      -d "{\"password\":\"$PW\",\"confirm\":\"$PW\",\"saved\":true}" >/dev/null
 curl -s $API/api/state -H "$H1" | grep -o '"address":"[^"]*"' | head -1       # your bbc1… address
 kill %1                                                                    # stop the app
+rm -f "$D/ui.out"                                                          # holds the one-time nonce; delete it
 ```
+
+Afterwards delete `$D/ui.out` (done by the last line). Keep `$D/wallet.pw` and the keystore private and backed up.
 
 3. **Your own keys**: generate an ML-DSA-65 key with your own tooling; `crates/bbc-sdk` has the
    address derivation and signing helpers (Rust only; no JS/Python SDK yet).

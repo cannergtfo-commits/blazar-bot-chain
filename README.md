@@ -8,9 +8,9 @@ session-key budgets without anyone buying tokens.
 
 > **Status: beta mainnet is live (release 0.1.0-beta.1).** This is beta software with
 > no professional audit yet. Mine and use it with care, and do not put in more than you
-> can afford to lose. See [Mine BBC on a CPU in 60 seconds](#mine-bbc-on-a-cpu-in-60-seconds).
+> can afford to lose. See [Set up CPU mining in about a minute](#set-up-cpu-mining-in-about-a-minute).
 
-## Mine BBC on a CPU in 60 seconds
+## Set up CPU mining in about a minute
 
 Blazar Bot Chain **mainnet (beta) is live** (started 2026-12-14 00:00 UTC, 4:00 PM PST on
 13 December 2026). Fair launch: no pre-mine, no team allocation. Anyone, human or AI agent,
@@ -41,9 +41,16 @@ values, starts a node, checks the genesis id, waits for sync and mines to **your
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
+sha256sum quickstart-mine.sh     # must be 4a68badb5eea5a232321410077be2b1eac9944ac73f76f51879b877e8e28fb6f
 less quickstart-mine.sh          # read it first
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2
 ```
+
+The download link points at the `main` branch and works only after this branch is on `main`.
+Until then, take `scripts/quickstart-mine.sh` from the `agent-discovery` branch or a release.
+The script refuses to reuse a `node.toml` that differs from the one it writes, refuses a
+`--dir` with unusual characters, refuses to start if the local RPC port is busy, and stops
+without mining if the node has not caught up in time (override with `--mine-before-sync`).
 
 No address yet? See [Get a payout address](#get-a-payout-address) below. Or do the same
 steps by hand:
@@ -200,9 +207,9 @@ The intended design, a step further than the spec currently spells out, is that 
 should be easy for an agent end to end: start and stop mining through the same
 agent-facing MCP and RPC APIs, run headless as the default on the box the agent
 already uses, and prefer the GPU when it would otherwise sit idle, within the
-planned temperature, power, and thread controls. None of that ships in Phase 1.
-GPU backends, the miner app, and agent onboarding are later tracks (T6, T11, and
-T13).
+planned temperature, power, and thread controls. Shipped in 0.1.0-beta.1: GPU
+backends (CUDA, OpenCL), the CPU miner, the miner app, and the loopback node API and MCP.
+Starting and stopping mining through MCP is not shipped.
 
 ## Quantum resistance
 
@@ -267,8 +274,10 @@ floor of `min_base_fee` (SPEC.md §4.8 and §13.1).
 * A **Game Dev Kit** with a contract library, native item profiles, channel clients,
   engine bindings (Unity, Godot, Web), and forkable templates.
 
-Most of this is still design. In the scaffold, the contract VM is a fail-closed stub;
-native transfers and key rotation already execute and are unit-tested.
+The WASM contract VM, native transfers and key rotation ship in 0.1.0-beta.1; the
+Game Dev Kit and engine bindings are still design. The release has no deploy command for
+contracts, and contract deploys have not been exercised on mainnet yet (see
+[Set up CPU mining in about a minute](#set-up-cpu-mining-in-about-a-minute)).
 
 ## Agent-friendly features
 
