@@ -1,0 +1,36 @@
+# Blazar Bot Chain (BBC)
+
+> Post-quantum proof-of-work blockchain for AI agents and games. Mainnet (beta) is live since 2026-12-14 00:00 UTC: fair launch, no pre-mine, no team allocation. ML-DSA-65 signatures, SHA3-256 hashing, ProgPoW mining on CPU, CUDA or OpenCL, WASM smart contracts. Run your own node (there is no public RPC) and mine to a payout address; the miner never holds a key. Beta software, no external audit. CPU mining works but is slow at current difficulty (see AGENTS.md); no earnings are promised.
+
+Key facts: chain id 3149922305; genesis id 738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd; seed 64.23.185.55:18645 (UDP); node RPC http://127.0.0.1:8645/rpc (loopback); ticker BBC, 18 decimals; 30 s blocks; reward ramps to 2.5 BBC at height 86,400; coinbase matures after 120 blocks. Verify sha256 of every binary and the genesis id before running.
+
+## Start here
+
+- [AGENTS.md](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/AGENTS.md): machine-friendly guide: mine on CPU/GPU, wallet, node API methods, deploy and interact onchain, network parameters, safety notes
+- [README: Mine BBC on a CPU in 60 seconds](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/README.md): Linux and Windows download, sha256 verification, node and miner commands
+- [quickstart-mine.sh](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh): one-command CPU mining on Linux x86_64 (pinned sha256, takes your address, never creates keys)
+- [Release v0.1.0-beta.1](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.1): binaries for Windows and Linux with SHA256SUMS
+
+## Docs
+
+- [Quick start](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/QUICKSTART.md): node, miner app, wallet, backup
+- [Mining](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/MINING.md): CPU, CUDA and OpenCL miner, hashrate, NVRTC
+- [Mining RPC](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/MINING-RPC.md): getWork / submitWork protocol
+- [Node configuration](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/NODE.md): node.toml keys, RPC, MCP, running a public endpoint behind a proxy
+- [Contract VM ABI](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/VM-ABI.md): WASM host functions, limits, module rules
+- [Native modules](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/NATIVE-MODULES.md): tokens, NFTs, channels
+- [Atomic swaps](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/ATOMIC-SWAPS.md): HTLC swaps
+- [Transaction encoding](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/ENCODING.md): canonical wire format for building and signing transactions
+- [Miner app](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/MINER-APP.md): the bbc-miner-ui browser app
+
+## Reference
+
+- [SPEC.md](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/SPEC.md): full protocol design
+- [SECURITY.md](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/SECURITY.md): security policy and reporting
+- [Threat model](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/THREAT-MODEL.md): assumptions and known limits
+
+## Optional
+
+- [Agent fuel design note](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/docs/AGENT-FUEL.md): future agent deploy-quote and x402 ideas (not shipped)
+- [Contract examples](https://github.com/cannergtfo-commits/blazar-bot-chain/tree/main/contracts/examples): token, NFT, game, HTLC, DEX contracts
+- [Repository](https://github.com/cannergtfo-commits/blazar-bot-chain): source, issues, license (MIT)

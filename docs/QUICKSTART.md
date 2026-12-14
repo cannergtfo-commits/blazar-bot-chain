@@ -3,7 +3,7 @@
 This guide gets you from download to mining in about 15 minutes. You need a Windows or
 Linux PC. A gaming GPU helps but is not required.
 
-The beta mainnet starts on **13 December 2026 at 21:00 UTC** (1:00 PM in California).
+The beta mainnet started on **13 December 2026 at 4:00 PM PST** (14 December 2026, 00:00 UTC).
 It is a **beta**: the chain's history is kept, but the software is new. Read
 [Beta known limits](#beta-known-limits) before you start.
 

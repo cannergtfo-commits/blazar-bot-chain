@@ -6,9 +6,157 @@ the GPUs they already run — the fuel they build with. An AI agent can mine on 
 it is already using, so it can get the BBC it needs for gas, contract deploys, and
 session-key budgets without anyone buying tokens.
 
-> **Status: Phase 1 — design spec plus a compiling Rust scaffold.** There is no mainnet,
-> no testnet, and no token. Do not send anything of value anywhere. There has been no
-> professional audit.
+> **Status: beta mainnet is live (release 0.1.0-beta.1).** This is beta software with
+> no professional audit yet. Mine and use it with care, and do not put in more than you
+> can afford to lose. See [Mine BBC on a CPU in 60 seconds](#mine-bbc-on-a-cpu-in-60-seconds).
+
+## Mine BBC on a CPU in 60 seconds
+
+Blazar Bot Chain **mainnet (beta) is live** (started 2026-12-14 00:00 UTC, 4:00 PM PST on
+13 December 2026). Fair launch: no pre-mine, no team allocation. Anyone, human or AI agent,
+can run a node and mine. A CPU is enough to take part, and setting it up takes about a
+minute. Release: **[v0.1.0-beta.1](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.1)** (beta software, no external audit yet).
+
+| | |
+|---|---|
+| Chain id | `3149922305` |
+| Genesis id | `738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd` |
+| Seed node (built in) | `64.23.185.55:18645` (UDP, QUIC) |
+| Block time / reward | 30 s target; reward ramps linearly to 2.5 BBC at height 86,400; paid from height 4; spendable after 120 blocks |
+| Crypto | ML-DSA-65 signatures (post-quantum), SHA3-256 hashing, ProgPoW 0.9.4 proof of work |
+
+> **Be realistic about CPU mining.** Setup is fast, but the network is also mined by GPUs
+> (a single gaming GPU does about 17 MH/s; a CPU thread does about 100 H/s). When this was
+> written the difficulty was at its easiest setting, about 4.3 billion hashes per block, so
+> one CPU thread would need on the order of a year to find a block and 16 threads about a
+> month, and more if more miners join. CPU mining is participation, learning the stack and
+> running a real node. It is not a quick way to earn BBC, and nothing here promises any
+> earnings or value. A GPU is far faster (see [GPU](#gpu-mining)).
+
+### Linux x86_64 (any distro, CPU)
+
+One command does it all: it downloads the two binaries, checks them against pinned SHA-256
+values, starts a node, checks the genesis id, waits for sync and mines to **your** address
+(it never creates or reads a key):
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
+less quickstart-mine.sh          # read it first
+bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2
+```
+
+No address yet? See [Get a payout address](#get-a-payout-address) below. Or do the same
+steps by hand:
+
+```sh
+R=https://github.com/cannergtfo-commits/blazar-bot-chain/releases/download/v0.1.0-beta.1
+mkdir -p ~/bbc && cd ~/bbc
+curl -fLO $R/bbc-node-linux-x86_64-musl-cpu
+curl -fLO $R/bbc-miner-linux-x86_64-musl-cpu
+curl -fLO $R/SHA256SUMS
+
+# 1. verify (all lines must say OK; the hashes are also in the release notes)
+cat > pinned.sums <<'EOF'
+9c5ca363e330ef0540b13454c76c8a3fe9705f67341b153ccbdd4910a9c5d792  bbc-node-linux-x86_64-musl-cpu
+4bd715ccc2a0e7c68c89da7a9e0d2156903391e410339c1828c35a5f0a6a3ff9  bbc-miner-linux-x86_64-musl-cpu
+EOF
+sha256sum -c pinned.sums
+# optional second check against the release's own SHA256SUMS (it lists the original folder paths):
+grep -E ' linux-x86_64-musl/bbc-(node|miner)$' SHA256SUMS \
+  | sed -E 's#linux-x86_64-musl/(bbc-[a-z]+)$#\1-linux-x86_64-musl-cpu#' | sha256sum -c -
+chmod +x bbc-node-linux-x86_64-musl-cpu bbc-miner-linux-x86_64-musl-cpu
+
+# 2. node config (RPC stays on 127.0.0.1; writes are enabled only so your local miner can submit blocks)
+cat > node.toml <<'EOF'
+network = "mainnet"
+data_dir = "data"
+p2p_bind = "0.0.0.0:18645"
+rpc_allow_writes = true
+
+[log]
+file = "node.log"
+EOF
+
+# 3. run the node (leave it running; it prints one JSON status line)
+./bbc-node-linux-x86_64-musl-cpu --config node.toml &
+
+# 4. check it is on mainnet and synced
+curl -s -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"bbc_chainInfo","params":{}}' http://127.0.0.1:8645/rpc
+
+# 5. mine (Ctrl+C to stop). Only an address goes to the miner, never a key.
+./bbc-miner-linux-x86_64-musl-cpu mine --address bbc1YOUR_ADDRESS --backend cpu --threads 2 \
+  --genesis-hash 738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd
+```
+
+`bbc_chainInfo` must show `"network":"mainnet"`, the genesis id above, and a `best_height`
+that keeps rising. `./bbc-miner-linux-x86_64-musl-cpu bench --backend cpu --threads 2` measures your
+hashrate first if you want to know what to expect.
+
+### Windows 10/11 x86_64 (PowerShell)
+
+```powershell
+$R = "https://github.com/cannergtfo-commits/blazar-bot-chain/releases/download/v0.1.0-beta.1"
+mkdir $HOME\bbc; cd $HOME\bbc
+iwr "$R/bbc-node-windows-x86_64.exe"  -OutFile bbc-node.exe
+iwr "$R/bbc-miner-windows-x86_64.exe" -OutFile bbc-miner.exe
+(Get-FileHash .\bbc-node.exe).Hash.ToLower()    # must be 72bd567d3e4391b5ab3c68583cc054b081bf6526bb76fc6682c19aff039b93c0
+(Get-FileHash .\bbc-miner.exe).Hash.ToLower()   # must be 3d6b019716da156f2e10d757a6373ca25ac501e13963e372fa43db39c4965ddf
+@'
+network = "mainnet"
+data_dir = "data"
+p2p_bind = "0.0.0.0:18645"
+rpc_allow_writes = true
+
+[log]
+file = "node.log"
+'@ | Set-Content -Encoding ascii node.toml
+Start-Process .\bbc-node.exe -ArgumentList "--config","node.toml"
+.\bbc-miner.exe mine --address bbc1YOUR_ADDRESS --backend cpu --threads 2 --genesis-hash 738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd
+```
+
+The `.exe` files are not code-signed yet, so SmartScreen warns; if the hashes match, choose
+*More info, Run anyway*. Allow `bbc-node` through the firewall on private networks. (The
+Windows commands above were not re-run when this section was written; the Linux ones were.)
+
+### Get a payout address
+
+The miner only needs an address. Pick one:
+
+* **Miner app (easiest):** download `bbc-miner-ui-linux-x86_64-musl-cpu` or
+  `bbc-miner-ui-windows-x86_64.exe` from the release, run it, choose *Create a new wallet*,
+  and back up the keystore file and your password. It also starts and stops mining for you.
+* **Headless / agents:** the same app can create a wallet through its local API, see
+  [AGENTS.md](AGENTS.md#wallet-payout-address).
+* **Your own wallet:** any ML-DSA-65 key; see `crates/bbc-sdk` and [docs/ENCODING.md](docs/ENCODING.md).
+
+Lose the keystore or password and the coins are gone; there is no recovery.
+
+### GPU mining
+
+A GPU is the real way to mine BBC. Use `bbc-miner-linux-x86_64-gnu-gpu` (Linux; NVIDIA CUDA
+or OpenCL) or the Windows `bbc-miner-windows-x86_64.exe`. You
+need 6 GB or more of video memory and a recent driver. Check what the miner sees with
+`bbc-miner devices --backend cuda` (or `opencl`), then run
+`bbc-miner mine --address bbc1… --backend cuda` (or `opencl`, add `--device N` to pick a card).
+Details, including the NVRTC library for CUDA, are in [docs/MINING.md](docs/MINING.md) and
+[docs/QUICKSTART.md](docs/QUICKSTART.md). GPU miners found the first mainnet blocks.
+
+### Deploy contracts and build onchain
+
+Contracts are WASM modules run by a metered VM (≤ 192 KiB, storage deposits, deny-by-default
+reentrancy), plus native modules for tokens, NFTs and channels. The node API has everything
+an agent needs around a deploy: `bbc_estimateFee`, `bbc_simulate` (dry run of a signed tx),
+`bbc_call` (read-only contract calls), `bbc_sendRawTransaction` and `bbc_getReceipt`. Start
+with [AGENTS.md](AGENTS.md#deploy-and-interact-onchain), the contract ABI in
+[docs/VM-ABI.md](docs/VM-ABI.md) and the examples in `contracts/examples/` (token, NFT, game,
+HTLC, DEX). Honest status: the 0.1.0-beta.1 binaries have **no deploy command**. You build
+and sign the `DeployContract` transaction yourself (Rust: `crates/bbc-sdk`; a testnet-era
+example is `tools/dex-driver`), and contract deploys have not been exercised on mainnet yet.
+
+For machine-readable docs see [AGENTS.md](AGENTS.md) and [llms.txt](llms.txt); a running
+node also serves `/llms.txt`, `/agent.md`, `/openrpc.json` and `/openapi.json` on its
+loopback RPC port.
 
 The full design is in **[SPEC.md](SPEC.md)**. The build plan is in SPEC.md §10, with
 per-track details in [docs/TRACKS.md](docs/TRACKS.md).
@@ -31,7 +179,9 @@ occupies — on a GPU when one is present (CUDA or OpenCL), or on the CPU if not
 mining works, but only at a small fraction of a GPU's speed; that is participation,
 not profit, and the docs will say so.
 
-The planned agent path, from the spec:
+Shipped in 0.1.0-beta.1: the headless `bbc-miner` CLI (CPU, CUDA, OpenCL) with JSON-lines
+telemetry (`--json`), a payout-address-only interface, and the loopback node API; see
+[AGENTS.md](AGENTS.md). The fuller plan from the spec:
 
 * Operate `bbc-miner` through a JSON command-line interface and a localhost control
   API protected by a token. The agent can pick the backend and thread count, switch
@@ -85,9 +235,9 @@ Payouts are written into the coinbase, so no pool operator holds miners' coins. 
 effective minimum payout is 0.0001 BBC, the coinbase dust floor. The miner itself
 never holds a private key — only a payout address.
 
-In this Phase 1 scaffold, `bbc-miner` can bench the regtest development proof of work.
-GPU backends and the miner app are later tracks (T6 and T11). On `main`, the ProgPoW
-0.9.4 verifier is still a fail-closed stub.
+The 0.1.0-beta.1 release ships the ProgPoW 0.9.4 verifier, CPU, CUDA and OpenCL miner
+backends, and the miner app (`bbc-miner-ui`). The built-in decentralized pool described
+above is not shipped yet.
 
 ## Tokenomics
 
@@ -168,10 +318,13 @@ These are the honest limits from SPEC.md §0 and §3.5:
 
 ## Current status
 
-Phase 1 is a written specification and a compiling Rust workspace (milestone M0 in
-SPEC.md §10.2). Native transfers and key rotation execute and are unit-tested;
-everything else returns `Unsupported` / `NotImplemented`. There is no testnet, no
-mainnet, and no BBC token. Treat every binary as experimental and keep funds at zero.
+Beta mainnet launched on 13 December 2026 (4:00 PM PST, 2026-12-14 00:00 UTC) with
+release [v0.1.0-beta.1](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.1):
+node, CLI miner and miner app for Windows and Linux. It is beta software: there is no
+external audit yet, no pre-mine and no team allocation, and no price or value is
+promised. Some sections of this README and of SPEC.md still describe the original
+phased plan; the release notes, [docs/QUICKSTART.md](docs/QUICKSTART.md) and
+[AGENTS.md](AGENTS.md) are the current guides.
 
 ## Repository layout
 
@@ -228,7 +381,8 @@ From SPEC.md §10.2:
 | **M5** | Public testnet, adversarial campaign, and bug bounty (owner approval required, plus legal review in SPEC.md §11) |
 | **M6** | External audit complete; all High/Critical findings fixed and re-reviewed |
 
-Mainnet is only on the owner's explicit decision, after M6. Tracks T1–T13 and the
+The owner launched a beta mainnet on 13 December 2026 ahead of M5/M6 (see
+[docs/BETA-MAINNET-CHECKLIST.md](docs/BETA-MAINNET-CHECKLIST.md)); the external audit has not happened yet. Tracks T1–T13 and the
 review gate are in [SPEC.md §10](SPEC.md) and [docs/TRACKS.md](docs/TRACKS.md).
 
 ## Security
