@@ -57,7 +57,7 @@ Fastest path on Linux x86_64 (never creates a key; you pass an address):
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
-sha256sum quickstart-mine.sh     # must be 4a68badb5eea5a232321410077be2b1eac9944ac73f76f51879b877e8e28fb6f
+sha256sum quickstart-mine.sh     # must be 616c9d4147220d810b07f4bdd19286ff4726dd7d54ed25ced467aebb0ee846f7
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2     # add --max-seconds 600 to bound it
 ```
 

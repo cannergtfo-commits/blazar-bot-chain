@@ -41,13 +41,14 @@ values, starts a node, checks the genesis id, waits for sync and mines to **your
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
-sha256sum quickstart-mine.sh     # must be 4a68badb5eea5a232321410077be2b1eac9944ac73f76f51879b877e8e28fb6f
+sha256sum quickstart-mine.sh     # must be 616c9d4147220d810b07f4bdd19286ff4726dd7d54ed25ced467aebb0ee846f7
 less quickstart-mine.sh          # read it first
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2
 ```
 
 The download link points at the `main` branch and works only after this branch is on `main`.
-Until then, take `scripts/quickstart-mine.sh` from the `agent-discovery` branch or a release.
+Until then the link returns 404. Once the branch is on `main`, download it from the raw URL
+above and check its sha256 as shown.
 The script refuses to reuse a `node.toml` that differs from the one it writes, refuses a
 `--dir` with unusual characters, refuses to start if the local RPC port is busy, and stops
 without mining if the node has not caught up in time (override with `--mine-before-sync`).

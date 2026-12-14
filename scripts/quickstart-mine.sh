@@ -47,8 +47,8 @@ Usage: quickstart-mine.sh --address bbc1... [options]
   --threads N         CPU threads to mine with (default 1)
   --dir DIR           where files and chain data live (default ~/bbc-mainnet). Letters,
                       digits and . _ - / + : = @ % , only. An existing node.toml here is
-                                          An existing node.toml here is reused only if it is the one this
-                      script wrote for the same ports; otherwise the script refuses.
+                      reused only if it is the one this script wrote for the same ports;
+                      otherwise the script refuses.
   --rpc-port N        local node RPC port, loopback only (default 8645)
   --p2p-port N        UDP port the node listens on (default 18645)
   --max-seconds S     stop mining after S seconds (default: until Ctrl+C)
@@ -102,26 +102,34 @@ case "$DIR" in
   *[!A-Za-z0-9._/+:=@%,-]*) die "--dir may only contain letters, digits and . _ - / + : = @ % , (got: $DIR)" ;;
 esac
 
+for d in "$DIR" "$DIR/bin" "$DIR/data"; do
+  [ ! -L "$d" ] || die "$d is a symlink. Refusing to use it; choose a real directory with --dir."
+done
 mkdir -p "$DIR/bin" "$DIR/data"
-chmod 700 "$DIR" "$DIR/data"
+chmod 700 "$DIR" "$DIR/bin" "$DIR/data"
 
 fetch_verified() { # asset sha256
-  local asset="$1" want="$2" path="$DIR/bin/$1" got
+  local asset="$1" want="$2" path="$DIR/bin/$1" got tmp
+  [ ! -L "$path" ] || die "$path is a symlink. Refusing to use it; remove it and run again."
   if [ -f "$path" ]; then
     got="$(sha256sum "$path" | cut -d' ' -f1)"
     if [ "$got" = "$want" ]; then echo "ok (already downloaded, sha256 matches): $asset"; return 0; fi
     echo "existing $asset does not match the pinned sha256; downloading again" >&2
   fi
   echo "downloading $asset"
-  curl -fL --proto '=https' --tlsv1.2 --retry 3 -sS -o "$path.part" "$BASE/$asset" \
-    || { rm -f "$path.part"; die "download failed: $BASE/$asset"; }
-  got="$(sha256sum "$path.part" | cut -d' ' -f1)"
+  # fresh, unpredictable temp file in the same directory (mktemp creates it exclusively,
+  # so it is never a symlink), then renamed into place only after the hash matches
+  tmp="$(mktemp "$DIR/bin/.dl.XXXXXX")" || die "could not create a temporary file in $DIR/bin"
+  curl -fL --proto '=https' --tlsv1.2 --retry 3 -sS -o "$tmp" "$BASE/$asset" \
+    || { rm -f "$tmp"; die "download failed: $BASE/$asset"; }
+  got="$(sha256sum "$tmp" | cut -d' ' -f1)"
   if [ "$got" != "$want" ]; then
-    rm -f "$path.part"
+    rm -f "$tmp"
     die "SHA-256 mismatch for $asset (got $got, expected $want). Refusing to run it."
   fi
-  chmod 0755 "$path.part"
-  mv -f "$path.part" "$path"
+  [ ! -L "$path" ] || { rm -f "$tmp"; die "$path is a symlink. Refusing to replace it."; }
+  chmod 0755 "$tmp"
+  mv -f "$tmp" "$path"
   echo "ok (sha256 matches): $asset"
 }
 
