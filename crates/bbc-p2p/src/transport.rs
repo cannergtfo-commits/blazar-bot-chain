@@ -184,9 +184,33 @@ pub enum RecvError {
 }
 
 /// Sending half of the framed message stream.
+///
+/// [`FramedSend::send`] is **not** cancel-safe (a dropped `write_all` may have written
+/// half a frame). The node never races it in a `select!`: each peer has one writer task
+/// that awaits it to completion, and the handshake runs under a timeout that tears the
+/// whole connection down on expiry.
 pub struct FramedSend(pub quinn::SendStream);
+
 /// Receiving half of the framed message stream.
-pub struct FramedRecv(pub quinn::RecvStream);
+///
+/// [`FramedRecv::recv_sized`] is **cancel-safe**: the bytes of a frame that has been
+/// partly received live in this struct, not in the future, so dropping the future (for
+/// example when a `tokio::select!` timer branch wins while a large frame is still in
+/// flight) loses nothing and the next call carries on with the same frame. Before this was
+/// fixed, a 500 ms node tick that fired mid-frame discarded the bytes already read, the
+/// stream lost framing, and the peer was scored `OversizeMessage` or `Malformed` and
+/// dropped (GitHub issue #2). The wire format is unchanged.
+pub struct FramedRecv {
+    stream: quinn::RecvStream,
+    /// The frame being read: the 4-byte length prefix, then the payload.
+    buf: Vec<u8>,
+    /// Payload length, once the prefix has been parsed (and checked against the cap).
+    want: Option<usize>,
+}
+
+/// A frame buffer larger than this is released after the frame is decoded, so an idle
+/// peer does not keep a multi-MiB buffer.
+const KEEP_BUF_BYTES: usize = 64 * 1024;
 
 impl FramedSend {
     /// Send one message. `false` if it was too large or the stream failed.
@@ -199,27 +223,64 @@ impl FramedSend {
 }
 
 impl FramedRecv {
-    /// Receive one message; the length is checked before the payload buffer exists.
+    /// Wrap the receiving half of a stream.
+    pub fn new(stream: quinn::RecvStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::with_capacity(4),
+            want: None,
+        }
+    }
+
+    /// Receive one message (cancel-safe, see the type docs).
     pub async fn recv(&mut self) -> Result<Message, RecvError> {
         self.recv_sized().await.map(|(m, _)| m)
     }
 
     /// Like [`Self::recv`], also returning the payload size (for byte-rate limits).
+    ///
+    /// The length is checked against [`MAX_MESSAGE_BYTES`] before any payload buffer is
+    /// reserved. At most the bytes of the current frame are read from the stream, so a
+    /// following frame is never consumed early. An oversize prefix is sticky: every later
+    /// call reports `Oversize` again.
     pub async fn recv_sized(&mut self) -> Result<(Message, usize), RecvError> {
-        let mut prefix = [0u8; 4];
-        self.0
-            .read_exact(&mut prefix)
-            .await
-            .map_err(|_| RecvError::Closed)?;
-        let n = frame_len(prefix).map_err(|_| RecvError::Oversize)?;
-        let mut buf = vec![0u8; n];
-        self.0
-            .read_exact(&mut buf)
-            .await
-            .map_err(|_| RecvError::Closed)?;
-        decode_message(&buf)
-            .map(|m| (m, n))
-            .map_err(|_| RecvError::Decode)
+        loop {
+            if self.want.is_none() && self.buf.len() >= 4 {
+                let prefix: [u8; 4] = self
+                    .buf
+                    .get(..4)
+                    .and_then(|p| p.try_into().ok())
+                    .ok_or(RecvError::Decode)?;
+                let n = frame_len(prefix).map_err(|_| RecvError::Oversize)?;
+                self.buf.reserve_exact(n);
+                self.want = Some(n);
+            }
+            let total = match self.want {
+                Some(n) => n.saturating_add(4),
+                None => 4,
+            };
+            if let Some(n) = self.want
+                && self.buf.len() >= total
+            {
+                let decoded = self.buf.get(4..total).map(decode_message);
+                self.buf.clear();
+                if self.buf.capacity() > KEEP_BUF_BYTES {
+                    self.buf = Vec::new();
+                }
+                self.want = None;
+                return match decoded {
+                    Some(Ok(m)) => Ok((m, n)),
+                    _ => Err(RecvError::Decode),
+                };
+            }
+            let need = total.saturating_sub(self.buf.len());
+            // `read_chunk` copies nothing out of the stream until it returns a chunk, so
+            // dropping this await between chunks loses no bytes.
+            match self.stream.read_chunk(need, true).await {
+                Ok(Some(chunk)) => self.buf.extend_from_slice(&chunk.bytes),
+                _ => return Err(RecvError::Closed),
+            }
+        }
     }
 }
 
@@ -276,14 +337,14 @@ pub async fn handshake(
                     .open_bi()
                     .await
                     .map_err(|_| HandshakeError::Transport("open stream"))?;
-                (FramedSend(s), FramedRecv(r))
+                (FramedSend(s), FramedRecv::new(r))
             }
             Role::Listener => {
                 let (s, r) = conn
                     .accept_bi()
                     .await
                     .map_err(|_| HandshakeError::Transport("accept stream"))?;
-                (FramedSend(s), FramedRecv(r))
+                (FramedSend(s), FramedRecv::new(r))
             }
         };
         let remote = match role {
