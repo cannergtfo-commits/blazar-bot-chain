@@ -98,12 +98,19 @@ pub const SHORT_INBOUND_IP_LIMIT: u32 = 2;
 /// completes the handshake and holds its slot is never barred, so without a cap an
 /// attacker with many addresses evicts an honest peer every round.
 pub const MAX_EVICTIONS_PER_WINDOW: u32 = 10;
-/// Window of [`MAX_EVICTIONS_PER_WINDOW`].
+/// Sliding window of [`MAX_EVICTIONS_PER_WINDOW`].
 pub const EVICT_WINDOW: Duration = Duration::from_secs(60);
 /// Evictions one network group (the newcomer's /16 or IPv6 /32) may cause per
 /// [`EVICT_WINDOW`] (FR3-1): an attacker's own group cannot spend the whole node-wide
 /// budget, so honest newcomers from other groups can still evict.
 pub const MAX_EVICTIONS_PER_GROUP: u32 = 2;
+/// Of the node-wide budget, this many evictions are kept for newcomers from a network group
+/// with no inbound peer yet (FR4-1).
+pub const RESERVED_FOR_NEW_GROUPS: u32 = 4;
+/// Part of [`MAX_EVICTIONS_PER_WINDOW`] only a newcomer from a network group with no inbound
+/// peer yet may use (FR4-1): newcomers from groups we already host can spend at most
+/// [`MAX_EVICTIONS_PER_WINDOW`] minus this, so an attacker spread over a few groups cannot
+/// leave nothing for a genuinely new group. The window slides (no boundary burst).
 /// With no outbound peer for this long, a due seed is dialled directly (not left to a
 /// random address-manager pick).
 pub const ISOLATED_SEED_DIAL: Duration = Duration::from_secs(30);
@@ -224,11 +231,9 @@ pub struct NetState {
     no_evict_ids: HashMap<NodeId, Instant>,
     /// Short authenticated inbound connections per IP: (count, window end).
     short_inbound: HashMap<IpAddr, (u32, Instant)>,
-    /// Evictions in the current [`EVICT_WINDOW`]: (window start, count).
-    evict_window: (Instant, u32),
-    /// Evictions per newcomer network group in the current window (at most
-    /// [`MAX_EVICTIONS_PER_WINDOW`] entries).
-    evict_groups: HashMap<NetGroup, u32>,
+    /// Recent evictions (time, newcomer network group), oldest first. Entries older than
+    /// [`EVICT_WINDOW`] are dropped on each spend; at most [`MAX_EVICTIONS_PER_WINDOW`] live.
+    evict_log: VecDeque<(Instant, NetGroup)>,
     /// Since when we have had no outbound peer (`None` while we have one).
     isolated_since: Option<Instant>,
     /// Inbound peers evicted for a newcomer (metrics/tests).
@@ -293,8 +298,7 @@ impl NetState {
             no_evict_ids: HashMap::new(),
             short_inbound: HashMap::new(),
             isolated_since: None,
-            evict_window: (Instant::now(), 0),
-            evict_groups: HashMap::new(),
+            evict_log: VecDeque::new(),
             evictions: 0,
             jitter: seed | 1,
         }
@@ -435,34 +439,59 @@ impl NetState {
         }
     }
 
-    /// Whether the node-wide eviction budget has room (FR2-2).
-    pub fn eviction_budget_left(&self, now: Instant) -> bool {
-        now.duration_since(self.evict_window.0) >= EVICT_WINDOW
-            || self.evict_window.1 < MAX_EVICTIONS_PER_WINDOW
+    /// Evictions inside the sliding window ending at `now`.
+    fn recent_evictions(&self, now: Instant) -> impl Iterator<Item = &NetGroup> {
+        self.evict_log
+            .iter()
+            .filter(move |(t, _)| now.duration_since(*t) < EVICT_WINDOW)
+            .map(|(_, g)| g)
     }
 
-    /// May a newcomer from `ip` evict now: the node-wide budget has room and its network
-    /// group has not used its share ([`MAX_EVICTIONS_PER_GROUP`]) of this window (FR3-1).
+    /// Whether the node-wide eviction budget has room (FR2-2).
+    pub fn eviction_budget_left(&self, now: Instant) -> bool {
+        self.recent_evictions(now).count() < MAX_EVICTIONS_PER_WINDOW as usize
+    }
+
+    /// Evictions caused by newcomers of `ip`'s network group inside the window.
+    pub fn group_evictions(&self, ip: &IpAddr, now: Instant) -> usize {
+        let g = netgroup(ip);
+        self.recent_evictions(now).filter(|x| **x == g).count()
+    }
+
+    /// Does no inbound peer live in `ip`'s network group yet?
+    pub fn is_new_group(&self, ip: &IpAddr) -> bool {
+        let g = netgroup(ip);
+        !self
+            .peers
+            .values()
+            .any(|p| p.inbound && netgroup(&p.addr.ip()) == g)
+    }
+
+    /// May a newcomer from `ip` evict now (FR3-1, FR4-1)? The node-wide budget has room;
+    /// its network group has not used its share ([`MAX_EVICTIONS_PER_GROUP`]); and, unless
+    /// its group has no inbound peer yet, the reserve ([`RESERVED_FOR_NEW_GROUPS`]) is left.
     pub fn eviction_budget_for(&self, ip: &IpAddr, now: Instant) -> bool {
-        if !self.eviction_budget_left(now) {
-            return false;
-        }
-        if now.duration_since(self.evict_window.0) >= EVICT_WINDOW {
-            return true;
-        }
-        self.evict_groups
-            .get(&netgroup(ip))
-            .is_none_or(|c| *c < MAX_EVICTIONS_PER_GROUP)
+        let used = self.recent_evictions(now).count();
+        let limit = if self.is_new_group(ip) {
+            MAX_EVICTIONS_PER_WINDOW
+        } else {
+            MAX_EVICTIONS_PER_WINDOW.saturating_sub(RESERVED_FOR_NEW_GROUPS)
+        };
+        used < limit as usize && self.group_evictions(ip, now) < MAX_EVICTIONS_PER_GROUP as usize
     }
 
     fn spend_eviction(&mut self, ip: &IpAddr, now: Instant) {
-        if now.duration_since(self.evict_window.0) >= EVICT_WINDOW {
-            self.evict_window = (now, 0);
-            self.evict_groups.clear();
+        while self
+            .evict_log
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) >= EVICT_WINDOW)
+        {
+            self.evict_log.pop_front();
         }
-        self.evict_window.1 = self.evict_window.1.saturating_add(1);
-        let c = self.evict_groups.entry(netgroup(ip)).or_insert(0);
-        *c = c.saturating_add(1);
+        self.evict_log.push_back((now, netgroup(ip)));
+        while self.evict_log.len() > MAX_EVICTIONS_PER_WINDOW as usize {
+            self.evict_log.pop_front();
+        }
     }
 
     /// May a newcomer from `ip` evict an inbound peer now (IP bar only)?
@@ -2332,6 +2361,25 @@ mod bar_list_tests {
         assert!(n.eviction_budget_left(now + EVICT_WINDOW));
     }
 
+    fn peer(n: &mut NetState, key: u64, ip: &str) {
+        let (tx, _rx) = mpsc::channel(1);
+        n.peers.insert(
+            key,
+            PeerInfo {
+                addr: SocketAddr::new(ip.parse().unwrap(), 1000),
+                node_id: NodeId::ZERO,
+                inbound: true,
+                manual: false,
+                since: Instant::now(),
+                last_useful: None,
+                score: 0,
+                tx,
+                close: Arc::new(Notify::new()),
+                best_height: 0,
+            },
+        );
+    }
+
     /// FR3-1: one network group cannot spend more than its share; others are unaffected.
     #[test]
     fn eviction_budget_is_limited_per_group() {
@@ -2350,9 +2398,63 @@ mod bar_list_tests {
             n.eviction_budget_for(&honest, now),
             "other groups keep theirs"
         );
+        assert_eq!(n.group_evictions(&atk, now), 2);
+        assert_eq!(n.group_evictions(&honest, now), 0);
         assert!(
             n.eviction_budget_for(&atk, now + EVICT_WINDOW),
-            "next window"
+            "window slid"
+        );
+    }
+
+    /// FR4-1: groups we already host cannot spend the reserve; a new group can.
+    #[test]
+    fn reserve_is_kept_for_new_groups() {
+        let mut n = net_state();
+        let now = Instant::now();
+        // Hosted groups: five /16s with an inbound peer each.
+        for i in 0..5u8 {
+            peer(&mut n, u64::from(i), &format!("10.{i}.0.1"));
+        }
+        for i in 0..5u8 {
+            let ip: IpAddr = format!("10.{i}.0.2").parse().unwrap();
+            for _ in 0..MAX_EVICTIONS_PER_GROUP {
+                if n.eviction_budget_for(&ip, now) {
+                    n.spend_eviction(&ip, now);
+                }
+            }
+        }
+        let spent = n.recent_evictions(now).count();
+        assert_eq!(
+            spent,
+            (MAX_EVICTIONS_PER_WINDOW - RESERVED_FOR_NEW_GROUPS) as usize
+        );
+        let fresh: IpAddr = "198.51.100.7".parse().unwrap();
+        assert!(n.is_new_group(&fresh));
+        assert!(
+            n.eviction_budget_for(&fresh, now),
+            "reserve usable by a new group"
+        );
+        let hosted: IpAddr = "10.4.0.3".parse().unwrap();
+        assert!(!n.eviction_budget_for(&hosted, now));
+    }
+
+    /// FR4-1: the window slides, with no boundary burst.
+    #[test]
+    fn eviction_window_slides() {
+        let mut n = net_state();
+        let t0 = Instant::now();
+        let fresh = |i: u8| -> IpAddr { format!("172.{}.0.1", 16 + i).parse().unwrap() };
+        for i in 0..MAX_EVICTIONS_PER_WINDOW as u8 {
+            n.spend_eviction(&fresh(i), t0 + Duration::from_secs(u64::from(i) * 5));
+        }
+        // 50 s in: still full; at 60 s only the first has expired, so exactly one slot.
+        assert!(!n.eviction_budget_left(t0 + Duration::from_secs(55)));
+        let t = t0 + EVICT_WINDOW;
+        assert!(n.eviction_budget_left(t));
+        n.spend_eviction(&fresh(99), t);
+        assert!(
+            !n.eviction_budget_left(t),
+            "no burst across the old boundary"
         );
     }
 }

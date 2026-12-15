@@ -97,18 +97,24 @@ async fn fr3_1_attacker_spends_the_eviction_budget_and_an_honest_newcomer_cannot
         tokio::time::sleep(Duration::from_millis(300)).await;
         keep.push((x, (_xa, ex)));
     }
-    let (ev, left) = {
+    let (ev, left, atk_group_ev) = {
         let n = b.net.lock().unwrap();
-        (n.evictions, n.eviction_budget_left(Instant::now()))
+        let now = Instant::now();
+        (
+            n.evictions,
+            n.eviction_budget_left(now),
+            n.group_evictions(&"127.0.1.1".parse().unwrap(), now),
+        )
     };
     eprintln!(
         "FR3-1: {ev} evictions in {:?}; budget left: {left}",
         start.elapsed()
     );
 
+    // Only the attacker group's evictions count against its per-group share.
     assert!(
-        ev <= u64::from(bbc_node::net::MAX_EVICTIONS_PER_GROUP),
-        "one attacker group evicted {ev} peers in one window"
+        atk_group_ev <= bbc_node::net::MAX_EVICTIONS_PER_GROUP as usize,
+        "the attacker group caused {atk_group_ev} evictions in one window ({ev} in total)"
     );
     // The honest newcomer is in another network group (127.9/16): an attacker that owns
     // one group cannot starve it.
