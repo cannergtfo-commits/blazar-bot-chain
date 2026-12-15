@@ -212,11 +212,9 @@ async fn tx_request_window_is_bounded_by_the_tx_bucket() {
         .collect();
     let mut asked = 0usize;
     let t0 = Instant::now();
-    // First GetTxs can take more than 700 ms under load (CI flake: asked == 0 at 5 s, seen in
-    // two full-CI runs). Wait up to 15 s for it, re-sending the Inv once if nothing arrived
-    // (the bound under test is unchanged: one Inv, at most the bucket in replies).
-    // After the first message, keep a 700 ms idle drain (HoS review-cc59926).
-    for attempt in 0..2 {
+    // First GetTxs can take more than 700 ms under load (CI flake: asked == 0). Re-send the
+    // Inv up to twice if nothing came back; 700 ms idle drain after the first reply.
+    for attempt in 0..3 {
         est.send
             .send(&Message::Inv {
                 kind: InvKind::Tx,
@@ -224,13 +222,13 @@ async fn tx_request_window_is_bounded_by_the_tx_bucket() {
             })
             .await;
         let mut first = true;
-        while let Some(m) = recv(&mut est, if first { 8_000 } else { 700 }).await {
+        while let Some(m) = recv(&mut est, if first { 5_000 } else { 700 }).await {
             first = false;
             if let Message::GetTxs(v) = m {
                 asked += v.len();
             }
         }
-        if asked > 0 || attempt == 1 {
+        if asked > 0 || attempt == 2 {
             break;
         }
     }
