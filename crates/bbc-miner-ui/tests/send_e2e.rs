@@ -84,12 +84,11 @@ fn send(data: &std::path::Path, url: &str, stdin_text: &str, extra: &[&str]) -> 
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin_text.as_bytes())
-        .unwrap();
+    // The CLI may exit (wrong password, refusal) before it reads all of stdin: EPIPE is fine
+    // (flaked in a full CI run); the exit code and output are what the test checks.
+    if let Err(e) = child.stdin.take().unwrap().write_all(stdin_text.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     let o = child.wait_with_output().unwrap();
     let out = format!(
         "{}{}",
