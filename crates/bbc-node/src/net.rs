@@ -105,12 +105,10 @@ pub const EVICT_WINDOW: Duration = Duration::from_secs(60);
 /// budget, so honest newcomers from other groups can still evict.
 pub const MAX_EVICTIONS_PER_GROUP: u32 = 2;
 /// Of the node-wide budget, this many evictions are kept for newcomers from a network group
-/// with no inbound peer yet (FR4-1).
+/// that is new: no inbound peer now and no eviction caused in the window (FR4-1, FR5-1), so a
+/// group cannot become new again by disconnecting its peer. Groups already hosted (or already
+/// seen this window) can spend at most [`MAX_EVICTIONS_PER_WINDOW`] minus this.
 pub const RESERVED_FOR_NEW_GROUPS: u32 = 4;
-/// Part of [`MAX_EVICTIONS_PER_WINDOW`] only a newcomer from a network group with no inbound
-/// peer yet may use (FR4-1): newcomers from groups we already host can spend at most
-/// [`MAX_EVICTIONS_PER_WINDOW`] minus this, so an attacker spread over a few groups cannot
-/// leave nothing for a genuinely new group. The window slides (no boundary burst).
 /// With no outbound peer for this long, a due seed is dialled directly (not left to a
 /// random address-manager pick).
 pub const ISOLATED_SEED_DIAL: Duration = Duration::from_secs(30);
@@ -472,7 +470,9 @@ impl NetState {
     /// its group has no inbound peer yet, the reserve ([`RESERVED_FOR_NEW_GROUPS`]) is left.
     pub fn eviction_budget_for(&self, ip: &IpAddr, now: Instant) -> bool {
         let used = self.recent_evictions(now).count();
-        let limit = if self.is_new_group(ip) {
+        // New = no inbound peer now AND no eviction caused in this window (FR5-1): a group
+        // that leaves and returns is not new again, so it draws on the reserve at most once.
+        let limit = if self.is_new_group(ip) && self.group_evictions(ip, now) == 0 {
             MAX_EVICTIONS_PER_WINDOW
         } else {
             MAX_EVICTIONS_PER_WINDOW.saturating_sub(RESERVED_FOR_NEW_GROUPS)
@@ -2436,6 +2436,35 @@ mod bar_list_tests {
         );
         let hosted: IpAddr = "10.4.0.3".parse().unwrap();
         assert!(!n.eviction_budget_for(&hosted, now));
+    }
+
+    /// FR5-1: a group that leaves (no inbound peer) after causing an eviction is not new again.
+    #[test]
+    fn flipping_a_group_does_not_renew_the_reserve() {
+        let mut n = net_state();
+        let now = Instant::now();
+        // Fill the non-reserved share (6) with hosted groups.
+        for i in 0..5u8 {
+            peer(&mut n, u64::from(i), &format!("10.{i}.0.1"));
+        }
+        for i in 0..3u8 {
+            let ip: IpAddr = format!("10.{i}.0.2").parse().unwrap();
+            n.spend_eviction(&ip, now);
+            n.spend_eviction(&ip, now);
+        }
+        // Attacker group 203.0/16 has no peer: its first eviction may use the reserve ...
+        let atk: IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(n.is_new_group(&atk));
+        assert!(n.eviction_budget_for(&atk, now));
+        n.spend_eviction(&atk, now);
+        // ... but after leaving it is "new" by presence only: no second reserve draw.
+        assert!(n.is_new_group(&atk));
+        assert!(!n.eviction_budget_for(&atk, now), "no second reserve draw");
+        // A truly fresh group still can.
+        let fresh: IpAddr = "198.51.100.7".parse().unwrap();
+        assert!(n.eviction_budget_for(&fresh, now));
+        // Once the window has slid past it, the group is new again.
+        assert!(n.eviction_budget_for(&atk, now + EVICT_WINDOW));
     }
 
     /// FR4-1: the window slides, with no boundary burst.
