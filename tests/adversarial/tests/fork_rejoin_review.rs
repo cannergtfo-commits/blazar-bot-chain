@@ -151,33 +151,47 @@ async fn fr1b_refused_duplicate_newcomer_evicts_and_is_never_barred() {
     );
 }
 
-/// FR-2 (documents behaviour, passes): the churn bar is keyed by `ip_key` (full IPv4,
-/// IPv6 /64). One short inbound connection from a shared address (NAT, CGNAT, a shared /64)
-/// bars every other node behind that address from evicting for EVICT_REJOIN.
+/// FR-2 (updated with the fix on fix/fork-rejoin): the churn bar for an authenticated short
+/// inbound connection is keyed by node id, so one short connection from a shared address
+/// (NAT, CGNAT, a shared /64) no longer bars every other node behind it. Repeated short
+/// connections from one IP (fresh node ids are cheap) still bar that IP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fr2_short_inbound_bars_everyone_behind_that_ip() {
+async fn fr2_short_inbound_bars_the_node_id_not_the_shared_ip() {
     let b = Node::new(cfg(0x81, "127.0.0.1:0")).unwrap();
     let (b_addr, _eb) = net::start(b.clone()).unwrap();
-    let x = Node::new(cfg(0x82, "127.0.0.5:0")).unwrap();
-    let (_xa, ex) = net::start(x.clone()).unwrap();
-    assert!(net::dial(x.clone(), &ex, b_addr).await);
     let bb = b.clone();
-    wait_for("x connected", 20, || peers(&bb) == 1).await;
-    assert!(
-        b.net
-            .lock()
-            .unwrap()
-            .may_evict(&ip("127.0.0.5"), Instant::now())
-    );
-    x.shutdown();
-    ex.close(0u32.into(), b"bye");
-    wait_for("x gone", 20, || peers(&bb) == 0).await;
-    let n = b.net.lock().unwrap();
-    assert!(
-        !n.may_evict(&ip("127.0.0.5"), Instant::now()),
-        "a short inbound connection bars its IP for every node behind it"
-    );
-    assert!(n.may_evict(&ip("127.0.0.6"), Instant::now()));
+    let shared = ip("127.0.0.5");
+    let mut ids = Vec::new();
+    for (round, seed) in [0x82u8, 0x83].into_iter().enumerate() {
+        let x = Node::new(cfg(seed, "127.0.0.5:0")).unwrap();
+        let (_xa, ex) = net::start(x.clone()).unwrap();
+        assert!(net::dial(x.clone(), &ex, b_addr).await);
+        wait_for("x connected", 20, || peers(&bb) == 1).await;
+        x.shutdown();
+        ex.close(0u32.into(), b"bye");
+        wait_for("x gone", 20, || peers(&bb) == 0).await;
+        ids.push(x.identity.id());
+        let n = b.net.lock().unwrap();
+        let now = Instant::now();
+        assert!(
+            !n.may_evict_peer(&shared, &ids[round], now),
+            "short connection bars its node id"
+        );
+        if round == 0 {
+            assert!(
+                n.may_evict(&shared, now),
+                "one short connection must not bar everyone behind a shared IP"
+            );
+            let other = NodeIdentity::from_seed(&[0x8F; 32]).id();
+            assert!(n.may_evict_peer(&shared, &other, now));
+        } else {
+            assert!(
+                !n.may_evict(&shared, now),
+                "repeated short connections bar the IP"
+            );
+        }
+        assert!(n.may_evict(&ip("127.0.0.6"), now));
+    }
 }
 
 /// Close codes: a malformed frame is answered with application close code 4 and the

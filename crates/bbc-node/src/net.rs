@@ -80,16 +80,37 @@ pub const MANUAL_BACKOFF_MAX: Duration = Duration::from_secs(120);
 pub const MANUAL_STABLE: Duration = Duration::from_secs(30);
 /// Max cool-down entries (oldest dropped).
 const MAX_COOLDOWNS: usize = 4_096;
-/// While the inbound slots are full, an IP whose inbound peer was just evicted, or whose
-/// inbound connection lasted less than [`SHORT_INBOUND`], may not evict anyone for this
-/// long: it is refused instead. Without this an evicted node redials at once and evicts
-/// the youngest peer, which is the one that replaced it (eviction ping-pong), and a peer
-/// that connects and leaves every second evicts an established peer each time.
+/// While the inbound slots are full, a newcomer that was barred may not evict anyone for
+/// this long: it is refused instead. Barred are the node id of a peer we just evicted or
+/// whose inbound connection lasted less than [`SHORT_INBOUND`] (authenticated, so CGNAT
+/// neighbours do not bar each other), and the IP of a newcomer whose handshake failed or
+/// was refused (duplicate, banned, cooling or self node id) or that made
+/// [`SHORT_INBOUND_IP_LIMIT`] short connections inside this window. Without this an evicted
+/// node redials at once and evicts the youngest peer, which is the one that replaced it
+/// (eviction ping-pong), and a peer that connects and leaves every second evicts an
+/// established peer each time. Eviction itself is decided only after a successful
+/// handshake, on a QUIC-validated source address.
 pub const EVICT_REJOIN: Duration = Duration::from_secs(60);
+/// Short authenticated inbound connections from one IP inside [`EVICT_REJOIN`] after which
+/// that IP (not only those node ids) is barred from evicting: fresh node ids are cheap.
+pub const SHORT_INBOUND_IP_LIMIT: u32 = 2;
+/// With no outbound peer for this long, a due seed is dialled directly (not left to a
+/// random address-manager pick).
+pub const ISOLATED_SEED_DIAL: Duration = Duration::from_secs(30);
+/// Address-manager picks tried per tick when a pick is not dialable (backing off, banned).
+const PICKS_PER_TICK: usize = 8;
 /// An inbound connection shorter than this counts as churn (see [`EVICT_REJOIN`]).
 pub const SHORT_INBOUND: Duration = Duration::from_secs(10);
 /// QUIC application close code: normal close (diagnostic only; older nodes send 0 always).
 pub const CLOSE_BYE: u32 = 0;
+/// QUIC application close code: the BBC handshake failed.
+pub const CLOSE_HANDSHAKE: u32 = 1;
+/// QUIC application close code: refused after the handshake (duplicate, banned, cooling
+/// down, or our own node id).
+pub const CLOSE_REFUSED: u32 = 2;
+/// QUIC application close code: refused after the handshake because the inbound slots are
+/// full and this newcomer may not evict (or nobody is evictable).
+pub const CLOSE_FULL: u32 = 5;
 /// QUIC application close code: we evicted the peer for a newcomer.
 pub const CLOSE_EVICTED: u32 = 3;
 /// QUIC application close code: the peer violated the protocol.
@@ -185,8 +206,16 @@ pub struct NetState {
     /// Configured seeds: never forgotten on a failed dial, and re-added to the address
     /// manager when a node with no outbound peer has nothing left to dial.
     seeds: Vec<SocketAddr>,
-    /// IPs (by [`ip_key`]) that may not evict an inbound peer before the given instant.
+    /// IPs (by [`ip_key`]) that may not evict an inbound peer before the given instant
+    /// (unauthenticated churn: failed or refused handshakes, repeated short connections).
     no_evict: HashMap<IpAddr, Instant>,
+    /// Node ids that may not evict an inbound peer before the given instant (evicted, or
+    /// a short authenticated inbound connection).
+    no_evict_ids: HashMap<NodeId, Instant>,
+    /// Short authenticated inbound connections per IP: (count, window end).
+    short_inbound: HashMap<IpAddr, (u32, Instant)>,
+    /// Since when we have had no outbound peer (`None` while we have one).
+    isolated_since: Option<Instant>,
     /// Inbound peers evicted for a newcomer (metrics/tests).
     pub evictions: u64,
     /// Jitter source (xorshift; not security relevant).
@@ -246,6 +275,9 @@ impl NetState {
             redial: HashMap::new(),
             seeds,
             no_evict: HashMap::new(),
+            no_evict_ids: HashMap::new(),
+            short_inbound: HashMap::new(),
+            isolated_since: None,
             evictions: 0,
             jitter: seed | 1,
         }
@@ -350,20 +382,47 @@ impl NetState {
         backoff_record(&mut self.redial, addr, id, uptime, r);
     }
 
-    /// Bar `ip` from evicting an inbound peer for [`EVICT_REJOIN`].
+    /// Bar §ip§ from evicting an inbound peer for [§EVICT_REJOIN§].
     fn bar_eviction(&mut self, ip: IpAddr, now: Instant) {
-        if self.no_evict.len() >= MAX_COOLDOWNS {
-            self.no_evict.retain(|_, t| *t > now);
-        }
-        if self.no_evict.len() < MAX_COOLDOWNS {
-            let until = now.checked_add(EVICT_REJOIN).unwrap_or(now);
-            self.no_evict.insert(ip_key(ip), until);
+        let until = now.checked_add(EVICT_REJOIN).unwrap_or(now);
+        insert_bounded(&mut self.no_evict, ip_key(ip), until, now);
+    }
+
+    /// Bar node §id§ from evicting an inbound peer for [§EVICT_REJOIN§].
+    fn bar_eviction_id(&mut self, id: NodeId, now: Instant) {
+        let until = now.checked_add(EVICT_REJOIN).unwrap_or(now);
+        insert_bounded(&mut self.no_evict_ids, id, until, now);
+    }
+
+    /// A short authenticated inbound connection from §ip§ (node §id§) ended: bar the id,
+    /// and the IP too once it reaches [§SHORT_INBOUND_IP_LIMIT§] inside the window.
+    fn note_short_inbound(&mut self, ip: IpAddr, id: NodeId, now: Instant) {
+        self.bar_eviction_id(id, now);
+        let k = ip_key(ip);
+        let until = now.checked_add(EVICT_REJOIN).unwrap_or(now);
+        let count = match self.short_inbound.get(&k) {
+            Some((c, end)) if *end > now => c.saturating_add(1),
+            _ => 1,
+        };
+        let end = self
+            .short_inbound
+            .get(&k)
+            .filter(|(_, e)| *e > now)
+            .map_or(until, |(_, e)| *e);
+        insert_bounded(&mut self.short_inbound, k, (count, end), now);
+        if count >= SHORT_INBOUND_IP_LIMIT {
+            self.bar_eviction(ip, now);
         }
     }
 
-    /// May a newcomer from `ip` evict an inbound peer now?
+    /// May a newcomer from §ip§ evict an inbound peer now (IP bar only)?
     pub fn may_evict(&self, ip: &IpAddr, now: Instant) -> bool {
         self.no_evict.get(&ip_key(*ip)).is_none_or(|t| *t <= now)
+    }
+
+    /// May the authenticated newcomer §id§ at §ip§ evict an inbound peer now?
+    pub fn may_evict_peer(&self, ip: &IpAddr, id: &NodeId, now: Instant) -> bool {
+        self.may_evict(ip, now) && self.no_evict_ids.get(id).is_none_or(|t| *t <= now)
     }
 
     fn outbound_groups(&self) -> BTreeSet<NetGroup> {
@@ -373,6 +432,46 @@ impl NetState {
             .map(|p| netgroup(&p.addr.ip()))
             .collect()
     }
+}
+
+/// Bar `ip` from evicting (takes the net lock).
+fn n_bar(node: &Node, ip: IpAddr) {
+    lock(&node.net).bar_eviction(ip, Instant::now());
+}
+
+/// Expiry of a bounded bar-list value.
+trait Expiry {
+    fn expiry(&self) -> Instant;
+}
+impl Expiry for Instant {
+    fn expiry(&self) -> Instant {
+        *self
+    }
+}
+impl Expiry for (u32, Instant) {
+    fn expiry(&self) -> Instant {
+        self.1
+    }
+}
+
+/// Insert into a bar list of at most [`MAX_COOLDOWNS`] entries. When full, expired entries
+/// are pruned first and then the soonest-expiring entry is replaced, so a flood of keys
+/// cannot make new bars fail open (FR-3).
+fn insert_bounded<K: std::hash::Hash + Eq + Copy, V: Expiry>(
+    map: &mut HashMap<K, V>,
+    k: K,
+    v: V,
+    now: Instant,
+) {
+    if !map.contains_key(&k) && map.len() >= MAX_COOLDOWNS {
+        map.retain(|_, x| x.expiry() > now);
+        if map.len() >= MAX_COOLDOWNS
+            && let Some(old) = map.iter().min_by_key(|(_, x)| x.expiry()).map(|(k, _)| *k)
+        {
+            map.remove(&old);
+        }
+    }
+    map.insert(k, v);
 }
 
 /// Exponential redial backoff with equal jitter (`r`), shared by manual and addrman peers:
@@ -424,8 +523,9 @@ fn remote_close_reason(conn: &quinn::Connection) -> &'static str {
                 "closed by peer: it evicted us (its inbound slots are full)"
             }
             x if x == u64::from(CLOSE_VIOLATION) => "closed by peer: it saw a protocol violation",
-            2 => "closed by peer: refused after handshake",
-            1 => "closed by peer: handshake failed",
+            x if x == u64::from(CLOSE_FULL) => "closed by peer: its inbound slots are full",
+            x if x == u64::from(CLOSE_REFUSED) => "closed by peer: refused after handshake",
+            x if x == u64::from(CLOSE_HANDSHAKE) => "closed by peer: handshake failed",
             _ => "closed by peer",
         },
         Some(E::TimedOut) => "idle timeout (no packets from the peer)",
@@ -677,17 +777,28 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
         let remote = inc.remote_address();
         let ip = canonical_ip(remote.ip());
         let now = Instant::now();
-        let guard = {
+        let (admit, guard) = {
             let mut n = lock(&node.net);
-            if n.bans.ip_banned(&ip, now)
-                || n.ip_cooling(&ip, now)
-                || !admit_inbound(&node, &mut n, &ip)
-            {
-                None
+            let admit = if n.bans.ip_banned(&ip, now) || n.ip_cooling(&ip, now) {
+                Admit::No
             } else {
-                PendingGuard::take(&node, &mut n, ip)
-            }
+                admit_inbound(&node, &n, &ip)
+            };
+            let guard = match admit {
+                Admit::No => None,
+                // Slots full: no slot work on an unvalidated source address (spoofed
+                // Initials); a QUIC Retry proves the address first.
+                Admit::IfEvicting if !inc.remote_address_validated() => None,
+                _ => PendingGuard::take(&node, &mut n, ip),
+            };
+            (admit, guard)
         };
+        if admit == Admit::IfEvicting && !inc.remote_address_validated() && inc.may_retry() {
+            if inc.retry().is_err() {
+                debug!(addr = %remote, "inbound retry failed");
+            }
+            continue;
+        }
         let Some(guard) = guard else {
             if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
                 debug!(addr = %remote, suppressed, "inbound connection refused (ban or slot limits)");
@@ -703,6 +814,7 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                     if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
                         debug!(addr = %remote, suppressed, "inbound QUIC/TLS setup failed");
                     }
+                    lock(&node.net).bar_eviction(remote.ip(), Instant::now());
                     return;
                 }
             };
@@ -711,58 +823,81 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
     }
 }
 
-/// Inbound slot policy: per-netgroup cap, total cap with eviction of a non-protected peer.
-fn admit_inbound(node: &Node, n: &mut NetState, ip: &IpAddr) -> bool {
-    let l = &node.cfg.limits;
-    let g = netgroup(ip);
-    let inbound: Vec<(u64, &PeerInfo)> = n
-        .peers
+/// Pre-handshake inbound admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// Refuse now.
+    No,
+    /// A free slot: admit.
+    Yes,
+    /// Slots full: admit to a (capped) pending handshake only; whether someone is evicted
+    /// is decided after the handshake ([§evict_for_newcomer§]).
+    IfEvicting,
+}
+
+/// Inbound candidates for eviction (all inbound peers).
+fn inbound_candidates(n: &NetState) -> Vec<InboundCandidate> {
+    n.peers
         .iter()
         .filter(|(_, p)| p.inbound)
-        .map(|(k, p)| (*k, p))
-        .collect();
-    let same_group = inbound
-        .iter()
-        .filter(|(_, p)| netgroup(&p.addr.ip()) == g)
-        .count();
-    if same_group >= l.max_inbound_per_netgroup {
-        return false;
-    }
-    if inbound.len() < l.max_inbound {
-        return true;
-    }
-    let now = Instant::now();
-    if !n.may_evict(ip, now) {
-        return false;
-    }
-    let cands: Vec<InboundCandidate> = inbound
-        .iter()
         .map(|(k, p)| InboundCandidate {
             key: *k,
             ip: p.addr.ip(),
             connected: p.since,
             last_useful: p.last_useful,
         })
-        .collect();
-    match select_inbound_eviction(&cands, 4) {
-        Some(k) => {
-            let mut evicted = None;
-            if let Some(p) = n.peers.get(&k) {
-                if let Some(suppressed) = crate::logging::EVICT_BUDGET.allow() {
-                    info!(peer = k, addr = %p.addr, suppressed, "evicting an inbound peer for a newcomer");
-                }
-                p.close.notify_one();
-                evicted = Some(p.addr.ip());
-            }
-            if let Some(eip) = evicted {
-                // It will redial at once: it may not evict anyone in turn for a while.
-                n.bar_eviction(eip, now);
-                n.evictions = n.evictions.saturating_add(1);
-            }
-            true
-        }
-        None => false,
+        .collect()
+}
+
+/// Inbound slot policy before the handshake: per-netgroup cap, then the total cap. Nobody is
+/// evicted here (FR-1): a full node only admits a newcomer that is not barred and for which
+/// a victim exists, and decides after the handshake.
+fn admit_inbound(node: &Node, n: &NetState, ip: &IpAddr) -> Admit {
+    let l = &node.cfg.limits;
+    let g = netgroup(ip);
+    let cands = inbound_candidates(n);
+    let same_group = cands.iter().filter(|p| netgroup(&p.ip) == g).count();
+    if same_group >= l.max_inbound_per_netgroup {
+        return Admit::No;
     }
+    if cands.len() < l.max_inbound {
+        return Admit::Yes;
+    }
+    if !n.may_evict(ip, Instant::now()) || select_inbound_eviction(&cands, 4).is_none() {
+        return Admit::No;
+    }
+    Admit::IfEvicting
+}
+
+/// After a successful handshake: make room for the authenticated newcomer §id§ at §ip§ if
+/// the inbound slots are full. §false§: refuse it (barred, or nobody is evictable).
+fn evict_for_newcomer(node: &Node, n: &mut NetState, ip: &IpAddr, id: &NodeId) -> bool {
+    let cands = inbound_candidates(n);
+    if cands.len() < node.cfg.limits.max_inbound {
+        return true;
+    }
+    let now = Instant::now();
+    if !n.may_evict_peer(ip, id, now) {
+        return false;
+    }
+    let Some(k) = select_inbound_eviction(&cands, 4) else {
+        return false;
+    };
+    let mut evicted = None;
+    if let Some(p) = n.peers.get(&k) {
+        if let Some(suppressed) = crate::logging::EVICT_BUDGET.allow() {
+            info!(peer = k, addr = %p.addr, suppressed, "evicting an inbound peer for a newcomer");
+        }
+        p.close.notify_one();
+        evicted = Some(p.node_id);
+    }
+    if let Some(vid) = evicted {
+        // It will redial at once: it may not evict anyone in turn for a while (by node id,
+        // so other nodes behind the same address are not barred).
+        n.bar_eviction_id(vid, now);
+        n.evictions = n.evictions.saturating_add(1);
+    }
+    true
 }
 
 async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
@@ -792,25 +927,52 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                 .map(|a| (*a, true))
                 .collect();
             let outbound = n.peers.values().filter(|p| !p.inbound && !p.manual).count();
+            if outbound == 0 {
+                n.isolated_since.get_or_insert(now);
+            } else {
+                n.isolated_since = None;
+            }
+            let isolated = n
+                .isolated_since
+                .is_some_and(|t| now.duration_since(t) >= ISOLATED_SEED_DIAL);
+            let dialable = |n: &NetState, a: &SocketAddr| {
+                !connected.contains(a)
+                    && !n.dialing.contains(a)
+                    && n.auto_dial_ok(a, &node.cfg.connect, now)
+                    && n.redial_due(a, now)
+            };
             if outbound < node.cfg.limits.max_outbound {
-                let groups = n.outbound_groups();
-                let mut pick = n.addrman.select(&groups);
-                if pick.is_none() && outbound == 0 {
-                    // Nothing left to dial (each address failed once and was forgotten):
-                    // fall back to the configured seeds so an isolated node can rejoin.
-                    let seeds = n.seeds.clone();
-                    for s in seeds {
-                        n.addrman.add_seed(s);
-                    }
-                    pick = n.addrman.select(&groups);
-                }
-                if let Some(a) = pick
-                    && !connected.contains(&a)
-                    && !n.dialing.contains(&a)
-                    && n.auto_dial_ok(&a, &node.cfg.connect, now)
-                    && n.redial_due(&a, now)
-                {
+                // Isolated for a while: dial a due seed directly (FR-4), instead of waiting
+                // for a random address-manager pick among dead or gossiped addresses.
+                let seed = if isolated {
+                    n.seeds.iter().copied().find(|a| dialable(&n, a))
+                } else {
+                    None
+                };
+                if let Some(a) = seed {
                     t.push((a, false));
+                } else {
+                    let groups = n.outbound_groups();
+                    if outbound == 0 && n.addrman.select(&groups).is_none() {
+                        // Nothing left to dial (each address failed once and was
+                        // forgotten): fall back to the configured seeds.
+                        let seeds = n.seeds.clone();
+                        for s in seeds {
+                            n.addrman.add_seed(s);
+                        }
+                    }
+                    // A pick that is backing off (or banned, or busy) does not waste the
+                    // tick: try a few more.
+                    for _ in 0..PICKS_PER_TICK {
+                        match n.addrman.select(&groups) {
+                            Some(a) if dialable(&n, &a) => {
+                                t.push((a, false));
+                                break;
+                            }
+                            Some(_) => {}
+                            None => break,
+                        }
+                    }
                 }
             }
             for (a, _) in &t {
@@ -916,7 +1078,11 @@ async fn run_connection(
             if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
                 info!(%addr, dir = dir(role == Role::Listener), error = %e, suppressed, "handshake failed");
             }
-            conn.close(1u32.into(), b"handshake");
+            if role == Role::Listener {
+                // Unauthenticated churn: this IP may not evict anyone for a while (FR-1).
+                n_bar(&node, addr.ip());
+            }
+            conn.close(CLOSE_HANDSHAKE.into(), b"handshake");
             return Outcome::default();
         }
     };
@@ -936,6 +1102,10 @@ async fn run_connection(
         let cooling = n.id_cooling(&node_id, now);
         if dup || banned || cooling || node_id == node.identity.id() {
             n.handshakes_refused = n.handshakes_refused.saturating_add(1);
+            if role == Role::Listener {
+                // Refused newcomers never evict, and are barred from trying again (FR-1).
+                n.bar_eviction(addr.ip(), now);
+            }
             drop(n);
             let reason = if banned {
                 "banned"
@@ -949,7 +1119,19 @@ async fn run_connection(
             if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
                 info!(%addr, node_id = %short_id(&node_id), reason, suppressed, "peer refused after handshake");
             }
-            conn.close(2u32.into(), b"refused");
+            conn.close(CLOSE_REFUSED.into(), b"refused");
+            return Outcome {
+                node_id: Some(node_id),
+                uptime: None,
+            };
+        }
+        if role == Role::Listener && !evict_for_newcomer(&node, &mut n, &addr.ip(), &node_id) {
+            n.handshakes_refused = n.handshakes_refused.saturating_add(1);
+            drop(n);
+            if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
+                debug!(%addr, node_id = %short_id(&node_id), suppressed, "inbound refused: slots full");
+            }
+            conn.close(CLOSE_FULL.into(), b"full");
             return Outcome {
                 node_id: Some(node_id),
                 uptime: None,
@@ -1015,6 +1197,13 @@ async fn run_connection(
         ),
         _ = stop.wait_for(|v| *v) => ("shutdown".to_string(), CLOSE_BYE, b"bye"),
     };
+    let (code, msg): (u32, &[u8]) =
+        if code == CLOSE_EVICTED && lock(&node.net).bans.id_banned(&node_id, Instant::now()) {
+            // `close` is also notified by a ban: that is not an eviction.
+            (CLOSE_VIOLATION, b"violation")
+        } else {
+            (code, msg)
+        };
     let overrun = peer.overrun;
     let stalled_out = peer.stalled_out;
     writer.abort();
@@ -1056,9 +1245,10 @@ async fn run_connection(
     n.stall_streak.remove(&key);
     n.txs_in_flight.retain(|_, (p, _)| *p != key);
     let peers = n.peers.len();
-    if role == Role::Listener && since.elapsed() < SHORT_INBOUND {
-        // Churn: this IP may not evict an established peer for a while (EVICT_REJOIN).
-        n.bar_eviction(addr.ip(), Instant::now());
+    if role == Role::Listener && since.elapsed() < SHORT_INBOUND && code != CLOSE_EVICTED {
+        // Churn: this node id (and the IP after repeats) may not evict an established peer
+        // for a while (EVICT_REJOIN). A peer we evicted is already barred by node id.
+        n.note_short_inbound(addr.ip(), node_id, Instant::now());
     }
     drop(n);
     for id in orphaned {
@@ -2000,5 +2190,33 @@ impl PeerLoop {
         }
         let _ = unix_now;
         true
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+mod bar_list_tests {
+    use super::*;
+
+    /// FR-3: a full bar list replaces its soonest-expiring entry instead of dropping the
+    /// new bar.
+    #[test]
+    fn full_bar_list_replaces_the_soonest_expiring_entry() {
+        let now = Instant::now();
+        let mut m: HashMap<u32, Instant> = HashMap::new();
+        for i in 0..MAX_COOLDOWNS {
+            let k = u32::try_from(i).unwrap();
+            m.insert(k, now + Duration::from_secs(10 + u64::from(k)));
+        }
+        let new_key = u32::MAX;
+        insert_bounded(&mut m, new_key, now + Duration::from_secs(60), now);
+        assert_eq!(m.len(), MAX_COOLDOWNS);
+        assert!(m.contains_key(&new_key), "the new bar is kept");
+        assert!(!m.contains_key(&0), "the soonest-expiring bar was replaced");
+        // Expired entries are pruned first.
+        let later = now + Duration::from_secs(20);
+        insert_bounded(&mut m, new_key - 1, later + Duration::from_secs(60), later);
+        assert!(m.len() < MAX_COOLDOWNS);
+        assert!(m.contains_key(&(new_key - 1)));
     }
 }
