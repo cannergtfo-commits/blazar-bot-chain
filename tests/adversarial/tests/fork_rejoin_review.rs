@@ -96,9 +96,12 @@ async fn fr1_handshake_less_newcomer_evicts_and_is_never_barred() {
     eprintln!(
         "FR-1: {rounds} handshake-less connections -> {ev} evictions; attacker may still evict: {atk_may_evict}"
     );
-    assert!(
-        ev <= 1 && !atk_may_evict,
-        "FR-1: a newcomer that never completes the BBC handshake evicted {ev} peers in {rounds} tries and is not barred (may_evict={atk_may_evict})"
+    // The property that matters (FR-1): a newcomer that never completes the BBC handshake
+    // evicts nobody. Whether its IP is barred is secondary: only repeated failures from a
+    // validated address bar it (FR2-1).
+    assert_eq!(
+        ev, 0,
+        "FR-1: a newcomer that never completes the BBC handshake evicted {ev} peers in {rounds} tries (may_evict={atk_may_evict})"
     );
 }
 
@@ -145,9 +148,9 @@ async fn fr1b_refused_duplicate_newcomer_evicts_and_is_never_barred() {
     eprintln!(
         "FR-1b: duplicate-id newcomer -> {ev} evictions; attacker may still evict: {atk_may_evict}"
     );
-    assert!(
-        ev <= 1 && !atk_may_evict,
-        "FR-1b: refused duplicate newcomer evicted {ev} peers and is not barred (may_evict={atk_may_evict})"
+    assert_eq!(
+        ev, 0,
+        "FR-1b: refused duplicate newcomer evicted {ev} peers (may_evict={atk_may_evict})"
     );
 }
 
