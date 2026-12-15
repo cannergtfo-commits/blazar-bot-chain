@@ -80,6 +80,20 @@ pub const MANUAL_BACKOFF_MAX: Duration = Duration::from_secs(120);
 pub const MANUAL_STABLE: Duration = Duration::from_secs(30);
 /// Max cool-down entries (oldest dropped).
 const MAX_COOLDOWNS: usize = 4_096;
+/// While the inbound slots are full, an IP whose inbound peer was just evicted, or whose
+/// inbound connection lasted less than [`SHORT_INBOUND`], may not evict anyone for this
+/// long: it is refused instead. Without this an evicted node redials at once and evicts
+/// the youngest peer, which is the one that replaced it (eviction ping-pong), and a peer
+/// that connects and leaves every second evicts an established peer each time.
+pub const EVICT_REJOIN: Duration = Duration::from_secs(60);
+/// An inbound connection shorter than this counts as churn (see [`EVICT_REJOIN`]).
+pub const SHORT_INBOUND: Duration = Duration::from_secs(10);
+/// QUIC application close code: normal close (diagnostic only; older nodes send 0 always).
+pub const CLOSE_BYE: u32 = 0;
+/// QUIC application close code: we evicted the peer for a newcomer.
+pub const CLOSE_EVICTED: u32 = 3;
+/// QUIC application close code: the peer violated the protocol.
+pub const CLOSE_VIOLATION: u32 = 4;
 
 /// One connected peer as seen by the registry.
 pub struct PeerInfo {
@@ -165,6 +179,16 @@ pub struct NetState {
     cooldown_ips: HashMap<IpAddr, Instant>,
     /// Manual (`connect`) peers: redial backoff and the node id last seen there.
     manual: HashMap<SocketAddr, ManualState>,
+    /// Addrman (automatic) dial targets: redial backoff after a failed dial or a short
+    /// connection (same schedule as manual peers). A stable connection clears the entry.
+    redial: HashMap<SocketAddr, ManualState>,
+    /// Configured seeds: never forgotten on a failed dial, and re-added to the address
+    /// manager when a node with no outbound peer has nothing left to dial.
+    seeds: Vec<SocketAddr>,
+    /// IPs (by [`ip_key`]) that may not evict an inbound peer before the given instant.
+    no_evict: HashMap<IpAddr, Instant>,
+    /// Inbound peers evicted for a newcomer (metrics/tests).
+    pub evictions: u64,
     /// Jitter source (xorshift; not security relevant).
     jitter: u64,
 }
@@ -187,8 +211,9 @@ impl NetState {
     /// Empty state.
     pub fn new(cfg: &NodeConfig, seed: u64) -> Self {
         let mut addrman = AddrMan::new(AddrManLimits::default(), seed);
-        for s in cfg.effective_seeds() {
-            addrman.add_seed(s);
+        let seeds = cfg.effective_seeds();
+        for s in &seeds {
+            addrman.add_seed(*s);
         }
         NetState {
             peers: HashMap::new(),
@@ -218,6 +243,10 @@ impl NetState {
             cooldown_ids: HashMap::new(),
             cooldown_ips: HashMap::new(),
             manual: HashMap::new(),
+            redial: HashMap::new(),
+            seeds,
+            no_evict: HashMap::new(),
+            evictions: 0,
             jitter: seed | 1,
         }
     }
@@ -285,35 +314,56 @@ impl NetState {
     /// Record the outcome of a manual dial: `uptime` of the connection (`None`: dial or
     /// handshake failed, or the connection was refused right after the handshake).
     fn manual_done(&mut self, addr: SocketAddr, id: Option<NodeId>, uptime: Option<Duration>) {
-        let now = Instant::now();
         let r = self.next_jitter();
-        let m = self.manual.entry(addr).or_insert(ManualState {
-            next: now,
-            delay: MANUAL_BACKOFF_MIN,
-            id: None,
-            failures: 0,
-        });
-        if id.is_some() {
-            m.id = id;
-        }
+        backoff_record(&mut self.manual, addr, id, uptime, r);
+    }
+
+    /// May the dial loop pick the addrman address `a` now (its redial backoff elapsed)?
+    pub fn redial_due(&self, a: &SocketAddr, now: Instant) -> bool {
+        self.redial.get(a).is_none_or(|m| now >= m.next)
+    }
+
+    /// Redial backoff of an addrman address (tests / metrics).
+    pub fn redial_state(&self, a: &SocketAddr) -> Option<ManualState> {
+        self.redial.get(a).copied()
+    }
+
+    /// Whether `a` is a configured seed.
+    pub fn is_seed(&self, a: &SocketAddr) -> bool {
+        self.seeds.contains(a)
+    }
+
+    /// Record how an automatic (addrman) dial ended; same arguments as `manual_done`.
+    fn redial_done(&mut self, addr: SocketAddr, id: Option<NodeId>, uptime: Option<Duration>) {
         if uptime.is_some_and(|u| u >= MANUAL_STABLE) {
-            m.delay = MANUAL_BACKOFF_MIN;
-            m.failures = 0;
-            m.next = now.checked_add(MANUAL_BACKOFF_MIN).unwrap_or(now);
+            self.redial.remove(&addr);
             return;
         }
-        m.failures = m.failures.saturating_add(1);
-        let d = if m.failures <= 1 {
-            MANUAL_BACKOFF_MIN
-        } else {
-            m.delay.saturating_mul(2).min(MANUAL_BACKOFF_MAX)
-        };
-        m.delay = d;
-        // Equal jitter: wait between d/2 and d.
-        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(2);
-        let half = ms / 2;
-        let wait = half.saturating_add(r.checked_rem(half.max(1)).unwrap_or(0));
-        m.next = now.checked_add(Duration::from_millis(wait)).unwrap_or(now);
+        if !self.redial.contains_key(&addr) && self.redial.len() >= MAX_COOLDOWNS {
+            let now = Instant::now();
+            self.redial.retain(|_, m| m.next > now);
+            if self.redial.len() >= MAX_COOLDOWNS && !self.is_seed(&addr) {
+                return;
+            }
+        }
+        let r = self.next_jitter();
+        backoff_record(&mut self.redial, addr, id, uptime, r);
+    }
+
+    /// Bar `ip` from evicting an inbound peer for [`EVICT_REJOIN`].
+    fn bar_eviction(&mut self, ip: IpAddr, now: Instant) {
+        if self.no_evict.len() >= MAX_COOLDOWNS {
+            self.no_evict.retain(|_, t| *t > now);
+        }
+        if self.no_evict.len() < MAX_COOLDOWNS {
+            let until = now.checked_add(EVICT_REJOIN).unwrap_or(now);
+            self.no_evict.insert(ip_key(ip), until);
+        }
+    }
+
+    /// May a newcomer from `ip` evict an inbound peer now?
+    pub fn may_evict(&self, ip: &IpAddr, now: Instant) -> bool {
+        self.no_evict.get(&ip_key(*ip)).is_none_or(|t| *t <= now)
     }
 
     fn outbound_groups(&self) -> BTreeSet<NetGroup> {
@@ -322,6 +372,68 @@ impl NetState {
             .filter(|p| !p.inbound)
             .map(|p| netgroup(&p.addr.ip()))
             .collect()
+    }
+}
+
+/// Exponential redial backoff with equal jitter (`r`), shared by manual and addrman peers:
+/// a connection that stayed up [`MANUAL_STABLE`] resets it; anything shorter (or a failed
+/// dial or handshake, `uptime == None`) doubles the delay up to [`MANUAL_BACKOFF_MAX`].
+fn backoff_record(
+    map: &mut HashMap<SocketAddr, ManualState>,
+    addr: SocketAddr,
+    id: Option<NodeId>,
+    uptime: Option<Duration>,
+    r: u64,
+) {
+    let now = Instant::now();
+    let m = map.entry(addr).or_insert(ManualState {
+        next: now,
+        delay: MANUAL_BACKOFF_MIN,
+        id: None,
+        failures: 0,
+    });
+    if id.is_some() {
+        m.id = id;
+    }
+    if uptime.is_some_and(|u| u >= MANUAL_STABLE) {
+        m.delay = MANUAL_BACKOFF_MIN;
+        m.failures = 0;
+        m.next = now.checked_add(MANUAL_BACKOFF_MIN).unwrap_or(now);
+        return;
+    }
+    m.failures = m.failures.saturating_add(1);
+    let d = if m.failures <= 1 {
+        MANUAL_BACKOFF_MIN
+    } else {
+        m.delay.saturating_mul(2).min(MANUAL_BACKOFF_MAX)
+    };
+    m.delay = d;
+    // Equal jitter: wait between d/2 and d.
+    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(2);
+    let half = ms / 2;
+    let wait = half.saturating_add(r.checked_rem(half.max(1)).unwrap_or(0));
+    m.next = now.checked_add(Duration::from_millis(wait)).unwrap_or(now);
+}
+
+/// Why the remote side ended a connection, from the QUIC close state (diagnostics).
+fn remote_close_reason(conn: &quinn::Connection) -> &'static str {
+    use quinn::ConnectionError as E;
+    match conn.close_reason() {
+        Some(E::ApplicationClosed(c)) => match c.error_code.into_inner() {
+            x if x == u64::from(CLOSE_EVICTED) => {
+                "closed by peer: it evicted us (its inbound slots are full)"
+            }
+            x if x == u64::from(CLOSE_VIOLATION) => "closed by peer: it saw a protocol violation",
+            2 => "closed by peer: refused after handshake",
+            1 => "closed by peer: handshake failed",
+            _ => "closed by peer",
+        },
+        Some(E::TimedOut) => "idle timeout (no packets from the peer)",
+        Some(E::Reset) => "connection reset by peer",
+        Some(E::ConnectionClosed(_)) => "closed by peer (QUIC transport error)",
+        Some(E::LocallyClosed) => "closed locally",
+        Some(E::VersionMismatch | E::TransportError(_) | E::CidsExhausted) => "QUIC error",
+        None => "stream closed by peer",
     }
 }
 
@@ -619,6 +731,10 @@ fn admit_inbound(node: &Node, n: &mut NetState, ip: &IpAddr) -> bool {
     if inbound.len() < l.max_inbound {
         return true;
     }
+    let now = Instant::now();
+    if !n.may_evict(ip, now) {
+        return false;
+    }
     let cands: Vec<InboundCandidate> = inbound
         .iter()
         .map(|(k, p)| InboundCandidate {
@@ -630,11 +746,18 @@ fn admit_inbound(node: &Node, n: &mut NetState, ip: &IpAddr) -> bool {
         .collect();
     match select_inbound_eviction(&cands, 4) {
         Some(k) => {
+            let mut evicted = None;
             if let Some(p) = n.peers.get(&k) {
                 if let Some(suppressed) = crate::logging::EVICT_BUDGET.allow() {
                     info!(peer = k, addr = %p.addr, suppressed, "evicting an inbound peer for a newcomer");
                 }
                 p.close.notify_one();
+                evicted = Some(p.addr.ip());
+            }
+            if let Some(eip) = evicted {
+                // It will redial at once: it may not evict anyone in turn for a while.
+                n.bar_eviction(eip, now);
+                n.evictions = n.evictions.saturating_add(1);
             }
             true
         }
@@ -671,10 +794,21 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
             let outbound = n.peers.values().filter(|p| !p.inbound && !p.manual).count();
             if outbound < node.cfg.limits.max_outbound {
                 let groups = n.outbound_groups();
-                if let Some(a) = n.addrman.select(&groups)
+                let mut pick = n.addrman.select(&groups);
+                if pick.is_none() && outbound == 0 {
+                    // Nothing left to dial (each address failed once and was forgotten):
+                    // fall back to the configured seeds so an isolated node can rejoin.
+                    let seeds = n.seeds.clone();
+                    for s in seeds {
+                        n.addrman.add_seed(s);
+                    }
+                    pick = n.addrman.select(&groups);
+                }
+                if let Some(a) = pick
                     && !connected.contains(&a)
                     && !n.dialing.contains(&a)
                     && n.auto_dial_ok(&a, &node.cfg.connect, now)
+                    && n.redial_due(&a, now)
                 {
                     t.push((a, false));
                 }
@@ -698,18 +832,31 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                         return;
                     }
                 };
-                let outcome = match conn {
-                    Ok(Ok(conn)) => {
-                        run_connection(node.clone(), conn, Role::Dialer, addr, manual, None).await
-                    }
+                let (outcome, dial_failed) = match conn {
+                    Ok(Ok(conn)) => (
+                        run_connection(node.clone(), conn, Role::Dialer, addr, manual, None).await,
+                        false,
+                    ),
                     _ => {
                         debug!(%addr, manual, "dial failed");
-                        lock(&node.net).addrman.mark_bad(&addr);
-                        Outcome::default()
+                        (Outcome::default(), true)
                     }
                 };
                 let mut n = lock(&node.net);
                 n.dialing.remove(&addr);
+                if dial_failed {
+                    if !manual && n.is_seed(&addr) {
+                        // One failed dial (a network blip, a full seed) must not make the
+                        // node forget its seed for good: keep it and back off instead.
+                        n.redial_done(addr, None, None);
+                    } else {
+                        n.addrman.mark_bad(&addr);
+                    }
+                } else if !manual {
+                    // A connection that ended quickly (evicted, refused, dropped) is
+                    // redialled with backoff, not every tick.
+                    n.redial_done(addr, outcome.node_id, outcome.uptime);
+                }
                 if manual {
                     n.manual_done(addr, outcome.node_id, outcome.uptime);
                     if let Some(m) = n.manual_state(&addr)
@@ -853,25 +1000,35 @@ async fn run_connection(
     let mut peer = PeerLoop::new(&node, key, addr, tx, node_id, role == Role::Dialer);
     peer.start_sync();
     let mut stop = node.shutdown_signal();
-    let mut reason = tokio::select! {
-        _ = peer.run(frecv) => "connection closed or protocol violation",
-        _ = close.notified() => "closed locally (eviction)",
-        _ = stop.wait_for(|v| *v) => "shutdown",
+    let (mut reason, code, msg): (String, u32, &[u8]) = tokio::select! {
+        _ = peer.run(frecv) => match peer.fatal {
+            Some(v) => (format!("protocol violation ({v:?})"), CLOSE_VIOLATION, b"violation"),
+            None => match peer.end {
+                Some(r) => (r.to_string(), CLOSE_BYE, b"bye"),
+                None => (remote_close_reason(&conn).to_string(), CLOSE_BYE, b"bye"),
+            },
+        },
+        _ = close.notified() => (
+            "closed locally (evicted for a newcomer)".to_string(),
+            CLOSE_EVICTED,
+            b"evicted",
+        ),
+        _ = stop.wait_for(|v| *v) => ("shutdown".to_string(), CLOSE_BYE, b"bye"),
     };
     let overrun = peer.overrun;
     let stalled_out = peer.stalled_out;
     writer.abort();
     relay.abort();
-    conn.close(0u32.into(), b"bye");
+    conn.close(code.into(), msg);
     let mut n = lock(&node.net);
     if n.bans.id_banned(&node_id, Instant::now()) {
-        reason = "banned";
+        reason = "banned".to_string();
     } else if overrun {
-        reason = "sustained rate overrun (no ban; cool-down)";
+        reason = "sustained rate overrun (no ban; cool-down)".to_string();
         n.overrun_disconnects = n.overrun_disconnects.saturating_add(1);
         n.cool_down(addr.ip(), node_id, Instant::now());
     } else if stalled_out {
-        reason = "repeated body stalls with nothing delivered (no ban; cool-down)";
+        reason = "repeated body stalls with nothing delivered (no ban; cool-down)".to_string();
         n.stall_disconnects = n.stall_disconnects.saturating_add(1);
         n.cool_down(addr.ip(), node_id, Instant::now());
     }
@@ -899,6 +1056,10 @@ async fn run_connection(
     n.stall_streak.remove(&key);
     n.txs_in_flight.retain(|_, (p, _)| *p != key);
     let peers = n.peers.len();
+    if role == Role::Listener && since.elapsed() < SHORT_INBOUND {
+        // Churn: this IP may not evict an established peer for a while (EVICT_REJOIN).
+        n.bar_eviction(addr.ip(), Instant::now());
+    }
     drop(n);
     for id in orphaned {
         let mut n = lock(&node.net);
@@ -921,7 +1082,7 @@ async fn run_connection(
             dir = dir(role == Role::Listener),
             suppressed,
             secs = since.elapsed().as_secs(),
-            reason,
+            reason = reason.as_str(),
             peers,
             "peer disconnected"
         );
@@ -1009,6 +1170,12 @@ struct PeerLoop {
     /// This peer recently served a parked (refused) branch: skip further GetHeaders
     /// until this instant (cleared if it later gives us a useful header).
     parked_until: Option<Instant>,
+    /// Last violation scored against this peer while handling the current message.
+    last_violation: Option<Violation>,
+    /// The violation that made us close the connection (logged as the reason).
+    fatal: Option<Violation>,
+    /// Why we closed the connection when it was not a violation (logged as the reason).
+    end: Option<&'static str>,
 }
 
 impl PeerLoop {
@@ -1044,6 +1211,9 @@ impl PeerLoop {
             overrun: false,
             stalled_out: false,
             parked_until: None,
+            last_violation: None,
+            fatal: None,
+            end: None,
         }
     }
 
@@ -1095,7 +1265,8 @@ impl PeerLoop {
         Duration::from_secs_f64(m.max(b).clamp(0.005, 1.0))
     }
 
-    fn bad(&self, v: Violation) {
+    fn bad(&mut self, v: Violation) {
+        self.last_violation = Some(v);
         misbehave(&self.node, self.key, v);
     }
 
@@ -1457,6 +1628,7 @@ impl PeerLoop {
         // The peer's chain ended below min_chain_work: useless for IBD (maybe just behind,
         // so not banned). Free the slot, skip this peer for a while, and disconnect.
         node.release_sync_peer(self.key, Some(self.node_id));
+        self.end = Some("peer's chain is below min_chain_work (IBD; no ban)");
         false
     }
 
@@ -1563,17 +1735,21 @@ impl PeerLoop {
                                     }
                                 }
                             }
+                            self.last_violation = None;
                             if !self.handle(m).await {
+                                self.fatal = self.last_violation;
                                 return;
                             }
                         }
                         Err(transport::RecvError::Closed) => return,
                         Err(transport::RecvError::Oversize) => {
                             self.bad(Violation::OversizeMessage);
+                            self.fatal = Some(Violation::OversizeMessage);
                             return;
                         }
                         Err(transport::RecvError::Decode) => {
                             self.bad(Violation::Malformed);
+                            self.fatal = Some(Violation::Malformed);
                             return;
                         }
                     }
