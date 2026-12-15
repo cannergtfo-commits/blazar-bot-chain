@@ -87,13 +87,14 @@ async fn fr3_1_attacker_spends_the_eviction_budget_and_an_honest_newcomer_cannot
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let start = Instant::now();
+    // Ten attacker nodes in ONE network group (127.0/16, like the honest peers above). With
+    // the per-group share only the first MAX_EVICTIONS_PER_GROUP can evict; the rest are
+    // refused (close code 5), so do not wait for them to be admitted.
     for i in 1..=10u8 {
         let x = Node::new(cfg(0xD0 + i, &format!("127.0.1.{i}:0"))).unwrap();
         let (_xa, ex) = net::start(x.clone()).unwrap();
-        assert!(net::dial(x.clone(), &ex, b_addr).await);
-        let id = x.identity.id();
-        let bb = b.clone();
-        wait_for("attacker admitted", 20, || has_peer(&bb, &id)).await;
+        let _ = net::dial(x.clone(), &ex, b_addr).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         keep.push((x, (_xa, ex)));
     }
     let (ev, left) = {
@@ -105,7 +106,13 @@ async fn fr3_1_attacker_spends_the_eviction_budget_and_an_honest_newcomer_cannot
         start.elapsed()
     );
 
-    let mut ch = cfg(0xF0, "127.0.9.1:0");
+    assert!(
+        ev <= u64::from(bbc_node::net::MAX_EVICTIONS_PER_GROUP),
+        "one attacker group evicted {ev} peers in one window"
+    );
+    // The honest newcomer is in another network group (127.9/16): an attacker that owns
+    // one group cannot starve it.
+    let mut ch = cfg(0xF0, "127.9.1.1:0");
     ch.seeds = vec![b_addr];
     let h = Node::new(ch).unwrap();
     let _eh = net::start(h.clone()).unwrap();
