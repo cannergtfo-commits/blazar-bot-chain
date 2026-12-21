@@ -6,11 +6,11 @@
     clippy::indexing_slicing
 )]
 
-use bbc_p2p::codec::{Hello, Message, PROTOCOL_VERSION};
+use bbc_p2p::codec::{Hello, MAX_MESSAGE_BYTES, Message, PROTOCOL_VERSION, encode_frame};
 use bbc_p2p::handshake::{HandshakeError, NodeIdentity, Role, check_hello, verify_proof};
 use bbc_p2p::transport::{
-    FramedRecv, FramedSend, SERVER_NAME, client_config_with, endpoint, exporter, handshake,
-    pq_provider, server_config_with,
+    FramedRecv, FramedSend, RecvError, SERVER_NAME, client_config_with, endpoint, exporter,
+    handshake, pq_provider, server_config_with,
 };
 use bbc_types::Hash32;
 use std::net::SocketAddr;
@@ -107,12 +107,12 @@ async fn mitm_relay_of_identity_proof_is_rejected() {
     let relay = tokio::spawn(async move {
         let c1 = m_ep.accept().await.unwrap().await.unwrap();
         let (s1, r1) = c1.accept_bi().await.unwrap();
-        let (mut s1, mut r1) = (FramedSend(s1), FramedRecv(r1));
+        let (mut s1, mut r1) = (FramedSend(s1), FramedRecv::new(r1));
         let d_hello = r1.recv().await.unwrap();
         let c2 = m_ep.connect(l_addr, SERVER_NAME).unwrap().await.unwrap();
         assert_ne!(exporter(&c1).unwrap(), exporter(&c2).unwrap());
         let (s2, r2) = c2.open_bi().await.unwrap();
-        let (mut s2, mut r2) = (FramedSend(s2), FramedRecv(r2));
+        let (mut s2, mut r2) = (FramedSend(s2), FramedRecv::new(r2));
         assert!(s2.send(&d_hello).await);
         let l_hello = r2.recv().await.unwrap();
         let l_proof = r2.recv().await.unwrap();
@@ -197,4 +197,174 @@ async fn non_hybrid_groups_rejected() {
     let p = pq_provider();
     assert_eq!(p.kx_groups.len(), 1);
     assert_eq!(p.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+}
+
+// ---- cancel-safe receive (GitHub issue #2) -------------------------------------------
+
+/// Everything that must outlive a raw one-stream session.
+struct Raw {
+    _a: quinn::Endpoint,
+    _b: quinn::Endpoint,
+    _ca: quinn::Connection,
+    _cb: quinn::Connection,
+}
+
+/// A raw QUIC stream pair on loopback, without the BBC handshake: the first bytes of
+/// `first` are written before the listener accepts the stream (a QUIC stream is only
+/// visible to the peer once data is sent).
+async fn raw_stream(first: &[u8]) -> (quinn::SendStream, FramedRecv, Raw) {
+    let a = endpoint(lo(), IDLE).unwrap();
+    let b = endpoint(lo(), IDLE).unwrap();
+    let b_addr = b.local_addr().unwrap();
+    let acc = tokio::spawn(async move {
+        let conn = b.accept().await.unwrap().await.unwrap();
+        (b, conn)
+    });
+    let ca = a.connect(b_addr, SERVER_NAME).unwrap().await.unwrap();
+    let (mut s, _r) = ca.open_bi().await.unwrap();
+    s.write_all(first).await.unwrap();
+    let (b, cb) = acc.await.unwrap();
+    let (_sb, rb) = cb.accept_bi().await.unwrap();
+    (
+        s,
+        FramedRecv::new(rb),
+        Raw {
+            _a: a,
+            _b: b,
+            _ca: ca,
+            _cb: cb,
+        },
+    )
+}
+
+/// The node's receive pattern: `recv_sized()` raced against a 500 ms (`TICK`) timer in a
+/// `select!`. Returns the messages and how many ticks fired while waiting.
+async fn recv_with_ticks(r: &mut FramedRecv, want: usize) -> (Vec<(Message, usize)>, u32) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut out = Vec::new();
+    let mut ticks = 0;
+    while out.len() < want {
+        tokio::select! {
+            m = r.recv_sized() => out.push(m.unwrap()),
+            _ = tick.tick() => ticks += 1,
+        }
+    }
+    (out, ticks)
+}
+
+fn big_inv() -> Message {
+    Message::Inv {
+        kind: bbc_p2p::codec::InvKind::Block,
+        ids: (0..3000u32)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&i.to_le_bytes());
+                Hash32(h)
+            })
+            .collect(),
+    }
+}
+
+/// Length prefix and half the payload, then several ticks of silence, then the rest: the
+/// message arrives whole and the ticks did not cost any bytes. Failed before the fix
+/// (the frame lost its tail bytes and the next read saw garbage).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recv_is_cancel_safe_when_ticks_fire_mid_payload() {
+    let m = big_inv();
+    let f = encode_frame(&m).unwrap();
+    let half = 4 + (f.len() - 4) / 2;
+    let (mut s, mut r, _keep) = raw_stream(&f[..half]).await;
+    let rest = f[half..].to_vec();
+    let w = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        s.write_all(&rest).await.unwrap();
+        s
+    });
+    let (got, ticks) = recv_with_ticks(&mut r, 1).await;
+    assert!(ticks >= 2, "only {ticks} ticks while the frame was split");
+    assert_eq!(got[0].0, m);
+    assert_eq!(got[0].1, f.len() - 4);
+    let _ = w.await.unwrap();
+}
+
+/// The pause falls inside the 4-byte length prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recv_is_cancel_safe_when_ticks_fire_mid_prefix() {
+    let f = encode_frame(&Message::Ping(0x0A0B_0C0D_0E0F_1011)).unwrap();
+    let (mut s, mut r, _keep) = raw_stream(&f[..2]).await;
+    let rest = f[2..].to_vec();
+    let w = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        s.write_all(&rest).await.unwrap();
+        s
+    });
+    let (got, ticks) = recv_with_ticks(&mut r, 1).await;
+    assert!(ticks >= 2);
+    assert_eq!(got[0].0, Message::Ping(0x0A0B_0C0D_0E0F_1011));
+    let _ = w.await.unwrap();
+}
+
+/// A frame dribbled out a few bytes at a time with ticks in between, then a second frame
+/// sent in the same write as the tail of the first: both arrive, in order, and the
+/// reader never consumes bytes of the next frame early.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recv_handles_dribbled_and_back_to_back_frames() {
+    let m1 = Message::Ping(1);
+    let m2 = big_inv();
+    let f1 = encode_frame(&m1).unwrap();
+    let f2 = encode_frame(&m2).unwrap();
+    let (mut s, mut r, _keep) = raw_stream(&f1[..1]).await;
+    let (f1c, f2c) = (f1.clone(), f2.clone());
+    let w = tokio::spawn(async move {
+        for piece in f1c[1..].chunks(3) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            s.write_all(piece).await.unwrap();
+        }
+        s.write_all(&f2c).await.unwrap();
+        s
+    });
+    let (got, ticks) = recv_with_ticks(&mut r, 2).await;
+    assert!(ticks >= 1);
+    assert_eq!(got[0].0, m1);
+    assert_eq!(got[1].0, m2);
+    let _ = w.await.unwrap();
+}
+
+/// The cap is still enforced from the length prefix alone (no payload is ever sent, so
+/// nothing could have been allocated and read), including a prefix split in two, and the
+/// error is sticky.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recv_rejects_oversize_length_before_any_payload() {
+    let big = (u32::try_from(MAX_MESSAGE_BYTES).unwrap() + 1).to_le_bytes();
+    let (mut s, mut r, _keep) = raw_stream(&big[..2]).await;
+    let tail = big[2..].to_vec();
+    let w = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        s.write_all(&tail).await.unwrap();
+        s
+    });
+    assert_eq!(r.recv_sized().await.unwrap_err(), RecvError::Oversize);
+    assert_eq!(r.recv().await.unwrap_err(), RecvError::Oversize);
+    let _ = w.await.unwrap();
+
+    let (_s, mut r2, _keep2) = raw_stream(&u32::MAX.to_le_bytes()).await;
+    assert_eq!(r2.recv().await.unwrap_err(), RecvError::Oversize);
+}
+
+/// A stream that ends in the middle of a frame is `Closed`; garbage payloads are `Decode`
+/// and the reader stays framed for the next message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recv_reports_closed_mid_frame_and_decode_errors() {
+    let good = encode_frame(&Message::Ping(7)).unwrap();
+    let mut junk = 4u32.to_le_bytes().to_vec();
+    junk.extend_from_slice(&[0xFF; 4]);
+    let mut first = junk.clone();
+    first.extend_from_slice(&good);
+    let (mut s, mut r, _keep) = raw_stream(&first).await;
+    assert_eq!(r.recv().await.unwrap_err(), RecvError::Decode);
+    assert_eq!(r.recv().await.unwrap(), Message::Ping(7));
+    // Half a frame, then the sender finishes the stream.
+    s.write_all(&good[..6]).await.unwrap();
+    s.finish().unwrap();
+    assert_eq!(r.recv().await.unwrap_err(), RecvError::Closed);
 }
