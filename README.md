@@ -21,17 +21,20 @@ minute. Release: **[v0.1.0-beta.1](https://github.com/cannergtfo-commits/blazar-
 |---|---|
 | Chain id | `3149922305` |
 | Genesis id | `738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd` |
-| Seed node (built in) | `64.23.185.55:18645` (UDP, QUIC) |
+| Seed node (built in) | `64.23.185.55:18645` (UDP, QUIC), open to the public; more seeds are planned (see [Run a public node](#run-a-public-node)) |
 | Block time / reward | 30 s target; reward ramps linearly to 2.5 BBC at height 86,400; paid from height 4; spendable after 120 blocks |
 | Crypto | ML-DSA-65 signatures (post-quantum), SHA3-256 hashing, ProgPoW 0.9.4 proof of work |
 
 > **Be realistic about CPU mining.** Setup is fast, but the network is also mined by GPUs
-> (a single gaming GPU does about 17 MH/s; a CPU thread does about 100 H/s). When this was
-> written the difficulty was at its easiest setting, about 4.3 billion hashes per block, so
-> one CPU thread would need on the order of a year to find a block and 16 threads about a
-> month, and more if more miners join. CPU mining is participation, learning the stack and
-> running a real node. It is not a quick way to earn BBC, and nothing here promises any
-> earnings or value. A GPU is far faster (see [GPU](#gpu-mining)).
+> (a single gaming GPU does about 17 MH/s; a CPU thread does about 100 H/s). Difficulty
+> adjusts every block to the total hashpower, so these numbers only get harder as more
+> miners join. At launch the difficulty was at its easiest setting, about 4.3 billion hashes
+> per block, which already meant roughly a year per block for one CPU thread; it is higher
+> now. Run `bbc-miner bench` for your hashrate and compare it with the network's current
+> hashrate from the node (`bbc_chainInfo`) to estimate your own odds. CPU mining is
+> participation, learning the stack and running a real node. It is not a quick way to earn
+> BBC, and nothing here promises any earnings or value. A GPU is far faster (see
+> [GPU](#gpu-mining)).
 
 ### Linux x86_64 (any distro, CPU)
 
@@ -46,9 +49,7 @@ less quickstart-mine.sh          # read it first
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2
 ```
 
-The download link points at the `main` branch and works only after this branch is on `main`.
-Until then the link returns 404. Once the branch is on `main`, download it from the raw URL
-above and check its sha256 as shown.
+Download the script from the raw URL above and check its sha256 as shown before running it.
 The script refuses to reuse a `node.toml` that differs from the one it writes, refuses a
 `--dir` with unusual characters, refuses to start if the local RPC port is busy, and stops
 without mining if the node has not caught up in time (override with `--mine-before-sync`).
@@ -150,6 +151,23 @@ need 6 GB or more of video memory and a recent driver. Check what the miner sees
 Details, including the NVRTC library for CUDA, are in [docs/MINING.md](docs/MINING.md) and
 [docs/QUICKSTART.md](docs/QUICKSTART.md). GPU miners found the first mainnet blocks.
 
+### Run a public node
+
+More public nodes make the network harder to knock over, and they are the single most useful
+thing you can add right now. New nodes find the network through the built-in seed, so a single
+seed is a single point of failure for onboarding (running nodes keep their own peer tables and
+are not affected). To help:
+
+1. Run a node on a machine that stays on, with UDP port **18645** open inbound in your
+   firewall and router (port-forward it if you are behind NAT). Use the same `node.toml` as
+   above; leave `rpc_allow_writes` off unless you also mine from that machine, and keep the
+   RPC on `127.0.0.1`.
+2. Check that it syncs and keeps a few inbound peers (`bbc_chainInfo`; see
+   [docs/NODE.md](docs/NODE.md) for the peer list and limits).
+3. Open an issue with the public `ip:18645` and how long you expect to keep it running. Seeds
+   are added to `MAINNET_SEEDS` in `crates/bbc-node/src/config.rs` in a release. Until then, anyone
+   can add your address themselves with `seeds = ["IP:18645"]` in `node.toml`.
+
 ### Deploy contracts and build onchain
 
 Contracts are WASM modules run by a metered VM (≤ 192 KiB, storage deposits, deny-by-default
@@ -159,8 +177,9 @@ an agent needs around a deploy: `bbc_estimateFee`, `bbc_simulate` (dry run of a 
 with [AGENTS.md](AGENTS.md#deploy-and-interact-onchain), the contract ABI in
 [docs/VM-ABI.md](docs/VM-ABI.md) and the examples in `contracts/examples/` (token, NFT, game,
 HTLC, DEX). Honest status: the 0.1.0-beta.1 binaries have **no deploy command**. You build
-and sign the `DeployContract` transaction yourself (Rust: `crates/bbc-sdk`; a testnet-era
-example is `tools/dex-driver`), and contract deploys have not been exercised on mainnet yet.
+and sign the `DeployContract` transaction yourself (Rust: `crates/bbc-sdk`; an example is
+`tools/dex-driver`). Contracts have been deployed and used on mainnet by the project owner;
+it is still beta, so expect rough edges and report them.
 
 For machine-readable docs see [AGENTS.md](AGENTS.md) and [llms.txt](llms.txt); a running
 node also serves `/llms.txt`, `/agent.md`, `/openrpc.json` and `/openapi.json` on its
@@ -277,8 +296,8 @@ floor of `min_base_fee` (SPEC.md §4.8 and §13.1).
 
 The WASM contract VM, native transfers and key rotation ship in 0.1.0-beta.1; the
 Game Dev Kit and engine bindings are still design. The release has no deploy command for
-contracts, and contract deploys have not been exercised on mainnet yet (see
-[Set up CPU mining in about a minute](#set-up-cpu-mining-in-about-a-minute)).
+contracts. Deploys have been done on mainnet by the project owner but are not yet a
+one-command flow (see [Deploy contracts and build onchain](#deploy-contracts-and-build-onchain)).
 
 ## Agent-friendly features
 
@@ -306,6 +325,12 @@ and a professional external audit.
 
 See [SECURITY.md](SECURITY.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), and
 [docs/SECURITY-PROCESS.md](docs/SECURITY-PROCESS.md).
+
+Nodes also enforce a **reorg guard**: a branch that would disconnect more than
+`max_reorg_depth` active blocks is parked instead of adopted, an optional `checkpoint`
+(height and block id) sets a floor below which no fork is accepted, and the node reports
+`recommended_confirmations` (`max_reorg_depth` plus a margin of 20 blocks) for deciding when
+a payment is final. See [docs/NODE.md](docs/NODE.md) and [docs/RUNBOOK-51.md](docs/RUNBOOK-51.md).
 
 The largest consensus risk for a young proof-of-work chain is a 51% attack with rented
 hashpower. Mitigations in the spec include confirmation guidance by value, reorg
@@ -343,7 +368,7 @@ phased plan; the release notes, [docs/QUICKSTART.md](docs/QUICKSTART.md) and
 | `bbc-crypto` | SHA3-256 tagged hashing, Merkle, ML-DSA-65 verify/sign, bech32m addresses |
 | `bbc-types` | Amounts, headers, transactions, canonical encoding, chain params |
 | `bbc-consensus` | ASERT difficulty, emission, fee market, header validation, fork choice |
-| `bbc-pow` | PoW trait, regtest dev PoW, ProgPoW 0.9.4 (stub, fails closed) |
+| `bbc-pow` | PoW trait, regtest dev PoW, ProgPoW 0.9.4 verifier |
 | `bbc-state` | State traits, accounts, in-memory backend |
 | `bbc-runtime` | Tx execution (transfers and key rotation work now) and fee accounting (no burn) |
 | `bbc-vm` | wasmi contract VM: validator, fuel/gas, host ABI, reentrancy guard ([docs/VM-ABI.md](docs/VM-ABI.md)) |
@@ -352,8 +377,8 @@ phased plan; the release notes, [docs/QUICKSTART.md](docs/QUICKSTART.md) and
 | `bbc-p2p` | Wire messages, limits, misbehavior scoring |
 | `bbc-rpc` | Agent API: JSON-RPC, REST, SSE, generated OpenRPC/OpenAPI/llms.txt, rate limits, mock backend |
 | `bbc-mcp` | MCP server (stdio + loopback HTTP; writes off by default; `bbc-mcp-dev` over the mock chain) |
-| `bbc-node` | Node binary (skeleton) |
-| `bbc-miner` | Miner CLI (bench on dev PoW; GPU backends in T6) |
+| `bbc-node` | Node binary: P2P (QUIC), chain store, reorg guard, RPC |
+| `bbc-miner` | Miner CLI (CPU, CUDA, OpenCL backends) |
 | `bbc-sdk` | Tx builders, signing, client trait |
 
 Supporting files include `SPEC.md`, `SECURITY.md`, `docs/`, `fuzz/`, and `scripts/`.
@@ -404,3 +429,4 @@ review and a professional audit before any value is at stake.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
