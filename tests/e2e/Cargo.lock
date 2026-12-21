@@ -48,7 +48,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bbc-consensus"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "bbc-pow",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-crypto"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "argon2",
  "bech32",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pow"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-sdk"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-types"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "ruint",

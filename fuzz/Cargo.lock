@@ -153,7 +153,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bbc-consensus"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "bbc-pow",
@@ -164,11 +164,11 @@ dependencies = [
 
 [[package]]
 name = "bbc-contract-sdk"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 
 [[package]]
 name = "bbc-crypto"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bech32",
  "getrandom 0.4.3",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-example-dex-math"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-contract-sdk",
 ]
@@ -218,18 +218,18 @@ dependencies = [
 
 [[package]]
 name = "bbc-gpu-ffi"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "bbc-logfile"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 
 [[package]]
 name = "bbc-mcp"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "axum",
  "bbc-rpc",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-mempool"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-miner"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-consensus",
  "bbc-crypto",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-miner-gpu"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-gpu-ffi",
  "bbc-pow",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-node"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-consensus",
  "bbc-crypto",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-p2p"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-pow"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-rpc"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "axum",
  "bbc-consensus",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-runtime"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-consensus",
  "bbc-crypto",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-state"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "bbc-types",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-types"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-crypto",
  "ruint",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "bbc-vm"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bbc-contract-sdk",
  "bbc-crypto",
