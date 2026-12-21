@@ -64,7 +64,9 @@ rpc_allow_writes = true           # lets the miner on THIS PC submit blocks (loo
 file = "node.log"                 # inside data_dir; rotated at 10 MB, 5 old files kept
 ```
 
-The node already knows the project's seed node, so you do not need to list any peers.
+The node already knows the project's built-in seed node (`64.23.185.55:18645`), so you do not need to list any peers.
+There is also a second public seed, `146.190.24.206:18645`; to use both, add
+`seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]` to `node.toml`.
 To add a friend's node, add `connect = ["their.ip.address:18645"]`.
 
 Start it from a terminal in that folder:

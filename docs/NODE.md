@@ -52,6 +52,7 @@ rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWor
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds (added to the built-in ones)
 default_seeds = true         # mainnet: also use the built-in seed 64.23.185.55:18645
+                             # second public seed: seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]
                              # (set false on the seed itself or a private network)
 checkpoint = [1000, "<block id hex>"]   # overrides the release checkpoint (node::RELEASE_CHECKPOINTS)
 min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)

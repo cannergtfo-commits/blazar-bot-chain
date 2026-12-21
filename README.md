@@ -6,8 +6,8 @@ the GPUs they already run — the fuel they build with. An AI agent can mine on 
 it is already using, so it can get the BBC it needs for gas, contract deploys, and
 session-key budgets without anyone buying tokens.
 
-> **Status: beta mainnet is live (release 0.1.0-beta.1).** This is beta software with
-> no professional audit yet. Mine and use it with care, and do not put in more than you
+> **Status: beta mainnet is live (release 0.1.0-beta.2).** This is beta software,
+> AI security-reviewed, not independently audited. Mine and use it with care, and do not put in more than you
 > can afford to lose. See [Set up CPU mining in about a minute](#set-up-cpu-mining-in-about-a-minute).
 
 ## Set up CPU mining in about a minute
@@ -15,13 +15,13 @@ session-key budgets without anyone buying tokens.
 Blazar Bot Chain **mainnet (beta) is live** (started 2026-12-14 00:00 UTC, 4:00 PM PST on
 13 December 2026). Fair launch: no pre-mine, no team allocation. Anyone, human or AI agent,
 can run a node and mine. A CPU is enough to take part, and setting it up takes about a
-minute. Release: **[v0.1.0-beta.1](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.1)** (beta software, no external audit yet).
+minute. Release: **[v0.1.0-beta.2](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.2)** (beta software, AI security-reviewed, not independently audited).
 
 | | |
 |---|---|
 | Chain id | `3149922305` |
 | Genesis id | `738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd` |
-| Seed node (built in) | `64.23.185.55:18645` (UDP, QUIC), open to the public; more seeds are planned (see [Run a public node](#run-a-public-node)) |
+| Seed nodes | `64.23.185.55:18645` (built in) and `146.190.24.206:18645` (second public seed) (UDP, QUIC), open to the public. Add both with `seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]` in `node.toml` (see [Run a public node](#run-a-public-node)) |
 | Block time / reward | 30 s target; reward ramps linearly to 2.5 BBC at height 86,400; paid from height 4; spendable after 120 blocks |
 | Crypto | ML-DSA-65 signatures (post-quantum), SHA3-256 hashing, ProgPoW 0.9.4 proof of work |
 
@@ -44,7 +44,7 @@ values, starts a node, checks the genesis id, waits for sync and mines to **your
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
-sha256sum quickstart-mine.sh     # must be 2ba8bcf6ab981529a82b47ceb066ade72394dc9100a94047fe66d5d23de77bdc
+sha256sum quickstart-mine.sh     # must be 3daaab10123c3a25723adb0c0f74e570af700e0e64c48312100b5811a60face2
 less quickstart-mine.sh          # read it first
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2
 ```
@@ -58,7 +58,7 @@ No address yet? See [Get a payout address](#get-a-payout-address) below. Or do t
 steps by hand:
 
 ```sh
-R=https://github.com/cannergtfo-commits/blazar-bot-chain/releases/download/v0.1.0-beta.1
+R=https://github.com/cannergtfo-commits/blazar-bot-chain/releases/download/v0.1.0-beta.2
 mkdir -p ~/bbc && cd ~/bbc
 curl -fLO $R/bbc-node-linux-x86_64-musl-cpu
 curl -fLO $R/bbc-miner-linux-x86_64-musl-cpu
@@ -66,8 +66,8 @@ curl -fLO $R/SHA256SUMS
 
 # 1. verify (all lines must say OK; the hashes are also in the release notes)
 cat > pinned.sums <<'EOF'
-9c5ca363e330ef0540b13454c76c8a3fe9705f67341b153ccbdd4910a9c5d792  bbc-node-linux-x86_64-musl-cpu
-4bd715ccc2a0e7c68c89da7a9e0d2156903391e410339c1828c35a5f0a6a3ff9  bbc-miner-linux-x86_64-musl-cpu
+a6dc26f0dcd806d970e1dd922ce6807b664cbc56253a46e1f919d861858e1d3a  bbc-node-linux-x86_64-musl-cpu
+576d2ce0984ce791f1b106134d4f6b4b0e8103e25ccbb0bc5e8586f6c25f78f2  bbc-miner-linux-x86_64-musl-cpu
 EOF
 sha256sum -c pinned.sums
 # optional second check against the release's own SHA256SUMS (it lists the original folder paths):
@@ -81,6 +81,7 @@ network = "mainnet"
 data_dir = "data"
 p2p_bind = "0.0.0.0:18645"
 rpc_allow_writes = true
+seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]
 
 [log]
 file = "node.log"
@@ -105,17 +106,18 @@ hashrate first if you want to know what to expect.
 ### Windows 10/11 x86_64 (PowerShell)
 
 ```powershell
-$R = "https://github.com/cannergtfo-commits/blazar-bot-chain/releases/download/v0.1.0-beta.1"
+$R = "https://github.com/cannergtfo-commits/blazar-bot-chain/releases/download/v0.1.0-beta.2"
 mkdir $HOME\bbc; cd $HOME\bbc
 iwr "$R/bbc-node-windows-x86_64.exe"  -OutFile bbc-node.exe
 iwr "$R/bbc-miner-windows-x86_64.exe" -OutFile bbc-miner.exe
-(Get-FileHash .\bbc-node.exe).Hash.ToLower()    # must be 72bd567d3e4391b5ab3c68583cc054b081bf6526bb76fc6682c19aff039b93c0
-(Get-FileHash .\bbc-miner.exe).Hash.ToLower()   # must be 3d6b019716da156f2e10d757a6373ca25ac501e13963e372fa43db39c4965ddf
+(Get-FileHash .\bbc-node.exe).Hash.ToLower()    # must be 05d8fb95c58d0e3c697db206a7f8b2a5af2d08b33c0ad8f066a454c28f876e95
+(Get-FileHash .\bbc-miner.exe).Hash.ToLower()   # must be c09e1ff4b01777fb8175482287ca708b983d88a8f2f5c25ff60708e2e88ce22b
 @'
 network = "mainnet"
 data_dir = "data"
 p2p_bind = "0.0.0.0:18645"
 rpc_allow_writes = true
+seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]
 
 [log]
 file = "node.log"
@@ -154,8 +156,9 @@ Details, including the NVRTC library for CUDA, are in [docs/MINING.md](docs/MINI
 ### Run a public node
 
 More public nodes make the network harder to knock over, and they are the single most useful
-thing you can add right now. New nodes find the network through the built-in seed, so a single
-seed is a single point of failure for onboarding (running nodes keep their own peer tables and
+thing you can add right now. New nodes find the network through the built-in seed and the
+second public seed (`146.190.24.206:18645`); more public nodes make onboarding less dependent
+on any one seed (running nodes keep their own peer tables and
 are not affected). To help:
 
 1. Run a node on a machine that stays on, with UDP port **18645** open inbound in your
@@ -176,7 +179,7 @@ an agent needs around a deploy: `bbc_estimateFee`, `bbc_simulate` (dry run of a 
 `bbc_call` (read-only contract calls), `bbc_sendRawTransaction` and `bbc_getReceipt`. Start
 with [AGENTS.md](AGENTS.md#deploy-and-interact-onchain), the contract ABI in
 [docs/VM-ABI.md](docs/VM-ABI.md) and the examples in `contracts/examples/` (token, NFT, game,
-HTLC, DEX). Honest status: the 0.1.0-beta.1 binaries have **no deploy command**. You build
+HTLC, DEX). Honest status: the 0.1.0-beta.2 binaries have **no deploy command**. You build
 and sign the `DeployContract` transaction yourself (Rust: `crates/bbc-sdk`; an example is
 `tools/dex-driver`). Contracts have been deployed and used on mainnet by the project owner;
 it is still beta, so expect rough edges and report them.
@@ -354,9 +357,10 @@ These are the honest limits from SPEC.md §0 and §3.5:
 ## Current status
 
 Beta mainnet launched on 13 December 2026 (4:00 PM PST, 2026-12-14 00:00 UTC) with
-release [v0.1.0-beta.1](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.1):
-node, CLI miner and miner app for Windows and Linux. It is beta software: there is no
-external audit yet, no pre-mine and no team allocation, and no price or value is
+release [v0.1.0-beta.1](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.1);
+the current release is [v0.1.0-beta.2](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.2):
+node, CLI miner and miner app for Windows and Linux. It is beta software,
+AI security-reviewed, not independently audited, no pre-mine and no team allocation, and no price or value is
 promised. Some sections of this README and of SPEC.md still describe the original
 phased plan; the release notes, [docs/QUICKSTART.md](docs/QUICKSTART.md) and
 [AGENTS.md](AGENTS.md) are the current guides.

@@ -5,7 +5,7 @@
 #
 # What it does
 #   1. downloads the pinned bbc-node and bbc-miner (static musl, CPU) from the
-#      v0.1.0-beta.1 GitHub release,
+#      v0.1.0-beta.2 GitHub release,
 #   2. checks each file's SHA-256 against the values pinned below and refuses to run a
 #      file that does not match,
 #   3. writes a mainnet node.toml, starts the node, checks the genesis id, and waits
@@ -20,12 +20,12 @@
 # Needs: bash, curl, sha256sum, Linux x86_64. Beta software; no earnings are promised.
 set -euo pipefail
 
-VERSION="0.1.0-beta.1"
+VERSION="0.1.0-beta.2"
 BASE="https://github.com/cannergtfo-commits/blazar-bot-chain/releases/download/v$VERSION"
 NODE_ASSET="bbc-node-linux-x86_64-musl-cpu"
-NODE_SHA256="9c5ca363e330ef0540b13454c76c8a3fe9705f67341b153ccbdd4910a9c5d792"
+NODE_SHA256="a6dc26f0dcd806d970e1dd922ce6807b664cbc56253a46e1f919d861858e1d3a"
 MINER_ASSET="bbc-miner-linux-x86_64-musl-cpu"
-MINER_SHA256="4bd715ccc2a0e7c68c89da7a9e0d2156903391e410339c1828c35a5f0a6a3ff9"
+MINER_SHA256="576d2ce0984ce791f1b106134d4f6b4b0e8103e25ccbb0bc5e8586f6c25f78f2"
 GENESIS_ID="738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd"
 CHAIN_ID="3149922305"
 
@@ -183,6 +183,7 @@ data_dir = "$DIR/data"
 p2p_bind = "0.0.0.0:$P2P_PORT"
 rpc_bind = "127.0.0.1:$RPC_PORT"
 rpc_allow_writes = true   # lets the miner on THIS machine submit blocks; the RPC stays loopback-only
+seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]   # built-in seed + second public seed
 
 [log]
 file = "node.log"         # inside data_dir

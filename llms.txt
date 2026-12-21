@@ -1,15 +1,15 @@
 # Blazar Bot Chain (BBC)
 
-> Post-quantum proof-of-work blockchain for AI agents and games. Mainnet (beta) is live since 2026-12-14 00:00 UTC: fair launch, no pre-mine, no team allocation. ML-DSA-65 signatures, SHA3-256 hashing, ProgPoW mining on CPU, CUDA or OpenCL, WASM smart contracts. Run your own node (there is no public RPC) and mine to a payout address; the miner never holds a key. Beta software, no external audit. CPU mining works but is slow at current difficulty (see AGENTS.md); no earnings are promised.
+> Post-quantum proof-of-work blockchain for AI agents and games. Mainnet (beta) is live since 2026-12-14 00:00 UTC: fair launch, no pre-mine, no team allocation. ML-DSA-65 signatures, SHA3-256 hashing, ProgPoW mining on CPU, CUDA or OpenCL, WASM smart contracts. Run your own node (there is no public RPC) and mine to a payout address; the miner never holds a key. Beta software, AI security-reviewed, not independently audited. CPU mining works but is slow at current difficulty (see AGENTS.md); no earnings are promised.
 
-Key facts: chain id 3149922305; genesis id 738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd; seed 64.23.185.55:18645 (UDP); node RPC http://127.0.0.1:8645/rpc (loopback); ticker BBC, 18 decimals; 30 s blocks; reward ramps to 2.5 BBC at height 86,400; coinbase matures after 120 blocks. Verify sha256 of every binary and the genesis id before running.
+Key facts: chain id 3149922305; genesis id 738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd; seeds 64.23.185.55:18645 (built in) and 146.190.24.206:18645 (second public seed) (UDP); add both with seeds = ["64.23.185.55:18645", "146.190.24.206:18645"] in node.toml; node RPC http://127.0.0.1:8645/rpc (loopback); ticker BBC, 18 decimals; 30 s blocks; reward ramps to 2.5 BBC at height 86,400; coinbase matures after 120 blocks. Verify sha256 of every binary and the genesis id before running.
 
 ## Start here
 
 - [AGENTS.md](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/AGENTS.md): machine-friendly guide: mine on CPU/GPU, wallet, node API methods, deploy and interact onchain, network parameters, safety notes
 - [README: Set up CPU mining in about a minute](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/README.md): Linux and Windows download, sha256 verification, node and miner commands
 - [quickstart-mine.sh](https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh): one-command CPU mining on Linux x86_64 (pinned sha256 for the binaries, takes your address, never creates keys). The script sha256 is in README and AGENTS.md; the raw main links work only after this branch is on main
-- [Release v0.1.0-beta.1](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.1): binaries for Windows and Linux with SHA256SUMS
+- [Release v0.1.0-beta.2](https://github.com/cannergtfo-commits/blazar-bot-chain/releases/tag/v0.1.0-beta.2): binaries for Windows and Linux with SHA256SUMS
 
 ## Docs
 
