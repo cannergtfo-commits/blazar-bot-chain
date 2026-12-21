@@ -43,6 +43,11 @@ pub const BLOCK_STALL: Duration = Duration::from_secs(20);
 /// [`BLOCK_STALL`] plus the time to receive every block queued to that peer up to and
 /// including it, each assumed to be `MAX_BLOCK_BYTES`, at this rate.
 pub const STALL_MIN_RATE: u64 = 1_600_000;
+/// FS-1: max silence between bytes once a frame has started; exceeding it disconnects
+/// cleanly without a ban so a peer cannot park a partial 4 MiB frame indefinitely.
+pub const FRAME_IDLE: Duration = Duration::from_secs(20);
+/// FS-1: base per-frame receive deadline (overall limit is this plus `n / STALL_MIN_RATE`).
+pub const FRAME_DEADLINE_BASE: Duration = Duration::from_secs(20);
 /// PB4-01: a body request whose peer has made no delivery progress for this long is also
 /// sent to other peers (hedged).
 pub const HEDGE_AFTER: Duration = Duration::from_secs(3);
@@ -1989,6 +1994,11 @@ impl PeerLoop {
     }
 
     async fn run(&mut self, mut recv: FramedRecv) {
+        recv.set_limits(transport::FrameLimits {
+            idle: FRAME_IDLE,
+            base: FRAME_DEADLINE_BASE,
+            min_rate: STALL_MIN_RATE,
+        });
         let mut tick = tokio::time::interval(TICK);
         loop {
             tokio::select! {
@@ -2049,6 +2059,19 @@ impl PeerLoop {
                             self.fatal = Some(Violation::Malformed);
                             return;
                         }
+                        Err(transport::RecvError::Stalled) => {
+                            if let Some(suppressed) = crate::logging::CONN_BUDGET.allow() {
+                                info!(
+                                    peer = self.key,
+                                    addr = %self.addr,
+                                    idle_secs = FRAME_IDLE.as_secs(),
+                                    suppressed,
+                                    "peer stalled mid-frame; disconnecting (no ban)"
+                                );
+                            }
+                            self.end = Some("stalled mid-frame (no ban)");
+                            return;
+                        }
                     }
                 }
                 _ = tick.tick() => {
@@ -2098,17 +2121,30 @@ impl PeerLoop {
             }
             Message::Inv { kind, ids } => match kind {
                 InvKind::Block => {
+                    let offered = ids.len();
                     let unknown = {
                         let c = lock(&node.chain);
                         ids.iter().any(|id| !c.index().contains(id))
                     };
                     if unknown {
                         self.get_headers();
+                    } else {
+                        debug!(
+                            peer = self.key,
+                            addr = %self.addr,
+                            offered,
+                            "block inv ignored: all ids already known"
+                        );
                     }
                 }
                 InvKind::Tx => {
                     let now = Instant::now();
+                    let offered = ids.len();
                     let mut want = Vec::new();
+                    let mut known_mempool = 0usize;
+                    let mut known_reject = 0usize;
+                    let mut in_flight = 0usize;
+                    let mut rate_limited = false;
                     {
                         let mut n = lock(&node.net);
                         let c = lock(&node.chain);
@@ -2116,13 +2152,20 @@ impl PeerLoop {
                             if want.len() >= MAX_INV_PER_MSG {
                                 break;
                             }
-                            if c.mempool.contains_wtxid(&id)
-                                || c.rejects.contains(&id)
-                                || n.txs_in_flight.contains_key(&id)
-                            {
+                            if c.mempool.contains_wtxid(&id) {
+                                known_mempool = known_mempool.saturating_add(1);
+                                continue;
+                            }
+                            if c.rejects.contains(&id) {
+                                known_reject = known_reject.saturating_add(1);
+                                continue;
+                            }
+                            if n.txs_in_flight.contains_key(&id) {
+                                in_flight = in_flight.saturating_add(1);
                                 continue;
                             }
                             if !self.txs.try_take(1.0, now) {
+                                rate_limited = true;
                                 break;
                             }
                             n.txs_in_flight.insert(id, (self.key, now));
@@ -2134,6 +2177,17 @@ impl PeerLoop {
                     }
                     if !want.is_empty() {
                         send(&self.tx, Message::GetTxs(want));
+                    } else {
+                        debug!(
+                            peer = self.key,
+                            addr = %self.addr,
+                            offered,
+                            known_mempool,
+                            known_reject,
+                            in_flight,
+                            rate_limited,
+                            "tx inv ignored: no GetTxs sent"
+                        );
                     }
                 }
             },

@@ -9,8 +9,8 @@
 use bbc_p2p::codec::{Hello, MAX_MESSAGE_BYTES, Message, PROTOCOL_VERSION, encode_frame};
 use bbc_p2p::handshake::{HandshakeError, NodeIdentity, Role, check_hello, verify_proof};
 use bbc_p2p::transport::{
-    FramedRecv, FramedSend, RecvError, SERVER_NAME, client_config_with, endpoint, exporter,
-    handshake, pq_provider, server_config_with,
+    FrameLimits, FramedRecv, FramedSend, RecvError, SERVER_NAME, client_config_with, endpoint,
+    exporter, handshake, pq_provider, server_config_with,
 };
 use bbc_types::Hash32;
 use std::net::SocketAddr;
@@ -367,4 +367,91 @@ async fn recv_reports_closed_mid_frame_and_decode_errors() {
     s.write_all(&good[..6]).await.unwrap();
     s.finish().unwrap();
     assert_eq!(r.recv().await.unwrap_err(), RecvError::Closed);
+}
+
+/// FS-1: a peer that pauses mid-frame past `FrameLimits::idle` returns `RecvError::Stalled`,
+/// even when `recv_sized` is repeatedly cancelled by a shorter tick timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recv_stalls_on_mid_frame_idle_across_ticks() {
+    let f = encode_frame(&big_inv()).unwrap();
+    let (_s, mut r, _keep) = raw_stream(&f[..64]).await;
+    r.set_limits(FrameLimits {
+        idle: Duration::from_millis(250),
+        base: Duration::from_secs(5),
+        min_rate: 1_600_000,
+    });
+    let mut tick = tokio::time::interval(Duration::from_millis(40));
+    let mut ticks = 0u32;
+    let err = loop {
+        tokio::select! {
+            res = r.recv_sized() => break res.unwrap_err(),
+            _ = tick.tick() => ticks += 1,
+        }
+    };
+    assert_eq!(err, RecvError::Stalled);
+    assert!(
+        ticks >= 3,
+        "expected ticks while waiting for idle stall, got {ticks}"
+    );
+}
+
+/// FS-1: a peer that keeps dripping bytes slowly enough to avoid the idle timer is still cut
+/// off at the overall per-frame deadline (`base + n / min_rate`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recv_stalls_on_slow_drip_past_frame_deadline() {
+    let f = encode_frame(&big_inv()).unwrap();
+    let (mut s, mut r, _keep) = raw_stream(&f[..16]).await;
+    r.set_limits(FrameLimits {
+        idle: Duration::from_secs(5),
+        base: Duration::from_millis(200),
+        min_rate: 1_600_000,
+    });
+    let rest = f[16..].to_vec();
+    let w = tokio::spawn(async move {
+        for chunk in rest.chunks(8) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if s.write_all(chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let start = tokio::time::Instant::now();
+    let err = r.recv_sized().await.unwrap_err();
+    assert_eq!(err, RecvError::Stalled);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "slow-drip frame was not cut off near its deadline ({:?})",
+        start.elapsed()
+    );
+    w.abort();
+}
+
+/// FS-1: `FrameLimits` never time out an idle connection between frames, and a normal split
+/// frame that finishes within the limits still succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recv_limits_allow_idle_between_frames_and_normal_split() {
+    let m1 = Message::Ping(1);
+    let m2 = Message::Ping(0xCAFE_BABE_1234_5678);
+    let f1 = encode_frame(&m1).unwrap();
+    let f2 = encode_frame(&m2).unwrap();
+    let (mut s, mut r, _keep) = raw_stream(&f1).await;
+    r.set_limits(FrameLimits {
+        idle: Duration::from_millis(300),
+        base: Duration::from_secs(1),
+        min_rate: 1_600_000,
+    });
+    assert_eq!(r.recv().await.unwrap(), m1);
+    let f2_send = f2.clone();
+    let w = tokio::spawn(async move {
+        // Stay completely idle between frames longer than `idle`.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.write_all(&f2_send[..6]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        s.write_all(&f2_send[6..]).await.unwrap();
+        s
+    });
+    let (got, n) = r.recv_sized().await.unwrap();
+    assert_eq!(got, m2);
+    assert_eq!(n, f2.len() - 4);
+    let _ = w.await.unwrap();
 }

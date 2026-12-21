@@ -181,6 +181,24 @@ pub enum RecvError {
     /// Payload failed canonical decoding (protocol violation).
     #[error("undecodable message")]
     Decode,
+    /// Peer stalled mid-frame (no bytes for the idle limit, or past the per-frame
+    /// deadline). Not a protocol violation: disconnect cleanly without a ban.
+    #[error("stalled mid-frame")]
+    Stalled,
+}
+
+/// Deadlines on a frame that has been partly received (FS-1).
+///
+/// An idle peer between frames is never timed out by these limits; they apply only while
+/// at least one byte of an incomplete frame is buffered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLimits {
+    /// Maximum silence between bytes once a frame has started.
+    pub idle: Duration,
+    /// Base allowance for a frame before adding `payload_len / min_rate`.
+    pub base: Duration,
+    /// Slowest acceptable frame transfer rate, in bytes/s (0 disables the rate add-on).
+    pub min_rate: u64,
 }
 
 /// Sending half of the framed message stream.
@@ -206,6 +224,12 @@ pub struct FramedRecv {
     buf: Vec<u8>,
     /// Payload length, once the prefix has been parsed (and checked against the cap).
     want: Option<usize>,
+    /// Optional deadlines on an incomplete frame (FS-1).
+    limits: Option<FrameLimits>,
+    /// When the first byte of the current incomplete frame arrived.
+    started_at: Option<tokio::time::Instant>,
+    /// When the most recent byte(s) of the current incomplete frame arrived.
+    last_byte_at: Option<tokio::time::Instant>,
 }
 
 /// A frame buffer larger than this is released after the frame is decoded, so an idle
@@ -229,6 +253,53 @@ impl FramedRecv {
             stream,
             buf: Vec::with_capacity(4),
             want: None,
+            limits: None,
+            started_at: None,
+            last_byte_at: None,
+        }
+    }
+
+    /// Enforce per-frame stall deadlines (FS-1).
+    pub fn set_limits(&mut self, limits: FrameLimits) {
+        self.limits = Some(limits);
+    }
+
+    /// Builder form of [`Self::set_limits`].
+    pub fn with_limits(mut self, limits: FrameLimits) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
+    fn reset_frame(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > KEEP_BUF_BYTES {
+            self.buf = Vec::new();
+        }
+        self.want = None;
+        self.started_at = None;
+        self.last_byte_at = None;
+    }
+
+    /// Deadline for the current incomplete frame, or `None` when idle between frames or
+    /// when no limits are configured.
+    fn frame_deadline(&self) -> Option<tokio::time::Instant> {
+        let limits = self.limits?;
+        let started = self.started_at?;
+        let last = self.last_byte_at?;
+        let idle_dl = last.checked_add(limits.idle);
+        let extra_ms = match (self.want, limits.min_rate) {
+            (Some(n), rate) if rate > 0 => u64::try_from(n)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(1_000)
+                .checked_div(rate)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let overall_dl =
+            started.checked_add(limits.base.saturating_add(Duration::from_millis(extra_ms)));
+        match (idle_dl, overall_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -242,7 +313,9 @@ impl FramedRecv {
     /// The length is checked against [`MAX_MESSAGE_BYTES`] before any payload buffer is
     /// reserved. At most the bytes of the current frame are read from the stream, so a
     /// following frame is never consumed early. An oversize prefix is sticky: every later
-    /// call reports `Oversize` again.
+    /// call reports `Oversize` again. When [`FrameLimits`] are set, a peer that pauses
+    /// mid-frame past `idle` or fails to finish within `base + n / min_rate` returns
+    /// [`RecvError::Stalled`] and releases the partial buffer.
     pub async fn recv_sized(&mut self) -> Result<(Message, usize), RecvError> {
         loop {
             if self.want.is_none() && self.buf.len() >= 4 {
@@ -263,11 +336,7 @@ impl FramedRecv {
                 && self.buf.len() >= total
             {
                 let decoded = self.buf.get(4..total).map(decode_message);
-                self.buf.clear();
-                if self.buf.capacity() > KEEP_BUF_BYTES {
-                    self.buf = Vec::new();
-                }
-                self.want = None;
+                self.reset_frame();
                 return match decoded {
                     Some(Ok(m)) => Ok((m, n)),
                     _ => Err(RecvError::Decode),
@@ -275,9 +344,32 @@ impl FramedRecv {
             }
             let need = total.saturating_sub(self.buf.len());
             // `read_chunk` copies nothing out of the stream until it returns a chunk, so
-            // dropping this await between chunks loses no bytes.
-            match self.stream.read_chunk(need, true).await {
-                Ok(Some(chunk)) => self.buf.extend_from_slice(&chunk.bytes),
+            // dropping this await between chunks loses no bytes (even under `timeout_at`).
+            let read = match self.frame_deadline() {
+                Some(deadline) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        self.reset_frame();
+                        return Err(RecvError::Stalled);
+                    }
+                    let Ok(res) =
+                        tokio::time::timeout_at(deadline, self.stream.read_chunk(need, true)).await
+                    else {
+                        self.reset_frame();
+                        return Err(RecvError::Stalled);
+                    };
+                    res
+                }
+                None => self.stream.read_chunk(need, true).await,
+            };
+            match read {
+                Ok(Some(chunk)) => {
+                    if !chunk.bytes.is_empty() {
+                        let now = tokio::time::Instant::now();
+                        self.started_at.get_or_insert(now);
+                        self.last_byte_at = Some(now);
+                        self.buf.extend_from_slice(&chunk.bytes);
+                    }
+                }
                 _ => return Err(RecvError::Closed),
             }
         }

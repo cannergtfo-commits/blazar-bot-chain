@@ -16,7 +16,7 @@ mod common;
 
 use bbc_node::net;
 use bbc_node::node::Node;
-use bbc_p2p::codec::{Message, encode_frame};
+use bbc_p2p::codec::{MAX_MESSAGE_BYTES, Message, encode_frame};
 use bbc_p2p::handshake::{NodeIdentity, Role};
 use bbc_p2p::transport::{SERVER_NAME, endpoint, handshake};
 use common::*;
@@ -103,4 +103,41 @@ async fn several_frames_in_odd_pieces_across_ticks_are_not_a_violation() {
     let f3 = encode_frame(&Message::Ping(0x2122_2324_2526_2728)).unwrap();
     let (l1, l2) = (f1.len(), f2.len());
     split_delivery(0xB3, vec![f1, f2, f3], &[6, l1 + l2 + 2]).await;
+}
+
+/// FS-1: a peer that announces a 4 MiB frame, sends part of it, and goes silent is
+/// disconnected cleanly once `FRAME_IDLE` elapses, without any ban or violation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_partial_frame_disconnects_without_ban() {
+    let b = node(0xB4);
+    let (b_addr, _eb) = net::start(b.clone()).unwrap();
+    let id = NodeIdentity::from_seed(&[0xB4 ^ 0x55; 32]);
+    let mut hello = b.hello();
+    hello.nonce ^= 0x2468;
+    let ep = endpoint("127.0.0.1:0".parse().unwrap(), Duration::from_secs(60)).unwrap();
+    let conn = ep.connect(b_addr, SERVER_NAME).unwrap().await.unwrap();
+    let mut est = handshake(&conn, Role::Dialer, &id, &hello, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let bb = b.clone();
+    wait_for("raw peer registered", 20, || peers(&bb) == 1).await;
+
+    let len = u32::try_from(MAX_MESSAGE_BYTES).unwrap();
+    est.send.0.write_all(&len.to_le_bytes()).await.unwrap();
+    let chunk = vec![0u8; 256 * 1024];
+    for _ in 0..4 {
+        est.send.0.write_all(&chunk).await.unwrap(); // 1 MiB of a 4 MiB frame, then silence
+    }
+
+    let bb = b.clone();
+    let max_wait = net::FRAME_IDLE.as_secs() + 10;
+    wait_for("stalled mid-frame peer disconnected", max_wait, || {
+        peers(&bb) == 0
+    })
+    .await;
+    assert_eq!(
+        b.net.lock().unwrap().bans_issued,
+        0,
+        "mid-frame stall must disconnect without banning"
+    );
 }
