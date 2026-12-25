@@ -32,7 +32,8 @@
       "required": ["v", "ts_ms", "event", "hashes", "seconds", "hashrate"],
       "properties": {
         "v": { "const": 1 }, "ts_ms": { "type": "integer", "minimum": 0 }, "event": { "const": "hashrate" },
-        "hashes": { "type": "integer", "minimum": 0 }, "seconds": { "type": "number", "minimum": 0 }, "hashrate": { "type": "number", "minimum": 0 }
+        "hashes": { "type": "integer", "minimum": 0 }, "seconds": { "type": "number", "minimum": 0 }, "hashrate": { "type": "number", "minimum": 0 },
+        "gpu_usage": { "type": "integer", "minimum": 10, "maximum": 100 }, "paused": { "type": "boolean" }
       }
     },
     {

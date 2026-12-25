@@ -91,6 +91,12 @@ pub enum Event {
         seconds: f64,
         /// Hashes per second in this window.
         hashrate: f64,
+        /// Active GPU usage percent (omitted on the CPU backend).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gpu_usage: Option<u8>,
+        /// Whether GPU hashing is paused (omitted on the CPU backend).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paused: Option<bool>,
     },
     /// A solution was found and re-verified locally.
     Found {
@@ -251,9 +257,20 @@ fn human(e: &Event) -> String {
             target.get(..16).unwrap_or(target)
         ),
         Event::Hashrate {
-            hashrate, hashes, ..
+            hashrate,
+            hashes,
+            gpu_usage,
+            paused,
+            ..
         } => {
-            format!("hashrate {hashrate:.1} H/s ({hashes} hashes total)")
+            let mut line = format!("hashrate {hashrate:.1} H/s ({hashes} hashes total)");
+            if let Some(u) = gpu_usage {
+                line.push_str(&format!(", GPU usage {u}%"));
+            }
+            if *paused == Some(true) {
+                line.push_str(", paused");
+            }
+            line
         }
         Event::Found { height, nonce, .. } => {
             format!("FOUND block at height {height}, nonce {nonce}")

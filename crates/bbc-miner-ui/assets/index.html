@@ -29,9 +29,11 @@
       <div class="big" id="hashrate">0 H/s</div>
       <canvas id="spark" width="560" height="90"></canvas>
       <div class="status-line"><span id="statusdot" class="dot"></span><span id="statustext">Idle</span></div>
+      <div class="status-line" id="gpuusageline"><span id="gpuusagetext">GPU usage 100%</span></div>
     </div>
     <div class="hero-right">
       <button id="startbtn" class="btn primary xl">Start mining</button>
+      <button id="pausebtn" class="btn hidden">Pause</button>
       <div id="starthint" class="hint"></div>
     </div>
   </section>
@@ -120,6 +122,14 @@
       <div id="gpuopts" class="hidden">
         <select id="devsel"></select>
         <div class="hint" id="gpuhint"></div>
+        <div class="label sp">GPU usage</div>
+        <div class="row"><input type="range" id="gpuusage" min="10" max="100" value="100"><span id="gpuusageval" class="mono">100%</span></div>
+        <div class="seg" id="gpupresets">
+          <button type="button" data-usage="30">Light 30%</button>
+          <button type="button" data-usage="65">Balanced 65%</button>
+          <button type="button" data-usage="100">Full 100%</button>
+        </div>
+        <div class="hint">Lower usage leaves more of the GPU for the desktop and other programs. Changes apply immediately, including while mining. 100% is full speed.</div>
       </div>
       <div id="seterr" class="err"></div>
     </div>

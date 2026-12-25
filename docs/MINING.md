@@ -161,7 +161,14 @@ Run a BBC node with mining writes enabled on the same PC (node: track T3), then:
 
 ```sh
 bbc-miner mine --address tbbc1… --backend cuda
+bbc-miner mine --address tbbc1… --backend cuda --gpu-usage 65
 ```
+
+`--gpu-usage` is 10–100 (default 100). At 100% the miner runs at full speed with no
+extra sleep. Below 100% it uses smaller kernel batches and waits between dispatches so
+average GPU load, heat and desktop stutter drop. The wait ends immediately when a new
+block template arrives. Status lines show the active GPU usage percent next to hashrate.
+The [miner app](MINER-APP.md) exposes the same control as a live slider.
 
 Stop with Ctrl+C. Human-readable status lines show hashrate, jobs and submissions. The
 miner talks only to loopback (`http://127.0.0.1:8645/rpc` by default): for a node on

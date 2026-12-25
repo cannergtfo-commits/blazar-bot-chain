@@ -108,9 +108,22 @@
     $('hashrate').textContent = running ? (m.hashrate > 0 ? fmtRate(m.hashrate) : 'Measuring…') : '0 H/s';
     const sd = $('statusdot');
     sd.className = 'dot ' + (running ? (m.retrying ? 'off' : 'run') : '');
+    const gpuMining = running && s.backend !== 'cpu';
+    const usageNow = (m.gpu_usage != null ? m.gpu_usage : s.gpu_usage) || 100;
     $('statustext').textContent = running
-      ? (m.retrying ? 'Waiting for the node… (retrying)' : 'Mining · block ' + (m.job_height != null ? m.job_height : '…'))
+      ? (m.paused ? 'Paused · GPU usage ' + usageNow + '%'
+        : (m.retrying ? 'Waiting for the node… (retrying)'
+          : ('Mining · block ' + (m.job_height != null ? m.job_height : '…')
+            + (gpuMining ? ' · GPU usage ' + usageNow + '%' : ''))))
       : (m.state === 'stopped' ? 'Stopped' : 'Idle');
+    $('gpuusagetext').textContent = gpuMining
+      ? ((m.paused ? 'Paused · ' : '') + 'GPU usage ' + usageNow + '%')
+      : (s.backend !== 'cpu' ? 'GPU usage ' + usageNow + '%' : '');
+    $('gpuusageline').classList.toggle('hidden', s.backend === 'cpu');
+    const pauseBtn = $('pausebtn');
+    pauseBtn.classList.toggle('hidden', !gpuMining);
+    pauseBtn.textContent = m.paused ? 'Resume' : 'Pause';
+    pauseBtn.disabled = busy || !gpuMining;
     if (running) { hist.push(m.hashrate); if (hist.length > 90) hist.shift(); } else if (hist.length) { hist = []; }
     drawSpark();
     const btn = $('startbtn');
@@ -236,6 +249,12 @@
       sel.disabled = running || !list.length;
       $('gpuhint').textContent = list.length ? 'GPU mining needs at least 6 GB of video memory. One card at a time.' : (devices[hwTab + '_err'] || 'Looking for graphics cards…');
     }
+    const gu = $('gpuusage');
+    if (document.activeElement !== gu) gu.value = s.gpu_usage || 100;
+    $('gpuusageval').textContent = gu.value + '%';
+    document.querySelectorAll('#gpupresets button').forEach((b) => {
+      b.classList.toggle('sel', parseInt(b.dataset.usage, 10) === parseInt(gu.value, 10));
+    });
   }
   let nodeCustomOpen = false;
 
@@ -333,6 +352,21 @@
     act(() => api('/api/settings', { threads: S && v >= S.cpu_cores ? 0 : v }), 'seterr');
   });
   $('devsel').addEventListener('change', () => act(() => api('/api/settings', { device: parseInt($('devsel').value, 10) }), 'seterr'));
+  function applyGpuUsage(v) {
+    v = Math.max(10, Math.min(100, parseInt(v, 10) || 100));
+    $('gpuusage').value = v;
+    $('gpuusageval').textContent = v + '%';
+    act(() => api('/api/settings', { gpu_usage: v }), 'seterr');
+  }
+  $('gpuusage').addEventListener('input', () => { $('gpuusageval').textContent = $('gpuusage').value + '%'; });
+  $('gpuusage').addEventListener('change', () => applyGpuUsage($('gpuusage').value));
+  document.querySelectorAll('#gpupresets button').forEach((b) => {
+    b.addEventListener('click', () => applyGpuUsage(b.dataset.usage));
+  });
+  $('pausebtn').addEventListener('click', () => {
+    const paused = !(S && S.miner && S.miner.paused);
+    act(() => api('/api/settings', { paused: paused }), 'starthint');
+  });
 
   // ---------------------------------------------------------------- loop
   async function redeem() {

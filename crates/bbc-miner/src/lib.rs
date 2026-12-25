@@ -20,6 +20,7 @@ pub mod error;
 pub mod job;
 pub mod rpc;
 pub mod telemetry;
+pub mod usage;
 
 pub use error::MinerError;
 pub use job::{Job, Solution};

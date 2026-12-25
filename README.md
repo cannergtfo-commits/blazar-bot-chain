@@ -150,6 +150,8 @@ or OpenCL) or the Windows `bbc-miner-windows-x86_64.exe`. You
 need 6 GB or more of video memory and a recent driver. Check what the miner sees with
 `bbc-miner devices --backend cuda` (or `opencl`), then run
 `bbc-miner mine --address bbc1… --backend cuda` (or `opencl`, add `--device N` to pick a card).
+To share the GPU with the desktop, add `--gpu-usage 65` (10–100, default 100). The miner
+app has a GPU Usage slider, Light / Balanced / Full presets, and Pause / Resume.
 Details, including the NVRTC library for CUDA, are in [docs/MINING.md](docs/MINING.md) and
 [docs/QUICKSTART.md](docs/QUICKSTART.md). GPU miners found the first mainnet blocks.
 

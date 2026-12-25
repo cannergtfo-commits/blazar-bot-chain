@@ -61,9 +61,13 @@ address in time cannot use the app; start the program again to get a fresh one.
    loopback IP literal or `localhost` (host names that need DNS are refused; use a
    tunnel for remote nodes).
 4. **Hardware.** *CPU* with a thread count, or a *GPU* (one card at a time; the GPU tabs
-   appear only in builds that include them, see below).
+   appear only in builds that include them, see below). GPU mining also has a **GPU
+   usage** slider (10–100%, default 100%) with **Light 30%**, **Balanced 65%** and
+   **Full 100%** presets. The slider and **Pause / Resume** apply immediately, including
+   while mining. CPU mining keeps the existing thread-count slider.
 5. **Start mining.** The page shows:
    * **Hashrate** (smoothed over the last few reports) and a live graph;
+   * **GPU usage** percent next to the hashrate while a GPU backend is selected;
    * **Blocks accepted** and **Rejected** (*stale* = another block arrived first, *invalid*
      = the node refused it, which should never happen and is worth reporting);
    * **Chain height** and **Difficulty** (expected hashes per block);
@@ -75,7 +79,8 @@ address in time cannot use the app; start the program again to get a fresh one.
      testnet and mainnet, 10 on regtest) before they can be spent;
    * a **Log** of what the miner is doing (node errors, found blocks, retries).
 
-Settings can only be changed while mining is stopped.
+Most settings can only be changed while mining is stopped. GPU usage and Pause / Resume
+can be changed while mining; they take effect without a restart.
 
 ## If something is wrong
 
@@ -86,7 +91,7 @@ Settings can only be changed while mining is stopped.
 | "The node is on regtest but you selected testnet" | Pick the network your node runs. |
 | `unavailable` in the log on regtest | The node refuses templates while its chain time is ahead of the clock (regtest blocks come in milliseconds). It clears by itself. |
 | "That GPU backend is not available" | This build has no GPU support, or the driver is missing. Use the GPU build or the CPU. |
-| Desktop stutters while GPU mining | See MINING.md, "Kernel launch length": set `BBC_LAUNCH_MS=100` before starting the app. |
+| Desktop stutters while GPU mining | Lower **GPU usage**, or see MINING.md, "Kernel launch length": set `BBC_LAUNCH_MS=100` before starting the app. |
 
 ## Building
 

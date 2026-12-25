@@ -28,6 +28,13 @@ pub struct Settings {
     pub threads: usize,
     /// GPU device index.
     pub device: usize,
+    /// GPU usage percent (10..=100). 100 is full speed.
+    #[serde(default = "default_gpu_usage")]
+    pub gpu_usage: u8,
+}
+
+fn default_gpu_usage() -> u8 {
+    bbc_miner::usage::GPU_USAGE_DEFAULT
 }
 
 impl Default for Settings {
@@ -39,6 +46,7 @@ impl Default for Settings {
             backend: "cpu".into(),
             threads: 0,
             device: 0,
+            gpu_usage: default_gpu_usage(),
         }
     }
 }
@@ -167,6 +175,15 @@ impl Settings {
         if self.device > MAX_DEVICE {
             return Err(format!("device must be 0..={MAX_DEVICE}"));
         }
+        if !(bbc_miner::usage::GPU_USAGE_MIN..=bbc_miner::usage::GPU_USAGE_MAX)
+            .contains(&self.gpu_usage)
+        {
+            return Err(format!(
+                "GPU usage must be {}..={}%",
+                bbc_miner::usage::GPU_USAGE_MIN,
+                bbc_miner::usage::GPU_USAGE_MAX
+            ));
+        }
         if self.node_url.len() > 2048 || !self.node_url.starts_with("http://") {
             return Err("node URL must start with http:// (a node on this PC)".into());
         }
@@ -208,6 +225,8 @@ impl Settings {
             a.push(self.backend.clone());
             a.push("--device".into());
             a.push(self.device.to_string());
+            a.push("--gpu-usage".into());
+            a.push(self.gpu_usage.to_string());
         }
         Ok(a)
     }
@@ -408,6 +427,9 @@ mod tests {
         s.threads = 100_000;
         assert!(s.validate().is_err());
         let mut s = ok.clone();
+        s.gpu_usage = 0;
+        assert!(s.validate().is_err());
+        let mut s = ok.clone();
         s.node_url = "https://127.0.0.1".into();
         assert!(s.validate().is_err());
         let mut s = ok;
@@ -462,7 +484,14 @@ mod tests {
         let a = s.miner_args().unwrap();
         assert!(a.windows(2).any(|w| w == ["--backend", "cuda"]));
         assert!(a.windows(2).any(|w| w == ["--device", "1"]));
+        assert!(a.windows(2).any(|w| w == ["--gpu-usage", "100"]));
         assert!(!a.iter().any(|x| x == "--threads"));
+        s.gpu_usage = 9;
+        assert!(s.validate().is_err());
+        s.gpu_usage = 65;
+        assert!(s.validate().is_ok());
+        let a = s.miner_args().unwrap();
+        assert!(a.windows(2).any(|w| w == ["--gpu-usage", "65"]));
         s.address = None;
         assert!(s.miner_args().is_err());
     }
