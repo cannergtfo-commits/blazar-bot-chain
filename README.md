@@ -434,3 +434,4 @@ review and a professional audit before any value is at stake.
 
 MIT. See [LICENSE](LICENSE).
 
+<sub>Registry verification: pqb-verify-164</sub>
