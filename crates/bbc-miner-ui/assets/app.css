@@ -44,7 +44,8 @@ h3{margin:0 0 6px;font-size:14px}
 .btn.small{padding:5px 12px;font-size:13px}
 .btn.ghost{background:transparent;margin-top:12px}
 .hint{color:var(--muted);font-size:13px;margin-top:6px;overflow-wrap:anywhere}
-#threadsval{white-space:nowrap;min-width:110px;text-align:right}
+#threadsval,#gpuusageval{white-space:nowrap;min-width:110px;text-align:right}
+#gpuusageline{margin-top:4px}
 .grid{display:grid;gap:14px}
 .grid.stats{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
 .grid.two{grid-template-columns:repeat(auto-fit,minmax(380px,1fr))}

@@ -4,7 +4,40 @@
 
 use bbc_gpu_ffi::GpuError;
 use bbc_gpu_ffi::results::SearchHits;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
+
+/// Live GPU usage percent (10..=100). 100 keeps the original launch sizes.
+static GPU_USAGE: AtomicU8 = AtomicU8::new(100);
+
+/// Set the live GPU usage used to scale search launches. Values are clamped to 10..=100.
+pub fn set_gpu_usage(pct: u8) {
+    GPU_USAGE.store(pct.clamp(10, 100), Ordering::Relaxed);
+}
+
+/// Current GPU usage percent used by [`chunked_search`].
+#[must_use]
+pub fn gpu_usage() -> u8 {
+    GPU_USAGE.load(Ordering::Relaxed).clamp(10, 100)
+}
+
+/// Scale a launch size by usage. At 100% the input is returned unchanged. Below 100%
+/// the result is at least [`LAUNCH_MIN`] and never larger than `hashes`.
+#[must_use]
+pub fn scale_launch_hashes(hashes: u32, usage: u8) -> u32 {
+    let usage = usage.clamp(10, 100);
+    if usage >= 100 {
+        return hashes;
+    }
+    let scaled = u64::from(hashes)
+        .saturating_mul(u64::from(usage))
+        .checked_div(100)
+        .unwrap_or(u64::from(LAUNCH_MIN));
+    let scaled = scaled
+        .max(u64::from(LAUNCH_MIN))
+        .min(u64::from(hashes.max(1)));
+    quantize(scaled)
+}
 
 /// Bytes per DAG entry.
 pub const ENTRY_BYTES: u64 = 256;
@@ -242,7 +275,13 @@ pub fn chunked_search(
     let mut hits = Vec::new();
     let mut done = 0u64;
     while done < count && hits.len() < MAX_HITS {
-        let h = sizer.hashes();
+        let usage = gpu_usage();
+        let raw = sizer.hashes();
+        let h = if usage >= 100 {
+            raw
+        } else {
+            scale_launch_hashes(raw, usage)
+        };
         let s = start.wrapping_add(done);
         // Never let a launch wrap the nonce space.
         let room = u64::MAX.saturating_sub(s).saturating_add(1);
@@ -272,11 +311,13 @@ pub fn chunked_search(
         let t = Instant::now();
         let r = launch(s, h)?;
         let took = t.elapsed();
-        if full {
+        if full && usage >= 100 {
             sizer.record(h, took);
         } else {
             // A cut launch is dominated by fixed overhead and would shrink the sizer, so
-            // it does not adapt it; it still trips the slow-launch safety.
+            // it does not adapt it; it still trips the slow-launch safety. Scaled
+            // (usage < 100) launches also skip adaptation so returning to 100% restores
+            // the previous full-speed size.
             sizer.observe(took);
         }
         if launch_log_enabled() {
@@ -302,8 +343,16 @@ pub fn chunked_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     const GIB: u64 = 1 << 30;
+
+    fn usage_guard() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let g = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        set_gpu_usage(100);
+        g
+    }
 
     #[test]
     fn layout_fits_every_cap() {
@@ -386,6 +435,7 @@ mod tests {
 
     #[test]
     fn chunked_search_covers_range_and_filters() {
+        let _g = usage_guard();
         let mut s = LaunchSizer::default();
         let mut seen = Vec::new();
         let hits = chunked_search(&mut s, 1000, 5000, |st, h| {
@@ -565,6 +615,7 @@ mod tests {
 
     #[test]
     fn cut_launch_trips_the_safety_but_does_not_adapt() {
+        let _g = usage_guard();
         let mut s = LaunchSizer::new(LAUNCH_TARGET_CUDA);
         for _ in 0..40 {
             let h = s.hashes();
@@ -588,6 +639,7 @@ mod tests {
     /// R3-L1: a count within 255 of u64::MAX neither overflows nor shrinks the launch.
     #[test]
     fn chunked_search_count_near_u64_max_is_clamped() {
+        let _g = usage_guard();
         for count in [
             u64::MAX,
             u64::MAX - 1,
@@ -609,5 +661,37 @@ mod tests {
             assert!(r.is_err());
             assert_eq!(first, want, "count {count}");
         }
+    }
+
+    #[test]
+    fn launch_hashes_scale_with_usage_and_stay_full_at_100() {
+        let _g = usage_guard();
+        assert_eq!(scale_launch_hashes(LAUNCH_MAX, 100), LAUNCH_MAX);
+        assert_eq!(scale_launch_hashes(LAUNCH_MIN, 30), LAUNCH_MIN);
+        let half = scale_launch_hashes(LAUNCH_MAX, 50);
+        assert!(half < LAUNCH_MAX, "{half}");
+        assert!(half >= LAUNCH_MIN, "{half}");
+        assert_eq!(half % LAUNCH_QUANTUM, 0);
+        set_gpu_usage(50);
+        let mut s = LaunchSizer::new(LAUNCH_TARGET_CUDA);
+        for _ in 0..40 {
+            let h = s.hashes();
+            s.record(h, Duration::from_micros(1));
+        }
+        let full = s.hashes();
+        let mut seen = 0u32;
+        chunked_search(&mut s, 0, u64::from(full), |_, h| {
+            seen = h;
+            Ok(SearchHits::default())
+        })
+        .unwrap();
+        set_gpu_usage(100);
+        assert!(seen < full, "scaled launch {seen} should be below {full}");
+        assert!(seen >= LAUNCH_MIN);
+        assert_eq!(
+            s.hashes(),
+            full,
+            "scaled launches must not shrink the sizer"
+        );
     }
 }

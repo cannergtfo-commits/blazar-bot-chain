@@ -10,6 +10,10 @@ use crate::error::exit;
 use crate::job::{Job, WorkPolicy, hex32, parse_hex32};
 use crate::rpc::{RpcClient, parse_url};
 use crate::telemetry::{Check, Event, Out};
+use crate::usage::{
+    self, GPU_PACE_PIECE, GPU_USAGE_DEFAULT, LIVE, PaceWake, idle_after, interruptible_wait,
+    parse_gpu_usage, scale_batch,
+};
 use bbc_crypto::{Address, Hash32, Network};
 use bbc_miner_gpu::host::{self, GpuMiner};
 use bbc_miner_gpu::kernel::{self, Backend, KernelConfig};
@@ -30,6 +34,7 @@ bbc-miner: Blazar Bot Chain miner (mainnet bbc1... only in a build that pins the
 USAGE:
   bbc-miner mine --address <bbc1...|tbbc1...|rbbc1...> [--rpc http://127.0.0.1:8645/rpc]
                  [--backend cpu|cuda|opencl] [--device N] [--threads N]
+                 [--gpu-usage 10..100] [--control-stdin]
                  [--max-blocks N] [--max-seconds S] [--poll-ms MS] [--max-retries N]
                  [--genesis-hash HEX] [--nvrtc PATH] [--json]
                  [--log-file PATH] [--log-max-mb N] [--log-keep N]
@@ -47,6 +52,11 @@ USAGE:
 --log-file: also append every event as a JSON line to PATH, rotated by size
 (--log-max-mb, default 10; --log-keep older files, default 5).
 
+--gpu-usage: GPU duty cycle, 10..=100 (default 100). 100 is full speed with no extra
+sleep. Lower values scale each dispatch and pause between batches so the desktop stays
+responsive. --control-stdin: read JSON lines from stdin (gpu_usage and paused fields)
+to change usage or pause while mining.
+
 The miner needs only a payout ADDRESS. It never asks for, reads or stores a private key.
 --rpc must be a loopback address (plain HTTP); tunnel a remote node to localhost.
 Every template is checked: network, chain id, genesis, algorithm, the header fields and
@@ -62,7 +72,13 @@ pub struct Flags {
     switches: Vec<String>,
 }
 
-const SWITCHES: [&str; 4] = ["--json", "--allow-remote", "--check", "--help"];
+const SWITCHES: [&str; 5] = [
+    "--json",
+    "--allow-remote",
+    "--check",
+    "--help",
+    "--control-stdin",
+];
 
 impl Flags {
     /// Parse `args` (after the subcommand).
@@ -389,6 +405,8 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
             "--backend",
             "--device",
             "--threads",
+            "--gpu-usage",
+            "--control-stdin",
             "--max-blocks",
             "--max-seconds",
             "--poll-ms",
@@ -402,6 +420,9 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
             "--log-keep",
         ],
     )?;
+    if let Some(v) = f.get("--gpu-usage") {
+        parse_gpu_usage(v)?;
+    }
     if let Some(path) = f.get("--log-file") {
         let mb: u64 = f.num("--log-max-mb", 10u64)?;
         let keep: u32 = f.num("--log-keep", bbc_logfile::DEFAULT_KEEP)?;
@@ -444,7 +465,17 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
     let max_secs: u64 = f.num("--max-seconds", 0)?;
     let poll = Duration::from_millis(f.num("--poll-ms", 2000u64)?.clamp(100, 60_000));
     let max_retries: u64 = f.num("--max-retries", u64::MAX)?;
+    let gpu_usage = match f.get("--gpu-usage") {
+        None => GPU_USAGE_DEFAULT,
+        Some(v) => parse_gpu_usage(v)?,
+    };
+    LIVE.set_gpu_usage(gpu_usage);
+    LIVE.set_paused(false);
+    if f.has("--control-stdin") {
+        spawn_control_stdin();
+    }
     let mut eng = engine(&f, &params)?;
+    let gpu = matches!(eng, Engine::Gpu { .. });
     out.emit(&Event::Start {
         version: env!("CARGO_PKG_VERSION").into(),
         backend: backend_name(backend_of(&f)?).into(),
@@ -509,32 +540,53 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
             current = Some(job);
             nonce = random_start();
         }
+        if LIVE.stop_requested() {
+            out.emit(&stop("signal", &stats, found, accepted));
+            return Ok(exit::OK);
+        }
+        if gpu && LIVE.paused() {
+            let _ = pace_until(
+                Duration::from_millis(200),
+                &client,
+                addr,
+                &policy,
+                current.as_ref(),
+                LIVE.generation(),
+            );
+            if last_report.elapsed() >= Duration::from_secs(10) {
+                emit_hashrate(&out, &stats, &mut last_report, &mut last_hashes, gpu);
+            }
+            continue;
+        }
+        let usage = if gpu { LIVE.gpu_usage() } else { 100 };
+        bbc_miner_gpu::layout::set_gpu_usage(usage);
         let t0 = Instant::now();
         let before = stats.hashes();
-        let sol = eng.search(&job, nonce, chunk, &stats)?;
-        nonce = nonce.wrapping_add(chunk);
-        // Size the next chunk to about one poll interval.
+        let sol = if gpu && usage < 100 {
+            search_paced(
+                &mut eng, &job, &mut nonce, chunk, usage, &stats, &client, addr, &policy,
+            )?
+        } else {
+            let sol = eng.search(&job, nonce, chunk, &stats)?;
+            nonce = nonce.wrapping_add(chunk);
+            sol
+        };
+        // Size the next chunk to about one poll interval. Paced GPU runs include idle
+        // gaps in wall time, so keep the previous chunk instead of shrinking it.
         let done = stats.hashes().saturating_sub(before).max(1);
         let el = t0.elapsed().as_secs_f64().max(1e-3);
+        let paced = gpu && usage < 100;
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             clippy::cast_precision_loss
         )]
         let next = (done as f64 / el * poll.as_secs_f64()) as u64;
-        chunk = next.clamp(eng.threads().max(1), 1 << 32);
+        if !paced {
+            chunk = next.clamp(eng.threads().max(1), 1 << 32);
+        }
         if last_report.elapsed() >= Duration::from_secs(10) {
-            let secs = last_report.elapsed().as_secs_f64();
-            let h = stats.hashes();
-            #[allow(clippy::cast_precision_loss)]
-            let rate = h.saturating_sub(last_hashes) as f64 / secs.max(1e-9);
-            out.emit(&Event::Hashrate {
-                hashes: h,
-                seconds: secs,
-                hashrate: rate,
-            });
-            last_report = Instant::now();
-            last_hashes = h;
+            emit_hashrate(&out, &stats, &mut last_report, &mut last_hashes, gpu);
         }
         if let Some(sol) = sol {
             found = found.saturating_add(1);
@@ -583,6 +635,109 @@ fn mine(args: &[String], out: Out) -> Result<i32, MinerError> {
             }
         }
     }
+}
+
+fn spawn_control_stdin() {
+    std::thread::spawn(|| {
+        let stdin = std::io::stdin();
+        let mut reader = std::io::BufReader::new(stdin);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => usage::apply_control_line(&line),
+            }
+        }
+    });
+}
+
+fn emit_hashrate(
+    out: &Out,
+    stats: &Stats,
+    last_report: &mut Instant,
+    last_hashes: &mut u64,
+    gpu: bool,
+) {
+    let secs = last_report.elapsed().as_secs_f64();
+    let h = stats.hashes();
+    #[allow(clippy::cast_precision_loss)]
+    let rate = h.saturating_sub(*last_hashes) as f64 / secs.max(1e-9);
+    out.emit(&Event::Hashrate {
+        hashes: h,
+        seconds: secs,
+        hashrate: rate,
+        gpu_usage: gpu.then_some(LIVE.gpu_usage()),
+        paused: gpu.then_some(LIVE.paused()),
+    });
+    *last_report = Instant::now();
+    *last_hashes = h;
+}
+
+/// Wait `idle`, waking early on a new template, a live-control change, pause or stop.
+fn pace_until(
+    idle: Duration,
+    client: &RpcClient,
+    addr: &str,
+    policy: &WorkPolicy<'_>,
+    current: Option<&Job>,
+    stamp: u64,
+) -> PaceWake {
+    let mut last_poll = Instant::now()
+        .checked_sub(Duration::from_millis(200))
+        .unwrap_or_else(Instant::now);
+    interruptible_wait(idle, || {
+        if LIVE.stop_requested() || LIVE.paused() || LIVE.generation() != stamp {
+            return true;
+        }
+        if last_poll.elapsed() >= Duration::from_millis(100) {
+            last_poll = Instant::now();
+            if let Ok(w) = client.get_work(addr, policy)
+                && current != Some(&w.job)
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// GPU search below 100%: scaled pieces, then a duty-cycle idle that yields to new work.
+#[allow(clippy::too_many_arguments)]
+fn search_paced(
+    eng: &mut Engine,
+    job: &Job,
+    nonce: &mut u64,
+    chunk: u64,
+    usage: u8,
+    stats: &Stats,
+    client: &RpcClient,
+    addr: &str,
+    policy: &WorkPolicy<'_>,
+) -> Result<Option<crate::Solution>, MinerError> {
+    let mut left = chunk.max(1);
+    let min_piece = u64::from(bbc_miner_gpu::layout::LAUNCH_MIN);
+    while left > 0 {
+        if LIVE.stop_requested() || LIVE.paused() || LIVE.gpu_usage() != usage {
+            break;
+        }
+        let piece = scale_batch(GPU_PACE_PIECE.min(left), usage)
+            .max(min_piece)
+            .min(left);
+        let t0 = Instant::now();
+        let sol = eng.search(job, *nonce, piece, stats)?;
+        *nonce = nonce.wrapping_add(piece);
+        left = left.saturating_sub(piece);
+        if sol.is_some() {
+            return Ok(sol);
+        }
+        let idle = idle_after(t0.elapsed(), LIVE.gpu_usage());
+        let stamp = LIVE.generation();
+        if pace_until(idle, client, addr, policy, Some(job), stamp) == PaceWake::Interrupted {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 /// Submit attempts per solution before giving up on it (the miner keeps running).
@@ -1136,6 +1291,15 @@ mod tests {
         assert!(f.has("--json"));
         assert!(Flags::parse(&a, &["--json"]).is_err());
         assert!(Flags::parse(&["--threads".to_string()], &["--threads"]).is_err());
+        let a: Vec<String> = ["--gpu-usage", "65", "--control-stdin"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let f = Flags::parse(&a, &["--gpu-usage", "--control-stdin"]).unwrap();
+        assert_eq!(parse_gpu_usage(f.get("--gpu-usage").unwrap()).unwrap(), 65);
+        assert!(f.has("--control-stdin"));
+        assert!(parse_gpu_usage("9").is_err());
+        assert!(parse_gpu_usage("101").is_err());
     }
 
     #[test]

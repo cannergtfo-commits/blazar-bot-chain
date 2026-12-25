@@ -125,6 +125,7 @@ Same miner, for scripts and headless PCs:
 bbc-miner selftest                                  # checks the miner works on this PC
 bbc-miner devices --backend cuda                    # or --backend opencl
 bbc-miner mine --address bbc1… --backend cuda       # or opencl, or cpu
+bbc-miner mine --address bbc1… --backend cuda --gpu-usage 65   # leave GPU headroom for the desktop
 bbc-miner mine --address bbc1… --backend opencl --log-file miner.jsonl   # with a rotated log
 ```
 
@@ -232,5 +233,5 @@ outside security audit, and the beta may get required updates. Watch the release
 | App: "Cannot reach the node" | Start `bbc-node` first, with `rpc_allow_writes = true`. |
 | App: "The node is on testnet but you selected mainnet" | Your `node.toml` says another network. Fix `network = "mainnet"` and restart. |
 | GPU tab missing or "backend not available" | Install the GPU driver (and NVRTC for CUDA). Or use OpenCL or the CPU. |
-| Desktop stutters while GPU mining | Set `BBC_LAUNCH_MS=100` before starting the miner (MINING.md). |
+| Desktop stutters while GPU mining | Lower GPU usage in the miner app (or pass `--gpu-usage 65`), or set `BBC_LAUNCH_MS=100` before starting the miner (MINING.md). |
 | Logs | `data\node.log` (and `node.log.1` ... for older ones). |

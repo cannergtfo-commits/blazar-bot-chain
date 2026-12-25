@@ -40,6 +40,8 @@ fn strict_flags_help_and_version() {
     for args in [
         &["--bogus"][..],
         &["mine", "--adress", "x"],
+        &["mine", "--address", "x", "--gpu-usage", "9"],
+        &["mine", "--address", "x", "--gpu-usage", "101"],
         &["selftest", "--fast"],
         &["mine", "--log-keep", "3", "--address", "x"],
         &["frobnicate"],

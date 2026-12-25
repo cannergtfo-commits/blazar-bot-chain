@@ -184,6 +184,8 @@ struct SettingsPatch {
     backend: Option<String>,
     threads: Option<usize>,
     device: Option<usize>,
+    gpu_usage: Option<u8>,
+    paused: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -695,6 +697,8 @@ impl App {
                 "last_error": snap.stats.last_error,
                 "backend": snap.stats.backend,
                 "threads": snap.stats.threads,
+                "gpu_usage": snap.stats.gpu_usage.unwrap_or(s.gpu_usage),
+                "paused": snap.paused || snap.stats.paused,
             },
             "node": {
                 "reachable": node.reachable,
@@ -722,7 +726,13 @@ impl App {
             Ok(p) => p,
             Err(_) => return bad("could not read the settings"),
         };
-        if self.sup.is_running() {
+        let live_only = patch.network.is_none()
+            && patch.node_url.is_none()
+            && patch.backend.is_none()
+            && patch.threads.is_none()
+            && patch.device.is_none()
+            && (patch.gpu_usage.is_some() || patch.paused.is_some());
+        if self.sup.is_running() && !live_only {
             return err(StatusCode::CONFLICT, "stop mining before changing settings");
         }
         let mut s = lk(&self.settings).clone();
@@ -749,6 +759,10 @@ impl App {
         if let Some(d) = patch.device {
             s.device = d;
         }
+        if let Some(u) = patch.gpu_usage {
+            s.gpu_usage = bbc_miner::usage::clamp_gpu_usage(u);
+        }
+        let paused = patch.paused.unwrap_or_else(|| self.sup.is_paused());
         // A payout address from another network cannot follow a network switch, and
         // regtest (test proof-of-work) is CPU only.
         if s.network != before.network {
@@ -769,7 +783,10 @@ impl App {
         if s != before {
             *lk(&self.node) = NodeView::default();
         }
-        *lk(&self.settings) = s;
+        *lk(&self.settings) = s.clone();
+        if self.sup.is_running() {
+            self.sup.send_control(s.gpu_usage, paused);
+        }
         ok(self.state_json())
     }
 

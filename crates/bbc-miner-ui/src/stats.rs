@@ -37,6 +37,10 @@ pub struct Stats {
     pub last_error: Option<String>,
     /// The miner is retrying after an error (node unreachable, busy).
     pub retrying: bool,
+    /// Active GPU usage percent, when the miner reports it.
+    pub gpu_usage: Option<u8>,
+    /// Whether GPU hashing is paused.
+    pub paused: bool,
     windows: VecDeque<(f64, f64)>,
 }
 
@@ -110,6 +114,12 @@ impl Stats {
                     self.windows.push_back((rate * secs, secs));
                 }
                 self.retrying = false;
+                if let Some(u) = ev.get("gpu_usage").and_then(Value::as_u64) {
+                    self.gpu_usage = u8::try_from(u).ok();
+                }
+                if let Some(p) = ev.get("paused").and_then(Value::as_bool) {
+                    self.paused = p;
+                }
                 None
             }
             "found" => {
@@ -235,7 +245,9 @@ mod tests {
                 s.apply(&ev(&Event::Hashrate {
                     hashes,
                     seconds,
-                    hashrate
+                    hashrate,
+                    gpu_usage: None,
+                    paused: None,
                 }))
                 .is_none()
             );

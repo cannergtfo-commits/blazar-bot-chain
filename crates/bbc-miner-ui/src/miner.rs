@@ -10,7 +10,7 @@
 use crate::settings::Settings;
 use crate::stats::{Stats, clean, exit_message};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -54,6 +54,7 @@ struct Inner {
     logs: VecDeque<LogLine>,
     seq: u64,
     message: Option<String>,
+    paused: bool,
 }
 
 /// Snapshot for the API.
@@ -69,6 +70,8 @@ pub struct Snapshot {
     pub stats: Stats,
     /// Log lines.
     pub logs: Vec<LogLine>,
+    /// GPU hashing paused (live control).
+    pub paused: bool,
 }
 
 /// The miner supervisor. Cheap to clone (shared state).
@@ -193,6 +196,7 @@ impl Supervisor {
             logs: VecDeque::new(),
             seq: 0,
             message: None,
+            paused: false,
         };
         inner.log(
             "info",
@@ -242,6 +246,7 @@ impl Supervisor {
         g.stats = Stats::default();
         g.started = Some(Instant::now());
         g.message = None;
+        g.paused = false;
         g.state = RunState::Running;
         let shown = match settings.backend.as_str() {
             "cpu" => format!("CPU, {} threads", threads_label(settings.threads)),
@@ -261,9 +266,26 @@ impl Supervisor {
         }
         g.child = Some(child);
         drop(g);
+        self.send_control(settings.gpu_usage, false);
         let me = self.clone();
         std::thread::spawn(move || me.monitor(run_id));
         Ok(())
+    }
+
+    /// Push a live GPU usage / pause change to the running miner. No-op if idle.
+    pub fn send_control(&self, gpu_usage: u8, paused: bool) {
+        let line = bbc_miner::usage::control_line(gpu_usage, paused);
+        let mut g = lock(&self.inner);
+        g.paused = paused;
+        if let Some(stdin) = g.child.as_mut().and_then(|c| c.stdin.as_mut()) {
+            let _ = writeln!(stdin, "{line}");
+            let _ = stdin.flush();
+        }
+    }
+
+    /// Whether the running miner is paused.
+    pub fn is_paused(&self) -> bool {
+        lock(&self.inner).paused
     }
 
     fn read_stdout(&self, run_id: u64, out: std::process::ChildStdout) {
@@ -333,6 +355,7 @@ impl Supervisor {
             let c = g.child.take();
             if c.is_some() {
                 g.state = RunState::Stopped(None);
+                g.paused = false;
                 g.message = Some("Mining stopped.".into());
                 g.log("info", "Mining stopped.");
             }
@@ -357,6 +380,7 @@ impl Supervisor {
             },
             stats: g.stats.clone(),
             logs: g.logs.iter().cloned().collect(),
+            paused: g.paused,
         }
     }
 }
@@ -396,15 +420,17 @@ fn threads_label(n: usize) -> String {
 }
 
 /// Entry point of the child (`bbc-miner-ui __miner <bbc-miner args>`): watch stdin so the
-/// child ends with its parent, then run the real miner CLI.
+/// child ends with its parent, apply live GPU usage / pause lines, then run the miner CLI.
 pub fn run_child(args: &[String]) -> i32 {
     std::thread::spawn(|| {
-        let mut buf = [0u8; 64];
-        let mut stdin = std::io::stdin();
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin);
+        let mut line = String::new();
         loop {
-            match std::io::Read::read(&mut stdin, &mut buf) {
+            line.clear();
+            match reader.read_line(&mut line) {
                 Ok(0) | Err(_) => std::process::exit(0),
-                Ok(_) => {}
+                Ok(_) => bbc_miner::usage::apply_control_line(&line),
             }
         }
     });

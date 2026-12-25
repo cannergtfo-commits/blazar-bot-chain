@@ -1135,7 +1135,7 @@ fn miner_args_hostile_fields_stay_one_argv_element_each() {
         };
         assert!(s.validate().is_err(), "{a:?}");
     }
-    // the argv is: mine --address A --rpc U --json --poll-ms 1000 [--threads N | --backend B --device D]
+    // the argv is: mine --address A --rpc U --json --poll-ms 1000 [--threads N | --backend B --device D --gpu-usage P]
     let s = Settings {
         network: "testnet".into(),
         address: Some(Address([1; 32]).encode(Network::Testnet)),

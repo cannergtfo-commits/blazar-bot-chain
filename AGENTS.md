@@ -72,8 +72,8 @@ Verified miner CLI (`bbc-miner --help`):
 
 ```text
 bbc-miner mine --address <bbc1…> [--rpc URL] [--backend cpu|cuda|opencl] [--device N]
-               [--threads N] [--max-blocks N] [--max-seconds S] [--poll-ms MS]
-               [--max-retries N] [--genesis-hash HEX] [--nvrtc PATH]
+               [--threads N] [--gpu-usage 10..100] [--max-blocks N] [--max-seconds S]
+               [--poll-ms MS] [--max-retries N] [--genesis-hash HEX] [--nvrtc PATH]
                [--json] [--log-file PATH] [--log-max-mb N] [--log-keep N]
 bbc-miner bench [--backend …] [--threads N] [--seconds S]   # measure hashrate
 bbc-miner selftest | devices | info | kernel
@@ -108,6 +108,7 @@ Needs 6 GB+ VRAM and a recent driver; CUDA also needs the NVRTC library (`--nvrt
 bbc-miner devices --backend cuda          # or opencl
 bbc-miner selftest
 bbc-miner mine --address bbc1… --backend cuda --device 0     # or opencl
+bbc-miner mine --address bbc1… --backend cuda --gpu-usage 65  # 10..=100, default 100
 ```
 
 ## Wallet (payout address)

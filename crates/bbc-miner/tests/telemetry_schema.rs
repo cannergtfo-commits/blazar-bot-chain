@@ -44,6 +44,15 @@ fn all_events() -> Vec<Event> {
             hashes: 10,
             seconds: 1.5,
             hashrate: 6.6,
+            gpu_usage: None,
+            paused: None,
+        },
+        Event::Hashrate {
+            hashes: 10,
+            seconds: 1.5,
+            hashrate: 6.6,
+            gpu_usage: Some(65),
+            paused: Some(false),
         },
         Event::Found {
             template: h.clone(),
