@@ -1,5 +1,7 @@
 # Blazar Bot Chain (BBC)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-cannergtfo-commits-blazar-bot-chain-3e297ffa/badge.svg)](https://www.tensorblock.co/mcp/servers/github-cannergtfo-commits-blazar-bot-chain-3e297ffa)
+
 Blazar Bot Chain is the chain for plugging in AI agents and building blockchain games,
 with fair GPU mining for gamers worldwide. Builders, gamers, and agents mine **BBC** on
 the GPUs they already run — the fuel they build with. An AI agent can mine on the GPU
