@@ -14,6 +14,9 @@ OPTIONS:
   --config PATH     node settings file (TOML; see docs/NODE.md). Without it the node
                     runs with built-in defaults: regtest, in memory, loopback only.
   --network NAME    override `network` from the config file.
+  --archive         keep every block body from genesis (seed / backup default).
+  --prune           drop old block bodies; keep headers, snapshots and --keep-blocks.
+  --keep-blocks N   pruned retention window (implies --prune when N > 0).
   --print-genesis   print the network's genesis block id (JSON) and exit; starts nothing.
   -h, --help        print this help and exit.
   -V, --version     print the version and exit.
@@ -37,6 +40,12 @@ pub enum Command {
         network: Option<String>,
         /// `--print-genesis`.
         print_genesis: bool,
+        /// `--archive`.
+        archive: bool,
+        /// `--prune`.
+        prune: bool,
+        /// `--keep-blocks`.
+        keep_blocks: Option<u64>,
     },
 }
 
@@ -45,6 +54,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut config = None;
     let mut network = None;
     let mut print_genesis = false;
+    let mut archive = false;
+    let mut prune = false;
+    let mut keep_blocks = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -55,6 +67,34 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     return Err("--print-genesis given twice".into());
                 }
                 print_genesis = true;
+            }
+            "--archive" => {
+                if archive {
+                    return Err("--archive given twice".into());
+                }
+                archive = true;
+            }
+            "--prune" => {
+                if prune {
+                    return Err("--prune given twice".into());
+                }
+                prune = true;
+            }
+            "--keep-blocks" => {
+                let v = it
+                    .next()
+                    .filter(|v| !v.starts_with("--") && !v.is_empty())
+                    .ok_or_else(|| "--keep-blocks needs a value".to_string())?;
+                if keep_blocks.is_some() {
+                    return Err("--keep-blocks given twice".into());
+                }
+                let n: u64 = if v.eq_ignore_ascii_case("archive") {
+                    0
+                } else {
+                    v.parse()
+                        .map_err(|_| format!("--keep-blocks: not a number {v:?}"))?
+                };
+                keep_blocks = Some(n);
             }
             "--config" | "--network" => {
                 let v = it
@@ -80,10 +120,16 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
         }
     }
+    if archive && prune {
+        return Err("--archive and --prune cannot be combined".into());
+    }
     Ok(Command::Run {
         config,
         network,
         print_genesis,
+        archive,
+        prune,
+        keep_blocks,
     })
 }
 
@@ -102,7 +148,10 @@ mod tests {
             Ok(Command::Run {
                 config: None,
                 network: None,
-                print_genesis: false
+                print_genesis: false,
+                archive: false,
+                prune: false,
+                keep_blocks: None,
             })
         );
         assert_eq!(
@@ -110,7 +159,21 @@ mod tests {
             Ok(Command::Run {
                 config: Some("n.toml".into()),
                 network: Some("testnet".into()),
-                print_genesis: false
+                print_genesis: false,
+                archive: false,
+                prune: false,
+                keep_blocks: None,
+            })
+        );
+        assert_eq!(
+            p(&["--prune", "--keep-blocks", "10000"]),
+            Ok(Command::Run {
+                config: None,
+                network: None,
+                print_genesis: false,
+                archive: false,
+                prune: true,
+                keep_blocks: Some(10_000),
             })
         );
         assert_eq!(p(&["--help"]), Ok(Command::Help));
@@ -121,6 +184,9 @@ mod tests {
             p(&["--print-genesis", "--network", "testnet"]),
             Ok(Command::Run {
                 print_genesis: true,
+                archive: false,
+                prune: false,
+                keep_blocks: None,
                 ..
             })
         ));

@@ -34,6 +34,20 @@ pub struct ChainInfo {
     /// Reorg guard and confirmation guidance of this node (`None` on the mock).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finality: Option<FinalityInfo>,
+    /// Archive vs pruned storage (`None` on the mock).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageInfo>,
+}
+
+/// How this node stores block bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StorageInfo {
+    /// `true`: old bodies and events are dropped; headers and snapshots stay.
+    pub prune: bool,
+    /// Newest bodies kept (`0` in archive mode).
+    pub keep_blocks: u64,
+    /// Lowest height whose body is still stored (`0` = from genesis).
+    pub bodies_from_height: u64,
 }
 
 /// The node's reorg guard (node policy, DECISIONS W3-15) and the confirmation count it

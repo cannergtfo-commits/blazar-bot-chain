@@ -12,6 +12,7 @@ bbc-node --config node.toml          # or: bbc-node --network regtest
 bbc-node --print-genesis --network testnet   # genesis id as JSON; starts nothing
 # --network overrides `network` from the file; the per-network defaults (e.g. max_reorg_depth
 # 100 on testnet/mainnet) follow it, and a value you set in [limits] is never changed.
+# --archive / --prune / --keep-blocks N override the storage keys below.
 bbc-node --help | --version
 ```
 
@@ -59,6 +60,11 @@ min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (pres
 genesis_timestamp = 0          # 0 = the network's pinned genesis; non-zero: private devnet (regtest/testnet only)
 genesis_alloc = [["rbbc1...", "1000000000000000000000"]]   # regtest only (rbbc1 = regtest HRP)
 recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up
+prune = false               # default: full archive from block 0 (required for seed / backup nodes)
+keep_blocks = 0             # 0 or "archive": keep every body. With prune = true, newest bodies
+                            # kept (default 10000). Must be above the retention floor
+                            # (max of max_reorg_depth, coinbase_maturity, snapshot coverage and
+                            # recommended confirmations, plus one state_snapshot_interval).
 rpc_peer_list = false       # true: serve read-only admin_peers to loopback callers (no token)
 # mcp_bind = "127.0.0.1:8650" # MCP `POST /mcp` (off when absent; loopback only; read tools)
 mcp_allow_writes = false    # true (also needs rpc_allow_writes): relay already-signed txs
@@ -428,16 +434,34 @@ with a misleading "chain parameters differ" error). Test:
 
 `store::ChainStore` (trait) with `MemStore` (in memory) and `FileStore`:
 
-* `<data_dir>/blocks/<id>.blk`: blocks (write-temp, fsync, rename; reads capped at
+* `<data_dir>/blocks/<id>.blk`: recent blocks (write-temp, fsync, rename; reads capped at
   `MAX_BLOCK_BYTES` and re-verified against the id and `tx_root`, so a torn or edited
-  file is ignored). `get_header` reads only the fixed 256-byte header prefix and checks
-  the id.
+  file is ignored). `get_header` reads only the header prefix and checks the id. A data
+  dir written by an older release still opens: loose files are read as before.
+* `<data_dir>/packs/pack-NNNNNN.dat` and `<data_dir>/packs/index`: sequential packfiles
+  for **finalized** bodies and events (deeper than `recommended_confirmations`). Records
+  are appended and fsynced, then the index is replaced atomically. On open a torn pack
+  tail is truncated and a complete record missing from the index is adopted. Packing
+  never requires a resync.
 * `<data_dir>/tip`: the active-tip pointer.
 * `<data_dir>/headers.log`: every connected header in connect order, one record
-  `u16 len ‖ header ‖ first 8 bytes of H("BBC/node/header-log/v1", header)`. A cache:
-  appends are not fsynced; a torn tail or a bad record cuts the log there and the rest
-  comes from the block files; it is rewritten (atomically) when it was incomplete or has
-  grown past 2 × chain + 1024 records (side branches).
+  `u16 len ‖ header ‖ first 8 bytes of H("BBC/node/header-log/v1", header)`. A cache on
+  archive nodes (a torn tail is recovered from block files). Pruned nodes fsync it and
+  keep it as the header source after bodies are dropped; it is rewritten (atomically)
+  when it was incomplete or has grown past 2 × chain + 1024 records (side branches).
+
+### Archive vs pruned storage
+
+Seed and backup nodes **must** stay in archive mode (`prune = false`, the default) and
+keep every block body from genesis so new nodes can sync. Downloadable desktop / miner
+nodes may set `prune = true` and `keep_blocks = 10000` (or pass `--prune --keep-blocks
+10000`). A pruned node keeps headers, state snapshots, and the newest `keep_blocks`
+bodies and events. Older bodies are dropped only after a persisted snapshot covers them
+and they sit outside the retention window. `bbc_getBlock` / `bbc_getTransaction` for a
+pruned height return not-found; `bbc_getLogs` lists the height in `unavailable_blocks`;
+P2P `GetBlocks` answers `NotFound` and never panics. `bbc_chainInfo.storage` reports
+`prune`, `keep_blocks` and `bodies_from_height`. A pruned node cannot serve historical
+bodies to a peer in initial sync; keep public seeds on archive mode.
 * `<data_dir>/snapshots/<height:020>-<block id>.snap`: persistent state snapshots,
   written every `state_snapshot_interval` blocks through the same temp-fsync-rename-
   fsync(dir) path, streamed (never a second copy of the state in memory). Format v1
@@ -741,8 +765,9 @@ side, nobody banned. It runs in `cargo test` (so in `scripts/ci.sh`).
 ## Contract events and logs (wave 3)
 
 Receipts commit their events (`events_root` in the receipt leaf, docs/DECISIONS.md W3-1),
-so the node keeps events out of memory: one file per block that emitted any
-(`events/<block id>.evt`, `bbc_node::events`), written when the block connects. Every
+so the node keeps events out of memory: one file per recent block that emitted any
+(`events/<block id>.evt`, `bbc_node::events`), written when the block connects, then
+packed with the body once the block is finalized. Every
 read re-derives all receipt leaves of the block from the tx index plus the file and
 requires the header's `receipts_root`; a block without a file must have had no events.
 `bbc_getReceipt` returns `events` (with `index`) and `events_available`; `bbc_getLogs`

@@ -13,6 +13,9 @@ Machine-friendly guide. Everything here was checked against release **v0.1.0-bet
 * Proof of work: ProgPoW 0.9.4 (CPU, CUDA and OpenCL miners).
 * Smart contracts: WASM VM with fuel metering, plus native token/NFT/channel modules.
 * **There is no public RPC endpoint.** Run your own node; its RPC is loopback-only.
+* Node storage: default **archive from block 0** (`prune = false`) for seeds and backups.
+  Desktop nodes may set `prune = true` and `keep_blocks = 10000`. Finalized bodies are
+  packed under `packs/` so archive dirs do not keep one file per block. See docs/NODE.md.
 
 ## Network parameters
 

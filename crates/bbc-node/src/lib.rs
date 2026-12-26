@@ -31,6 +31,7 @@ pub mod mcp;
 pub mod monitor;
 pub mod net;
 pub mod node;
+pub mod pack;
 pub mod powgate;
 pub mod presync;
 pub mod reorg_guard;

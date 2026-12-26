@@ -319,6 +319,14 @@ pub struct ChainManager {
     /// the candidates [`Self::activate`] falls back to when the best HEADER chain cannot be
     /// connected because a body on it is withheld (PB2-01). Bounded; cleaned lazily.
     side_bodies: BTreeSet<(u64, Hash32)>,
+    /// Pruned mode: drop bodies older than [`Self::keep_blocks`]. Archive when false.
+    prune: bool,
+    /// Retention window in pruned mode (`0` = archive).
+    keep_blocks: u64,
+    /// First [`Self::maintain_storage`] after start-up sweeps the whole chain.
+    storage_swept: bool,
+    /// Pruned bodies since the last pack compaction.
+    pruned_since_compact: u64,
 }
 
 /// Bound on [`ChainManager::side_bodies`] (lowest heights dropped first).
@@ -425,7 +433,123 @@ impl ChainManager {
             guard: ReorgGuard::default(),
             persist_path: None,
             side_bodies: BTreeSet::new(),
+            prune: false,
+            keep_blocks: 0,
+            storage_swept: false,
+            pruned_since_compact: 0,
         })
+    }
+
+    /// Archive (`prune = false`) or pruned retention. Call before [`Self::recover`].
+    pub fn set_storage_policy(&mut self, prune: bool, keep_blocks: u64) {
+        self.prune = prune;
+        self.keep_blocks = keep_blocks;
+    }
+
+    /// Whether this node keeps every body from genesis.
+    pub fn archive_mode(&self) -> bool {
+        !self.prune || self.keep_blocks == 0
+    }
+
+    /// Retention window (`0` in archive mode).
+    pub fn keep_blocks(&self) -> u64 {
+        if self.archive_mode() {
+            0
+        } else {
+            self.keep_blocks
+        }
+    }
+
+    /// Lowest height whose body is kept (`0` in archive mode, or before the chain is
+    /// longer than the window).
+    pub fn bodies_from_height(&self) -> u64 {
+        if self.archive_mode() {
+            return 0;
+        }
+        let tip = self.tip_height();
+        if tip <= self.keep_blocks {
+            0
+        } else {
+            tip.saturating_sub(self.keep_blocks).saturating_add(1)
+        }
+    }
+
+    /// Pack newly finalized bodies and, in pruned mode, drop bodies covered by a
+    /// persisted snapshot and older than the retention window. Never panics: a store
+    /// error is logged and the node keeps serving what it still has.
+    pub fn maintain_storage(&mut self) {
+        let tip = self.tip_height();
+        let pack_depth = self.limits.recommended_confirmations();
+        let pack_upto = tip.saturating_sub(pack_depth);
+        let swept = self.storage_swept;
+        let from = if swept { pack_upto } else { 1 };
+        if pack_upto >= 1 {
+            for h in from..=pack_upto {
+                if let Some(id) = self.active_at(h)
+                    && let Err(e) = self.store.pack_block(&id)
+                {
+                    tracing::warn!(
+                        target: "bbc_node::store",
+                        height = h,
+                        error = %e,
+                        "could not pack finalized block"
+                    );
+                }
+            }
+        }
+        if !self.archive_mode() {
+            let snap = self
+                .store
+                .snapshots()
+                .into_iter()
+                .find(|(h, id)| self.active_at(*h) == Some(*id))
+                .map(|(h, _)| h)
+                .unwrap_or(0);
+            // Only prune heights covered by a persisted snapshot, and never the replay
+            // tail above that snapshot.
+            if snap > 0 && tip > self.keep_blocks {
+                let prune_upto = tip.saturating_sub(self.keep_blocks).min(snap);
+                let prune_from = if swept { prune_upto } else { 1 };
+                let mut pruned = 0u64;
+                if prune_upto >= 1 {
+                    for h in prune_from..=prune_upto {
+                        if let Some(id) = self.active_at(h)
+                            && self.store.has_block(&id)
+                        {
+                            if let Err(e) = self.store.prune_body(&id) {
+                                tracing::warn!(
+                                    target: "bbc_node::store",
+                                    height = h,
+                                    error = %e,
+                                    "could not prune block body"
+                                );
+                            } else {
+                                pruned = pruned.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                if pruned > 0 {
+                    self.pruned_since_compact = self.pruned_since_compact.saturating_add(pruned);
+                    let _ = self.store.sync_headers();
+                    // Compacting every block would rewrite the packs continuously; do it
+                    // on the start-up sweep and then every 256 pruned bodies.
+                    if !swept || self.pruned_since_compact >= 256 {
+                        let _ = self.store.compact_packs();
+                        self.pruned_since_compact = 0;
+                    }
+                    tracing::info!(
+                        target: "bbc_node::store",
+                        pruned,
+                        keep_blocks = self.keep_blocks,
+                        bodies_from = self.bodies_from_height(),
+                        snapshot = snap,
+                        "pruned old block bodies and events"
+                    );
+                }
+            }
+        }
+        self.storage_swept = true;
     }
 
     /// Chain parameters.
@@ -1000,6 +1124,9 @@ impl ChainManager {
         let piv = self.limits.state_snapshot_interval.max(1);
         if h.is_multiple_of(piv) {
             self.persist_snapshot(h, id);
+        }
+        if !self.recovering {
+            self.maintain_storage();
         }
     }
 
@@ -2543,6 +2670,8 @@ impl ChainManager {
             let _ = self.store.rewrite_headers(&mut it);
         }
         rep.height = self.tip_height();
+        self.storage_swept = false;
+        self.maintain_storage();
         rep
     }
 }

@@ -14,17 +14,20 @@
 //! touching the chain manager's logic: a snapshot then becomes a pointer to a persisted
 //! root version, and the recovery checks (root vs. the canonical header) stay the same.
 //!
-//! [`FileStore`] writes each block to `<dir>/blocks/<id>.blk`, the tip to `<dir>/tip` and
+//! [`FileStore`] writes each new block to `<dir>/blocks/<id>.blk`, the tip to `<dir>/tip` and
 //! snapshots to `<dir>/snapshots/<height>-<id>.snap` via write-to-temp, fsync, rename
 //! (atomic on POSIX; leftover temp files are deleted at open), and re-verifies ids and
 //! hashes when reading, so a torn or edited file is ignored instead of trusted. Reads are
-//! capped (`MAX_BLOCK_BYTES` for blocks).
+//! capped (`MAX_BLOCK_BYTES` for blocks). Finalized bodies and events are copied into
+//! sequential packfiles (`<dir>/packs/`, see [`crate::pack`]) so long-running archive
+//! nodes do not accumulate millions of loose files. Existing loose files are still read,
+//! so a data dir from an older release opens without a resync.
 
 use bbc_crypto::hash::tagged_hash;
 use bbc_types::block::MAX_BLOCK_BYTES;
 use bbc_types::encode::Canonical;
 use bbc_types::{Block, BlockHeader, Hash32};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -95,6 +98,25 @@ pub trait ChainStore: Send + Sync {
     /// Encoded events of block `id` (size-capped; authenticated by the caller against the
     /// header's receipts root, see [`crate::events`]).
     fn get_events(&self, id: &Hash32) -> Option<Vec<u8>>;
+    /// Copy a finalized loose block (and its events, if any) into packfiles and remove
+    /// the loose files. No-op when the body is already packed or missing. Default: no-op.
+    fn pack_block(&self, id: &Hash32) -> Result<(), StoreError> {
+        let _ = id;
+        Ok(())
+    }
+    /// Drop the body and events of `id` (pruned). Headers stay in the header log.
+    /// Default: [`Self::remove_block`].
+    fn prune_body(&self, id: &Hash32) -> Result<(), StoreError> {
+        self.remove_block(id)
+    }
+    /// Fsync the header log so pruned nodes can recover headers without block bodies.
+    fn sync_headers(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Rewrite live pack records and drop dead bytes after pruning. Default: no-op.
+    fn compact_packs(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// One header-log record: `u16 len | header bytes | first 8 bytes of
@@ -296,14 +318,18 @@ fn visit_log(r: &mut dyn Read, f: &mut dyn FnMut(BlockHeader) -> bool) -> (u64, 
     }
 }
 
-/// Simple on-disk store (one file per block plus a `tip` file, the header log and
-/// snapshot files).
+/// Simple on-disk store (loose block files, packfiles for finalized bodies, a `tip`
+/// file, the header log and snapshot files).
 pub struct FileStore {
     dir: PathBuf,
     /// Serialises writers of the same file.
     write: Mutex<()>,
     /// Serialises header-log appends / reads / rewrites.
     headers: Mutex<()>,
+    /// Pack index (finalized bodies and events).
+    packs: Mutex<crate::pack::PackState>,
+    /// Headers loaded from `headers.log` so a pruned body can still yield its header.
+    header_cache: Mutex<HashMap<Hash32, BlockHeader>>,
 }
 
 /// Max snapshot file name length considered when listing.
@@ -367,11 +393,54 @@ impl FileStore {
                 }
             }
         }
-        Ok(FileStore {
+        let packs = crate::pack::open(dir)?;
+        let fs = FileStore {
             dir: dir.to_path_buf(),
             write: Mutex::new(()),
             headers: Mutex::new(()),
-        })
+            packs: Mutex::new(packs),
+            header_cache: Mutex::new(HashMap::new()),
+        };
+        fs.reload_header_cache();
+        Ok(fs)
+    }
+
+    fn reload_header_cache(&self) {
+        let mut map = HashMap::new();
+        self.for_each_header(&mut |h| {
+            map.insert(h.id(), h);
+            true
+        });
+        *lock(&self.header_cache) = map;
+    }
+
+    fn cached_header(&self, id: &Hash32) -> Option<BlockHeader> {
+        if let Some(h) = lock(&self.header_cache).get(id).cloned() {
+            return Some(h);
+        }
+        self.reload_header_cache();
+        lock(&self.header_cache).get(id).cloned()
+    }
+
+    fn packed_bytes(&self, id: &Hash32, kind: u8) -> Option<Vec<u8>> {
+        let st = lock(&self.packs);
+        let loc = match kind {
+            crate::pack::KIND_EVENTS => *st.events.get(id)?,
+            _ => *st.blocks.get(id)?,
+        };
+        drop(st);
+        crate::pack::read_payload(&self.dir, loc, kind)
+    }
+
+    fn decode_block_bytes(id: &Hash32, bytes: &[u8]) -> Option<Block> {
+        let b = Block::decode_untrusted(bytes).ok()?;
+        (b.id() == *id && b.computed_tx_root() == b.header.tx_root).then_some(b)
+    }
+
+    fn header_from_block_bytes(id: &Hash32, bytes: &[u8]) -> Option<BlockHeader> {
+        let mut r = bbc_types::encode::Reader::new(bytes);
+        let h = BlockHeader::decode_from(&mut r).ok()?;
+        (h.id() == *id).then_some(h)
     }
 
     fn block_path(&self, id: &Hash32) -> PathBuf {
@@ -413,31 +482,37 @@ impl ChainStore for FileStore {
         let path = self.block_path(&id);
         let _g = lock(&self.write);
         // Idempotent, but a damaged existing file (bad disk, manual edit) is replaced
-        // rather than trusted forever.
-        if path.exists() && self.get_block(&id).is_some() {
+        // rather than trusted forever. A packed body counts as present.
+        if self.get_block(&id).is_some() {
             return Ok(());
         }
         atomic_write(&path, &block.to_canonical_bytes())
     }
 
     fn get_block(&self, id: &Hash32) -> Option<Block> {
-        let bytes = read_capped(&self.block_path(id), MAX_BLOCK_BYTES)?;
-        let b = Block::decode_untrusted(&bytes).ok()?;
-        (b.id() == *id && b.computed_tx_root() == b.header.tx_root).then_some(b)
+        if let Some(bytes) = read_capped(&self.block_path(id), MAX_BLOCK_BYTES)
+            && let Some(b) = Self::decode_block_bytes(id, &bytes)
+        {
+            return Some(b);
+        }
+        let bytes = self.packed_bytes(id, crate::pack::KIND_BLOCK)?;
+        Self::decode_block_bytes(id, &bytes)
     }
 
     fn has_block(&self, id: &Hash32) -> bool {
-        self.block_path(id).exists()
+        self.block_path(id).exists() || lock(&self.packs).has_block(id)
     }
 
     fn remove_block(&self, id: &Hash32) -> Result<(), StoreError> {
         let _g = lock(&self.write);
         let _ = std::fs::remove_file(self.events_path(id));
         match std::fs::remove_file(self.block_path(id)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(io(e)),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(e)),
         }
+        let mut st = lock(&self.packs);
+        crate::pack::forget(&self.dir, &mut st, id)
     }
 
     fn put_tip(&self, id: &Hash32) -> Result<(), StoreError> {
@@ -452,14 +527,23 @@ impl ChainStore for FileStore {
 
     fn get_header(&self, id: &Hash32) -> Option<BlockHeader> {
         // The header is the fixed-size prefix of the block encoding; its id authenticates it.
-        let f = std::fs::File::open(self.block_path(id)).ok()?;
-        let mut buf = Vec::new();
-        f.take(u64::try_from(MAX_HEADER_BYTES).ok()?)
-            .read_to_end(&mut buf)
-            .ok()?;
-        let mut r = bbc_types::encode::Reader::new(&buf);
-        let h = BlockHeader::decode_from(&mut r).ok()?;
-        (h.id() == *id).then_some(h)
+        if let Ok(f) = std::fs::File::open(self.block_path(id)) {
+            let mut buf = Vec::new();
+            if f.take(u64::try_from(MAX_HEADER_BYTES).ok()?)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && let Some(h) = Self::header_from_block_bytes(id, &buf)
+            {
+                return Some(h);
+            }
+        }
+        if let Some(bytes) = self.packed_bytes(id, crate::pack::KIND_BLOCK)
+            && let Some(h) = Self::header_from_block_bytes(id, &bytes)
+        {
+            return Some(h);
+        }
+        // Pruned body: the header log (and its in-memory cache) still has the header.
+        self.cached_header(id).filter(|h| h.id() == *id)
     }
 
     fn append_headers(&self, headers: &[BlockHeader]) -> Result<(), StoreError> {
@@ -475,7 +559,12 @@ impl ChainStore for FileStore {
             .map_err(io)?;
         // No fsync: the log is a cache. A lost or torn tail is cut off at the next start
         // and the missing headers are read back from the block files.
-        f.write_all(&buf).map_err(io)
+        f.write_all(&buf).map_err(io)?;
+        let mut cache = lock(&self.header_cache);
+        for h in headers {
+            cache.insert(h.id(), h.clone());
+        }
+        Ok(())
     }
 
     fn for_each_header(&self, f: &mut dyn FnMut(BlockHeader) -> bool) -> u64 {
@@ -500,12 +589,20 @@ impl ChainStore for FileStore {
         headers: &mut dyn Iterator<Item = BlockHeader>,
     ) -> Result<(), StoreError> {
         let _g = lock(&self.headers);
+        let mut collected = Vec::new();
         atomic_write_with(&self.header_log(), &mut |w| {
             for h in &mut *headers {
                 w.write_all(&header_record(&h))?;
+                collected.push(h);
             }
             Ok(())
-        })
+        })?;
+        let mut cache = lock(&self.header_cache);
+        cache.clear();
+        for h in collected {
+            cache.insert(h.id(), h);
+        }
+        Ok(())
     }
 
     fn put_snapshot(
@@ -557,7 +654,50 @@ impl ChainStore for FileStore {
     }
 
     fn get_events(&self, id: &Hash32) -> Option<Vec<u8>> {
-        read_capped(&self.events_path(id), crate::events::MAX_FILE_BYTES)
+        if let Some(b) = read_capped(&self.events_path(id), crate::events::MAX_FILE_BYTES) {
+            return Some(b);
+        }
+        self.packed_bytes(id, crate::pack::KIND_EVENTS)
+            .filter(|b| b.len() <= crate::events::MAX_FILE_BYTES)
+    }
+
+    fn pack_block(&self, id: &Hash32) -> Result<(), StoreError> {
+        let _g = lock(&self.write);
+        let Some(block) = self.get_block(id) else {
+            return Ok(());
+        };
+        let bytes = block.to_canonical_bytes();
+        let events = self.get_events(id);
+        {
+            let mut st = lock(&self.packs);
+            crate::pack::pack_one(&self.dir, &mut st, id, &bytes, events.as_deref())?;
+        }
+        // Loose files are removed only after the pack and index are durable.
+        let _ = std::fs::remove_file(self.block_path(id));
+        let _ = std::fs::remove_file(self.events_path(id));
+        Ok(())
+    }
+
+    fn prune_body(&self, id: &Hash32) -> Result<(), StoreError> {
+        self.remove_block(id)
+    }
+
+    fn sync_headers(&self) -> Result<(), StoreError> {
+        let _g = lock(&self.headers);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.header_log())
+        {
+            Ok(f) => f.sync_all().map_err(io),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    fn compact_packs(&self) -> Result<(), StoreError> {
+        let _g = lock(&self.write);
+        let mut st = lock(&self.packs);
+        crate::pack::compact(&self.dir, &mut st)
     }
 }
 
@@ -623,6 +763,54 @@ mod tests {
         let c = block(3);
         std::fs::write(fs.block_path(&c.id()), block(4).to_canonical_bytes()).unwrap();
         assert_eq!(fs.get_block(&c.id()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_store_reads_loose_blocks_and_packs_them() {
+        let dir = std::env::temp_dir().join(format!("bbc-store-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fs = FileStore::open(&dir).unwrap();
+        let b = block(5);
+        fs.put_block(&b).unwrap();
+        fs.put_events(&b.id(), b"evt-bytes").unwrap();
+        fs.append_headers(std::slice::from_ref(&b.header)).unwrap();
+        assert!(fs.block_path(&b.id()).exists());
+        fs.pack_block(&b.id()).unwrap();
+        assert!(
+            !fs.block_path(&b.id()).exists(),
+            "loose file removed after pack"
+        );
+        assert_eq!(fs.get_block(&b.id()), Some(b.clone()));
+        assert_eq!(fs.get_events(&b.id()).as_deref(), Some(&b"evt-bytes"[..]));
+        assert_eq!(fs.get_header(&b.id()).map(|h| h.height), Some(5));
+        // Reopen: packed body still readable (backward compatible with a packed dir).
+        drop(fs);
+        let fs = FileStore::open(&dir).unwrap();
+        assert_eq!(fs.get_block(&b.id()), Some(b.clone()));
+        // Prune drops the body; the header log still serves the header.
+        fs.prune_body(&b.id()).unwrap();
+        assert_eq!(fs.get_block(&b.id()), None);
+        assert!(!fs.has_block(&b.id()));
+        assert_eq!(fs.get_header(&b.id()).map(|h| h.id()), Some(b.id()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_loose_dir_opens_without_migration() {
+        let dir = std::env::temp_dir().join(format!("bbc-store-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("blocks")).unwrap();
+        std::fs::create_dir_all(dir.join("snapshots")).unwrap();
+        std::fs::create_dir_all(dir.join("events")).unwrap();
+        let b = block(6);
+        std::fs::write(
+            dir.join("blocks").join(format!("{}.blk", b.id().to_hex())),
+            b.to_canonical_bytes(),
+        )
+        .unwrap();
+        let fs = FileStore::open(&dir).unwrap();
+        assert_eq!(fs.get_block(&b.id()), Some(b));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

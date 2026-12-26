@@ -435,6 +435,7 @@ impl Node {
             let mut c = lock(&node.chain);
             c.set_min_chain_work(min_work);
             c.set_recovery_full_pow(node.cfg.recovery_full_pow);
+            c.set_storage_policy(node.cfg.prune, node.cfg.effective_keep_blocks());
             if let Some(dir) = &node.cfg.data_dir {
                 c.set_guard_file(dir.join(crate::reorg_guard::OPERATOR_FILE))
                     .map_err(NodeError::Config)?;

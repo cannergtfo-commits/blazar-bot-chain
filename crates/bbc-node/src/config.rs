@@ -6,6 +6,11 @@ use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+/// Default `keep_blocks` when `prune = true` and the key is omitted or 0.
+pub const DEFAULT_KEEP_BLOCKS: u64 = 10_000;
+/// Upper bound on `keep_blocks`.
+pub const MAX_KEEP_BLOCKS: u64 = 10_000_000;
+
 /// Resource limits (T8 "bounded queues and memory everywhere").
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -347,6 +352,16 @@ pub struct NodeConfig {
     /// Re-verify the PoW of every stored header at start-up instead of trusting headers
     /// at or below a verified persistent snapshot. Default off.
     pub recovery_full_pow: bool,
+    /// Drop old block bodies and events, keeping headers, state snapshots and the newest
+    /// [`Self::keep_blocks`] bodies. Default `false`: full archive from genesis (the
+    /// setting seed and backup nodes must keep). Downloadable user nodes may set `true`.
+    pub prune: bool,
+    /// Newest finalized block bodies kept when [`Self::prune`] is true. `0` or
+    /// `"archive"` means keep every body (archive mode). Default 0 (archive). When
+    /// `prune = true` and this is 0, [`DEFAULT_KEEP_BLOCKS`] is used. Must sit above
+    /// the retention floor ([`Self::prune_floor`]).
+    #[serde(default, deserialize_with = "de_keep_blocks")]
+    pub keep_blocks: u64,
     /// Limits.
     pub limits: Limits,
 }
@@ -383,8 +398,27 @@ impl Default for NodeConfig {
             genesis_alloc: Vec::new(),
             node_key_seed: None,
             recovery_full_pow: false,
+            prune: false,
+            keep_blocks: 0,
             limits: Limits::default(),
         }
+    }
+}
+
+/// Accept `keep_blocks` as an integer or the string `"archive"` (stored as 0).
+fn de_keep_blocks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        N(u64),
+        S(String),
+    }
+    match V::deserialize(d)? {
+        V::N(n) => Ok(n),
+        V::S(s) if s.eq_ignore_ascii_case("archive") => Ok(0),
+        V::S(_) => Err(serde::de::Error::custom(
+            "keep_blocks must be an integer or \"archive\"",
+        )),
     }
 }
 
@@ -423,6 +457,8 @@ impl std::fmt::Debug for NodeConfig {
                 &self.node_key_seed.as_ref().map(|_| "<redacted>"),
             )
             .field("recovery_full_pow", &self.recovery_full_pow)
+            .field("prune", &self.prune)
+            .field("keep_blocks", &self.keep_blocks)
             .field("limits", &self.limits)
             .finish()
     }
@@ -620,6 +656,68 @@ impl NodeConfig {
         Ok(bbc_types::U256::from_be_slice(&bytes))
     }
 
+    /// Archive mode: every block body from genesis is kept. Seed and backup nodes stay
+    /// here. `prune = false` (the default) or `keep_blocks = 0` / `"archive"`.
+    pub fn archive_mode(&self) -> bool {
+        !self.prune
+    }
+
+    /// Bodies retained in pruned mode (`0` in archive mode).
+    pub fn effective_keep_blocks(&self) -> u64 {
+        if !self.prune {
+            0
+        } else if self.keep_blocks == 0 {
+            DEFAULT_KEEP_BLOCKS
+        } else {
+            self.keep_blocks
+        }
+    }
+
+    /// Minimum safe `keep_blocks`: above reorg depth, coinbase maturity, snapshot
+    /// coverage and recommended confirmations, plus one snapshot interval of bodies
+    /// so start-up can replay the tail above the newest snapshot.
+    pub fn prune_floor(&self) -> Result<u64, ConfigError> {
+        let maturity = self.params()?.coinbase_maturity;
+        let l = &self.limits;
+        let kept = u64::try_from(l.state_snapshots_kept).unwrap_or(1);
+        let snap = l.state_snapshot_interval.saturating_mul(kept);
+        Ok(l.max_reorg_depth
+            .max(maturity)
+            .max(snap)
+            .max(l.recommended_confirmations())
+            .saturating_add(l.state_snapshot_interval))
+    }
+
+    /// Apply `--archive` / `--prune` / `--keep-blocks` after the file is parsed.
+    pub fn apply_cli_storage(
+        &mut self,
+        archive: bool,
+        prune: bool,
+        keep_blocks: Option<u64>,
+    ) -> Result<(), ConfigError> {
+        if archive && prune {
+            return Err(ConfigError::Range(
+                "--archive and --prune cannot be combined",
+            ));
+        }
+        if archive {
+            self.prune = false;
+            self.keep_blocks = 0;
+        }
+        if prune {
+            self.prune = true;
+        }
+        if let Some(n) = keep_blocks {
+            self.keep_blocks = n;
+            if n > 0 {
+                self.prune = true;
+            } else if !prune {
+                self.prune = false;
+            }
+        }
+        self.validate()
+    }
+
     /// Seeds the address manager starts from: `seeds`, then the network's built-in
     /// [`default_seeds`] (unless `default_seeds = false`), without duplicates.
     pub fn effective_seeds(&self) -> Vec<SocketAddr> {
@@ -709,6 +807,21 @@ impl NodeConfig {
             "limits.state_snapshot_interval",
         )?;
         range(l.state_snapshots_kept, 1, 16, "limits.state_snapshots_kept")?;
+        if self.prune {
+            if self.keep_blocks == 0 {
+                // filled in below after the floor is known: treated as DEFAULT_KEEP_BLOCKS
+            }
+            let keep = self.effective_keep_blocks();
+            range(keep, 1, MAX_KEEP_BLOCKS, "keep_blocks")?;
+            let floor = self.prune_floor()?;
+            if keep < floor {
+                return Err(ConfigError::Range(
+                    "keep_blocks below the prune retention floor (max of max_reorg_depth, coinbase_maturity, snapshot coverage, recommended confirmations, plus one snapshot interval)",
+                ));
+            }
+        } else if self.keep_blocks > MAX_KEEP_BLOCKS {
+            return Err(ConfigError::Range("keep_blocks"));
+        }
         if self.connect.len() > 64 || self.seeds.len() > 1_024 || self.genesis_alloc.len() > 10_000
         {
             return Err(ConfigError::Range("connect / seeds / genesis_alloc length"));
@@ -1026,6 +1139,29 @@ mod tests {
         ] {
             assert!(NodeConfig::from_toml(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn prune_defaults_to_archive_and_enforces_the_floor() {
+        let c = NodeConfig::from_toml("").unwrap();
+        assert!(c.archive_mode());
+        assert_eq!(c.effective_keep_blocks(), 0);
+        let c = NodeConfig::from_toml("prune = false\nkeep_blocks = \"archive\"\n").unwrap();
+        assert!(c.archive_mode());
+        let c = NodeConfig::from_toml(
+            "network = \"regtest\"\nprune = true\nkeep_blocks = 10000\n[limits]\nmax_reorg_depth = 8\nstate_snapshot_interval = 16\n",
+        )
+        .unwrap();
+        assert!(!c.archive_mode());
+        assert_eq!(c.effective_keep_blocks(), 10_000);
+        assert!(c.prune_floor().unwrap() < 10_000);
+        assert!(NodeConfig::from_toml("prune = true\nkeep_blocks = 2\n").is_err());
+        let mut c = NodeConfig::from_toml("network = \"regtest\"\n").unwrap();
+        c.apply_cli_storage(false, true, Some(10_000)).unwrap();
+        assert!(c.prune);
+        assert_eq!(c.effective_keep_blocks(), 10_000);
+        c.apply_cli_storage(true, false, None).unwrap();
+        assert!(c.archive_mode());
     }
 
     #[test]
