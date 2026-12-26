@@ -127,6 +127,11 @@ impl StateBackend for NodeBackend {
                     reorgs_refused: st.refused_total,
                 }
             }),
+            storage: Some(bbc_rpc::backend::StorageInfo {
+                prune: !c.archive_mode(),
+                keep_blocks: c.keep_blocks(),
+                bodies_from_height: c.bodies_from_height(),
+            }),
         }
     }
 
@@ -297,7 +302,13 @@ impl StateBackend for NodeBackend {
                 col.resume_at(*h);
                 break;
             }
-            let b = store.get_block(id).ok_or(BackendError::Unavailable)?;
+            let Some(b) = store.get_block(id) else {
+                // Pruned (or otherwise missing) body: skip the block, never fail the
+                // whole range and never panic.
+                col.mark_unavailable(*h);
+                scanned = *h;
+                continue;
+            };
             let txids: Vec<Hash32> = b.txs.iter().map(|t| t.body.txid()).collect();
             // Re-checks that the block is still active (a reorg mid-scan fails the call).
             let receipts = lock(&self.node.chain)

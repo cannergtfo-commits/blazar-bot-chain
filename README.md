@@ -155,6 +155,23 @@ app has a GPU Usage slider, Light / Balanced / Full presets, and Pause / Resume.
 Details, including the NVRTC library for CUDA, are in [docs/MINING.md](docs/MINING.md) and
 [docs/QUICKSTART.md](docs/QUICKSTART.md). GPU miners found the first mainnet blocks.
 
+### Disk: archive seeds and pruned user nodes
+
+The default is **full archive from block 0** (`prune = false`). Seed and backup nodes must
+keep that setting so they can serve every historical body. A long-running archive node
+packs finalized blocks into sequential files under `data/packs/` instead of keeping one
+file per block forever; an existing `/var/lib/bbc` (or `data/`) directory opens as-is.
+
+A desktop or miner node that only needs a wallet and recent history can run pruned:
+
+```toml
+prune = true
+keep_blocks = 10000
+```
+
+or `bbc-node --config node.toml --prune --keep-blocks 10000`. Headers and state snapshots
+stay; RPC and P2P return not-found for a pruned body. Details: [docs/NODE.md](docs/NODE.md).
+
 ### Run a public node
 
 More public nodes make the network harder to knock over, and they are the single most useful
@@ -165,8 +182,8 @@ are not affected). To help:
 
 1. Run a node on a machine that stays on, with UDP port **18645** open inbound in your
    firewall and router (port-forward it if you are behind NAT). Use the same `node.toml` as
-   above; leave `rpc_allow_writes` off unless you also mine from that machine, and keep the
-   RPC on `127.0.0.1`.
+   above **with archive mode left on** (`prune = false`); leave `rpc_allow_writes` off unless
+   you also mine from that machine, and keep the RPC on `127.0.0.1`.
 2. Check that it syncs and keeps a few inbound peers (`bbc_chainInfo`; see
    [docs/NODE.md](docs/NODE.md) for the peer list and limits).
 3. Open an issue with the public `ip:18645` and how long you expect to keep it running. Seeds

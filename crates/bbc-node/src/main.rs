@@ -42,29 +42,33 @@ fn print_genesis(mut cfg: NodeConfig) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (config, network, only_genesis) = match bbc_node::cli::parse(&args) {
-        Ok(Command::Help) => {
-            println!("{USAGE}");
-            return;
-        }
-        Ok(Command::Version) => {
-            println!(
-                "bbc-node {} {}",
-                env!("CARGO_PKG_VERSION"),
-                bbc_types::params::build_info()
-            );
-            return;
-        }
-        Ok(Command::Run {
-            config,
-            network,
-            print_genesis,
-        }) => (config, network, print_genesis),
-        Err(e) => {
-            eprintln!("error: {e}\n\n{USAGE}");
-            std::process::exit(2);
-        }
-    };
+    let (config, network, only_genesis, archive, prune, keep_blocks) =
+        match bbc_node::cli::parse(&args) {
+            Ok(Command::Help) => {
+                println!("{USAGE}");
+                return;
+            }
+            Ok(Command::Version) => {
+                println!(
+                    "bbc-node {} {}",
+                    env!("CARGO_PKG_VERSION"),
+                    bbc_types::params::build_info()
+                );
+                return;
+            }
+            Ok(Command::Run {
+                config,
+                network,
+                print_genesis,
+                archive,
+                prune,
+                keep_blocks,
+            }) => (config, network, print_genesis, archive, prune, keep_blocks),
+            Err(e) => {
+                eprintln!("error: {e}\n\n{USAGE}");
+                std::process::exit(2);
+            }
+        };
     // `--network` is applied while the config is parsed, so the per-network defaults
     // (max_reorg_depth) are resolved for the final network; explicit values are kept.
     let body = match config {
@@ -72,7 +76,7 @@ fn main() {
             .unwrap_or_else(|e| fail(&format!("cannot read config {p}: {e}"))),
         None => String::new(),
     };
-    let cfg = if only_genesis {
+    let mut cfg = if only_genesis {
         // Computes (never starts) the genesis: allowed once timestamp and headline are
         // pinned, even before the expected id is written (the pin script derives it here).
         NodeConfig::from_toml_for_print_genesis(&body, network.as_deref())
@@ -80,6 +84,10 @@ fn main() {
         NodeConfig::from_toml_for(&body, network.as_deref())
     }
     .unwrap_or_else(|e| fail(&e.to_string()));
+    if archive || prune || keep_blocks.is_some() {
+        cfg.apply_cli_storage(archive, prune, keep_blocks)
+            .unwrap_or_else(|e| fail(&e.to_string()));
+    }
     if only_genesis {
         print_genesis(cfg);
         return;
@@ -142,6 +150,9 @@ fn main() {
             mcp_writes = cfg.mcp_allow_writes,
             max_reorg_depth = cfg.limits.max_reorg_depth,
             recommended_confirmations = cfg.limits.recommended_confirmations(),
+            prune = cfg.prune,
+            keep_blocks = cfg.effective_keep_blocks(),
+            archive = cfg.archive_mode(),
             rpc_operator_methods = cfg.rpc_operator_methods,
             "node started"
         );

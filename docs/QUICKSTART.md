@@ -59,6 +59,8 @@ network = "mainnet"
 data_dir = "data"                 # the chain is stored here (relative to where you start the node)
 p2p_bind = "0.0.0.0:18645"        # talk to other nodes (UDP port 18645)
 rpc_allow_writes = true           # lets the miner on THIS PC submit blocks (loopback only)
+# prune = true                    # optional on a desktop node: keep the newest 10000 bodies
+# keep_blocks = 10000             # seed / backup nodes must leave prune off (full archive)
 
 [log]
 file = "node.log"                 # inside data_dir; rotated at 10 MB, 5 old files kept

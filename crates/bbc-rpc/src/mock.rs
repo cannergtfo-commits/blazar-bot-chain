@@ -418,6 +418,7 @@ impl StateBackend for MockBackend {
             block_gas_limit: self.params.block_gas_limit,
             target_block_time_secs: self.params.target_block_time_secs,
             finality: None,
+            storage: None,
         }
     }
 

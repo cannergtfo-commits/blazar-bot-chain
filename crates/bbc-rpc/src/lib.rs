@@ -107,7 +107,7 @@ pub const METHODS: &[Method] = &[
         name: "bbc_chainInfo",
         rest: "GET /v1/chain",
         kind: Kind::Read,
-        summary: "Chain id, genesis id, network, best height, ticker, decimals, protocol params.",
+        summary: "Chain id, genesis id, network, best height, ticker, decimals, protocol params, reorg-guard finality, and archive vs pruned storage.",
         params: &[],
         cost: 1,
     },
