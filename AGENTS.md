@@ -25,7 +25,7 @@ Machine-friendly guide. Everything here was checked against release **v0.1.0-bet
 | chain id | `3149922305` |
 | genesis id | `738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd` (verify it) |
 | genesis headline | "CNBC 13/Dec/2026 What is neuralese? Why Microsoft is worried about how AI agents communicate" |
-| seed nodes | `64.23.185.55:18645` (built into the node, no config needed) and `146.190.24.206:18645` (second public seed) (UDP, QUIC); add both with `seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]` in `node.toml` |
+| seed nodes | `64.23.185.55:18645`, `146.190.24.206:18645` and `192.241.250.20:18645` (built into the node, no config needed) (UDP, QUIC) |
 | p2p | UDP 18645 |
 | node RPC | `http://127.0.0.1:8645/rpc` (JSON-RPC 2.0), REST under `/v1`, SSE at `/v1/events` |
 | block gas limit | 30,000,000 |
@@ -60,7 +60,7 @@ Fastest path on Linux x86_64 (never creates a key; you pass an address):
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
-sha256sum quickstart-mine.sh     # must be 3daaab10123c3a25723adb0c0f74e570af700e0e64c48312100b5811a60face2
+sha256sum quickstart-mine.sh     # must be 76ba0880c73fede4adf8609c947417fab31550d36c85c33a855ec5091a35725e
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2     # add --max-seconds 600 to bound it
 ```
 

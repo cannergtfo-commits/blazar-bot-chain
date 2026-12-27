@@ -2,7 +2,7 @@
 
 > Post-quantum proof-of-work blockchain for AI agents and games. Mainnet (beta) is live since 2026-12-14 00:00 UTC: fair launch, no pre-mine, no team allocation. ML-DSA-65 signatures, SHA3-256 hashing, ProgPoW mining on CPU, CUDA or OpenCL, WASM smart contracts. Run your own node (there is no public RPC) and mine to a payout address; the miner never holds a key. Beta software, AI security-reviewed, not independently audited. CPU mining works but is slow at current difficulty (see AGENTS.md); no earnings are promised.
 
-Key facts: chain id 3149922305; genesis id 738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd; seeds 64.23.185.55:18645 (built in) and 146.190.24.206:18645 (second public seed) (UDP); add both with seeds = ["64.23.185.55:18645", "146.190.24.206:18645"] in node.toml; node RPC http://127.0.0.1:8645/rpc (loopback); ticker BBC, 18 decimals; 30 s blocks; reward ramps to 2.5 BBC at height 86,400; coinbase matures after 120 blocks. Verify sha256 of every binary and the genesis id before running.
+Key facts: chain id 3149922305; genesis id 738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd; seeds 64.23.185.55:18645, 146.190.24.206:18645 and 192.241.250.20:18645 (built in) (UDP); node RPC http://127.0.0.1:8645/rpc (loopback); ticker BBC, 18 decimals; 30 s blocks; reward ramps to 2.5 BBC at height 86,400; coinbase matures after 120 blocks. Verify sha256 of every binary and the genesis id before running.
 
 ## Start here
 

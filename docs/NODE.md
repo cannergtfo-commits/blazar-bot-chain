@@ -52,8 +52,8 @@ rpc_trust_loopback = true    # false: no caller on rpc_bind is ever local (behin
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
 seeds = []                   # addrman seeds (added to the built-in ones)
-default_seeds = true         # mainnet: also use the built-in seed 64.23.185.55:18645
-                             # second public seed: seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]
+default_seeds = true         # mainnet: built-in seeds 64.23.185.55:18645,
+                             # 146.190.24.206:18645 and 192.241.250.20:18645
                              # (set false on the seed itself or a private network)
 checkpoint = [1000, "<block id hex>"]   # overrides the release checkpoint (node::RELEASE_CHECKPOINTS)
 min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)
@@ -136,10 +136,12 @@ to a default.
   `blocks_in_flight_per_peer` per peer; a body that arrives after its request timed out
   and moved to another peer is still accepted without a score. Tx requests (`GetTxs`)
   expire after `tx_request_secs`, so a peer that announces txs and never serves them
-  cannot block their relay.
+  cannot block their relay. A late reply to our own `GetTxs` is still accepted and is
+  not scored `Unrequested`; a tx we never asked that peer for still is.
 * **Rate limits are throttling, never bans (N1).** Data we asked for is credited against
   an outstanding-request ledger and costs no message tokens: a block in this peer's
-  `blocks_in_flight` (or one we asked for that moved elsewhere), a tx in `txs_in_flight`,
+  `blocks_in_flight` (or one we asked for that moved elsewhere), a tx in `txs_in_flight`
+  (or one we asked this peer for that arrived after `tx_request_secs`),
   and one `Headers` reply per `GetHeaders` we sent (at most 8 outstanding, 60 s TTL).
   Each credit is single-use (a second copy of a requested block is `Unrequested`, R3).
   Such replies cost **no message tokens**; a requested *block* and, during IBD, a
@@ -320,6 +322,10 @@ this (Bitcoin's headers-presync idea, simplified):
   below `min_chain_work` is disconnected and skipped for 10 minutes, not banned; so is one
   whose headers stop connecting to what it already showed (no endless restarts). A sync
   peer without progress for 60 s loses the slot.
+* During IBD the sync slot drives `GetHeaders` (one outstanding ask at a time). Presync
+  stores nothing, so a block `Inv` or a new-tip `Headers([tip])` announcement is ignored
+  rather than treated as a failed locator reply. Duplicate or stale `Headers` batches
+  (heights already presynced) are dropped and do not skip the peer.
 * The fork-depth header bound and the reorg guard are off while in IBD (only
   presync-proven headers are stored), on again afterwards.
 

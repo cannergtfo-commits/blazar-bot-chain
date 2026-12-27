@@ -21,7 +21,7 @@ minute. Release: **[v0.1.0-beta.2](https://github.com/cannergtfo-commits/blazar-
 |---|---|
 | Chain id | `3149922305` |
 | Genesis id | `738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd` |
-| Seed nodes | `64.23.185.55:18645` (built in) and `146.190.24.206:18645` (second public seed) (UDP, QUIC), open to the public. Add both with `seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]` in `node.toml` (see [Run a public node](#run-a-public-node)) |
+| Seed nodes | `64.23.185.55:18645`, `146.190.24.206:18645` and `192.241.250.20:18645` (built in) (UDP, QUIC), open to the public. See [Run a public node](#run-a-public-node) |
 | Block time / reward | 30 s target; reward ramps linearly to 2.5 BBC at height 86,400; paid from height 4; spendable after 120 blocks |
 | Crypto | ML-DSA-65 signatures (post-quantum), SHA3-256 hashing, ProgPoW 0.9.4 proof of work |
 
@@ -44,7 +44,7 @@ values, starts a node, checks the genesis id, waits for sync and mines to **your
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/cannergtfo-commits/blazar-bot-chain/main/scripts/quickstart-mine.sh
-sha256sum quickstart-mine.sh     # must be 3daaab10123c3a25723adb0c0f74e570af700e0e64c48312100b5811a60face2
+sha256sum quickstart-mine.sh     # must be 76ba0880c73fede4adf8609c947417fab31550d36c85c33a855ec5091a35725e
 less quickstart-mine.sh          # read it first
 bash quickstart-mine.sh --address bbc1YOUR_ADDRESS --threads 2
 ```
@@ -81,7 +81,7 @@ network = "mainnet"
 data_dir = "data"
 p2p_bind = "0.0.0.0:18645"
 rpc_allow_writes = true
-seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]
+seeds = ["64.23.185.55:18645", "146.190.24.206:18645", "192.241.250.20:18645"]
 
 [log]
 file = "node.log"
@@ -117,7 +117,7 @@ network = "mainnet"
 data_dir = "data"
 p2p_bind = "0.0.0.0:18645"
 rpc_allow_writes = true
-seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]
+seeds = ["64.23.185.55:18645", "146.190.24.206:18645", "192.241.250.20:18645"]
 
 [log]
 file = "node.log"
@@ -175,8 +175,8 @@ stay; RPC and P2P return not-found for a pruned body. Details: [docs/NODE.md](do
 ### Run a public node
 
 More public nodes make the network harder to knock over, and they are the single most useful
-thing you can add right now. New nodes find the network through the built-in seed and the
-second public seed (`146.190.24.206:18645`); more public nodes make onboarding less dependent
+thing you can add right now. New nodes find the network through the built-in seeds
+(`64.23.185.55:18645`, `146.190.24.206:18645`, `192.241.250.20:18645`); more public nodes make onboarding less dependent
 on any one seed (running nodes keep their own peer tables and
 are not affected). To help:
 

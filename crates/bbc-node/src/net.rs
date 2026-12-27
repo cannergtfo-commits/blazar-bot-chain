@@ -1452,6 +1452,9 @@ struct PeerLoop {
     /// Bodies this peer was asked for recently (bounded). A body that arrives after its
     /// request timed out and moved elsewhere is still solicited, so it is not scored.
     asked_blocks: VecDeque<Hash32>,
+    /// Txs this peer was asked for recently (bounded). A reply after `tx_request_secs`
+    /// is still solicited, so a slow honest peer is not scored `Unrequested`.
+    asked_txs: VecDeque<Hash32>,
     node_id: NodeId,
     /// We dialled this peer (preferred for the IBD sync slot: an attacker cannot get it
     /// just by connecting to us while we have outbound peers).
@@ -1463,6 +1466,8 @@ struct PeerLoop {
     /// Outstanding `GetHeaders` (send times): a `Headers` reply consumes one and is not
     /// charged to the message bucket.
     headers_asked: VecDeque<Instant>,
+    /// The `Headers` message currently being handled consumed a `GetHeaders` credit.
+    headers_reply: bool,
     /// Continuously over the message / byte budget since.
     overrun_since: Option<Instant>,
     /// Disconnected for a sustained overrun (cool-down, no ban).
@@ -1503,12 +1508,14 @@ impl PeerLoop {
             known_txs: VecDeque::new(),
             known_set: HashSet::new(),
             asked_blocks: VecDeque::new(),
+            asked_txs: VecDeque::new(),
             node_id,
             outbound,
             got_addr: false,
             last_getheaders: now.checked_sub(GETHEADERS_MIN).unwrap_or(now),
             headers_deferred: false,
             headers_asked: VecDeque::new(),
+            headers_reply: false,
             overrun_since: None,
             overrun: false,
             stalled_out: false,
@@ -1522,6 +1529,7 @@ impl PeerLoop {
     /// Is `m` a reply we asked for (credited to the request ledger, not the message
     /// bucket)? A `Headers` reply consumes one outstanding `GetHeaders`.
     fn solicited(&mut self, m: &Message, now: Instant) -> bool {
+        self.headers_reply = false;
         match m {
             Message::Block(b) => {
                 let id = b.id();
@@ -1531,10 +1539,14 @@ impl PeerLoop {
                     .is_some_and(|(p, _, _)| *p == self.key)
                     || self.asked_blocks.contains(&id)
             }
-            Message::Tx(t) => lock(&self.node.net)
-                .txs_in_flight
-                .get(&t.wtxid())
-                .is_some_and(|(p, _)| *p == self.key),
+            Message::Tx(t) => {
+                let w = t.wtxid();
+                lock(&self.node.net)
+                    .txs_in_flight
+                    .get(&w)
+                    .is_some_and(|(p, _)| *p == self.key)
+                    || self.asked_txs.contains(&w)
+            }
             Message::Headers(_) => {
                 while self
                     .headers_asked
@@ -1543,7 +1555,8 @@ impl PeerLoop {
                 {
                     self.headers_asked.pop_front();
                 }
-                self.headers_asked.pop_front().is_some()
+                self.headers_reply = self.headers_asked.pop_front().is_some();
+                self.headers_reply
             }
             _ => false,
         }
@@ -1634,6 +1647,21 @@ impl PeerLoop {
             self.headers_deferred = true;
             return;
         }
+        // IBD: one outstanding GetHeaders at a time. Presync stores nothing, so a cheap
+        // `Inv` or a 10 s tick used to send a second ask; the duplicate `Headers` reply
+        // then failed to connect to the advanced presync tip and skipped the peer.
+        if self.node.in_ibd() {
+            while self
+                .headers_asked
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > HEADERS_ASK_TTL)
+            {
+                self.headers_asked.pop_front();
+            }
+            if !self.headers_asked.is_empty() {
+                return;
+            }
+        }
         self.headers_deferred = false;
         self.last_getheaders = now;
         let locator = if self.node.in_ibd() {
@@ -1674,6 +1702,25 @@ impl PeerLoop {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Use one credit for a delivered tx we asked this peer for. `false` when none.
+    fn take_tx_credit(&mut self, id: &Hash32) -> bool {
+        match self.asked_txs.iter().position(|x| x == id) {
+            Some(i) => {
+                self.asked_txs.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn remember_asked_tx(&mut self, id: Hash32) {
+        self.asked_txs.push_back(id);
+        let keep = self.node.cfg.limits.peer_known_txs.clamp(16, 4_096);
+        while self.asked_txs.len() > keep {
+            self.asked_txs.pop_front();
         }
     }
 
@@ -1858,7 +1905,7 @@ impl PeerLoop {
     }
 
     /// IBD: headers from the sync peer. `false` closes the connection.
-    async fn ibd_headers(&mut self, hs: Vec<BlockHeader>) -> bool {
+    async fn ibd_headers(&mut self, mut hs: Vec<BlockHeader>) -> bool {
         let node = self.node.clone();
         let full = hs.len() >= MAX_HEADERS_PER_MSG;
         match node.sync_peer() {
@@ -1873,6 +1920,22 @@ impl PeerLoop {
                 return self.store_headers(hs).await;
             }
             _ => return true, // one IBD peer at a time: others are ignored, not scored
+        }
+        // Duplicate / stale reply: we already accepted these heights. A second copy
+        // used to look non-connecting (presync stores nothing) and skipped the peer.
+        if let Some((tip_h, _)) = node.presync_tip(self.key) {
+            hs.retain(|h| h.height > tip_h);
+            if hs.is_empty() {
+                return true;
+            }
+        }
+        // A live peer announces each new tip as `Headers([tip])`. During presync that
+        // header does not connect (nothing is stored) and is not a locator reply.
+        if let Some(first) = hs.first()
+            && !node.presync_connects(self.key, &first.prev_id)
+            && (!self.headers_reply || hs.len() == 1)
+        {
+            return true;
         }
         let mut prev: Option<Hash32> = None;
         let mut progressed = false;
@@ -2122,19 +2185,31 @@ impl PeerLoop {
             Message::Inv { kind, ids } => match kind {
                 InvKind::Block => {
                     let offered = ids.len();
-                    let unknown = {
-                        let c = lock(&node.chain);
-                        ids.iter().any(|id| !c.index().contains(id))
-                    };
-                    if unknown {
-                        self.get_headers();
-                    } else {
+                    // During IBD the sync slot drives GetHeaders, and presync stores
+                    // nothing, so every announced id looks unknown. Asking again
+                    // duplicates the Headers reply and resets presync.
+                    if node.in_ibd() {
                         debug!(
                             peer = self.key,
                             addr = %self.addr,
                             offered,
-                            "block inv ignored: all ids already known"
+                            "block inv ignored during IBD"
                         );
+                    } else {
+                        let unknown = {
+                            let c = lock(&node.chain);
+                            ids.iter().any(|id| !c.index().contains(id))
+                        };
+                        if unknown {
+                            self.get_headers();
+                        } else {
+                            debug!(
+                                peer = self.key,
+                                addr = %self.addr,
+                                offered,
+                                "block inv ignored: all ids already known"
+                            );
+                        }
                     }
                 }
                 InvKind::Tx => {
@@ -2174,6 +2249,7 @@ impl PeerLoop {
                     }
                     for w in &want {
                         self.remember_tx(*w);
+                        self.remember_asked_tx(*w);
                     }
                     if !want.is_empty() {
                         send(&self.tx, Message::GetTxs(want));
@@ -2281,7 +2357,10 @@ impl PeerLoop {
                         _ => false,
                     }
                 };
-                if !requested {
+                // Same credit idea as PB4-03 for blocks: a reply after `tx_request_secs`
+                // is still an answer to our GetTxs. Unsolicited spam has no credit.
+                let credited = self.take_tx_credit(&w);
+                if !requested && !credited {
                     self.bad(Violation::Unrequested);
                     return true;
                 }
