@@ -183,7 +183,7 @@ data_dir = "$DIR/data"
 p2p_bind = "0.0.0.0:$P2P_PORT"
 rpc_bind = "127.0.0.1:$RPC_PORT"
 rpc_allow_writes = true   # lets the miner on THIS machine submit blocks; the RPC stays loopback-only
-seeds = ["64.23.185.55:18645", "146.190.24.206:18645"]   # built-in seed + second public seed
+seeds = ["64.23.185.55:18645", "146.190.24.206:18645", "192.241.250.20:18645"]   # built-in mainnet seeds
 
 [log]
 file = "node.log"         # inside data_dir

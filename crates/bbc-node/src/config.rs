@@ -240,10 +240,14 @@ impl RpcLimits {
     }
 }
 
-/// Built-in mainnet seed nodes (`host:port`, UDP/QUIC). The project seed on the droplet
-/// (64.23.185.55). It is firewalled to known addresses until the owner opens it to the
-/// public; nodes that cannot reach it simply keep their own `connect` / `seeds`.
-pub const MAINNET_SEEDS: &[&str] = &["64.23.185.55:18645"];
+/// Built-in mainnet seed nodes (`host:port`, UDP/QUIC): the original project seed, the
+/// EU public seed, and the NYC archive seed. Nodes that cannot reach one keep the others
+/// and their own `connect` / `seeds`.
+pub const MAINNET_SEEDS: &[&str] = &[
+    "64.23.185.55:18645",
+    "146.190.24.206:18645",
+    "192.241.250.20:18645",
+];
 
 /// Built-in seeds for `network` (mainnet only; testnet and regtest have none, so a
 /// rehearsal or devnet never dials the mainnet seed by accident).
@@ -327,7 +331,7 @@ pub struct NodeConfig {
     /// Seed addresses for the address manager (added to the network's built-in seeds,
     /// [`default_seeds`], unless `default_seeds = false`).
     pub seeds: Vec<SocketAddr>,
-    /// Also use the network's built-in seeds (mainnet: the project's seed node). Default
+    /// Also use the network's built-in seeds (mainnet: the public seed nodes). Default
     /// `true`; set `false` on a private network or on the seed node itself.
     pub default_seeds: bool,
     /// Accept inbound connections.
@@ -969,15 +973,25 @@ mod tests {
 
     #[test]
     fn mainnet_has_the_project_seed_and_others_none() {
-        let seed: SocketAddr = "64.23.185.55:18645".parse().unwrap();
-        assert_eq!(default_seeds("mainnet"), vec![seed]);
+        let seeds: Vec<SocketAddr> = [
+            "64.23.185.55:18645",
+            "146.190.24.206:18645",
+            "192.241.250.20:18645",
+        ]
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        assert_eq!(default_seeds("mainnet"), seeds);
         assert!(default_seeds("testnet").is_empty() && default_seeds("regtest").is_empty());
         let m = NodeConfig {
             network: "mainnet".into(),
-            seeds: vec![seed, "10.0.0.1:18645".parse().unwrap()],
+            seeds: vec![
+                "64.23.185.55:18645".parse().unwrap(),
+                "10.0.0.1:18645".parse().unwrap(),
+            ],
             ..NodeConfig::default()
         };
-        assert_eq!(m.effective_seeds().len(), 2); // no duplicate
+        assert_eq!(m.effective_seeds().len(), 4); // no duplicate of the first seed
         let off = NodeConfig {
             network: "mainnet".into(),
             default_seeds: false,

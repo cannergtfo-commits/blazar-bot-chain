@@ -584,6 +584,38 @@ impl Node {
         }
     }
 
+    /// Height and id of the last presynced header, if `peer` holds the presync slot.
+    pub fn presync_tip(&self, peer: u64) -> Option<(u64, Hash32)> {
+        let ps = lock(&self.presync);
+        ps.as_ref()
+            .filter(|p| p.peer == peer && p.phase == Phase::Presync)
+            .and_then(|p| p.tip())
+    }
+
+    /// Whether `peer`'s presync has a rolling context.
+    pub fn presync_started(&self, peer: u64) -> bool {
+        lock(&self.presync)
+            .as_ref()
+            .is_some_and(|p| p.peer == peer && p.phase == Phase::Presync && p.started())
+    }
+
+    /// Whether `prev_id` continues `peer`'s presync, or can start it from a stored header.
+    pub fn presync_connects(&self, peer: u64, prev_id: &Hash32) -> bool {
+        let holds_unstarted = {
+            let ps = lock(&self.presync);
+            match ps.as_ref() {
+                Some(p) if p.peer == peer && p.phase == Phase::Presync => {
+                    if p.started() {
+                        return p.connects(prev_id);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        holds_unstarted && lock(&self.chain).presync_seed(prev_id).is_some()
+    }
+
     /// Locator for the sync peer in presync phase: the presync tip first, then ours.
     pub fn presync_locator(&self, peer: u64) -> Option<Vec<Hash32>> {
         let tip = {
