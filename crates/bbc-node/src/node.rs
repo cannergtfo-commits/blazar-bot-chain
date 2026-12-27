@@ -188,7 +188,15 @@ pub fn release_checkpoint(network: &str) -> Option<(u64, &'static str)> {
 }
 
 /// `(network, height, block id hex)` entries pinned at release time.
-pub const RELEASE_CHECKPOINTS: &[(&str, u64, &str)] = &[];
+///
+/// Mainnet: height 22,338 / `27987151…befc`, the pin the three seeds already run.
+/// Deeply buried versus the ~40,731 tip at the 2026-12-27 review. Not re-derived from a
+/// public RPC in that review (there is none); operators may override in config.
+pub const RELEASE_CHECKPOINTS: &[(&str, u64, &str)] = &[(
+    "mainnet",
+    22_338,
+    "2798715188a67c3c93c90632221ab14d276d83492eb32e63808f39ba31cdbefc",
+)];
 
 /// Hard-coded release `min_chain_work` per network (hex), used when the config sets none.
 /// Pinned together with [`RELEASE_CHECKPOINTS`] from an honest node's
@@ -196,7 +204,10 @@ pub const RELEASE_CHECKPOINTS: &[(&str, u64, &str)] = &[];
 /// IBD (presync, no reorg guard) until it has seen that much work and then **anchored**
 /// (reorg guard on). Empty until the beta mainnet / regenesis'd testnet has history
 /// (docs/BETA-MAINNET-CHECKLIST.md "Anchors").
-pub const RELEASE_MIN_CHAIN_WORK: &[(&str, &str)] = &[];
+pub const RELEASE_MIN_CHAIN_WORK: &[(&str, &str)] = &[(
+    "mainnet",
+    "0000000000000000000000000000000000000000000000000000c8660dd07bc5",
+)];
 
 /// The release `min_chain_work` for `network`, if pinned.
 pub fn release_min_chain_work(network: &str) -> Option<&'static str> {
@@ -993,5 +1004,21 @@ mod tests {
             crate::NodeConfig::default().rpc_view_gas_per_sec,
             20_000_000
         );
+    }
+
+    #[test]
+    fn mainnet_release_anchors_are_pinned() {
+        let ckpt = release_checkpoint("mainnet").expect("mainnet checkpoint");
+        assert_eq!(ckpt.0, 22_338);
+        assert_eq!(
+            ckpt.1,
+            "2798715188a67c3c93c90632221ab14d276d83492eb32e63808f39ba31cdbefc"
+        );
+        assert_eq!(
+            release_min_chain_work("mainnet"),
+            Some("0000000000000000000000000000000000000000000000000000c8660dd07bc5")
+        );
+        assert!(release_checkpoint("testnet").is_none());
+        assert!(release_min_chain_work("regtest").is_none());
     }
 }

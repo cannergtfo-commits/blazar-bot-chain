@@ -84,16 +84,54 @@ impl Table {
             .is_some_and(|s| s.contains(a))
     }
 
-    fn insert(&mut self, a: SocketAddr, per_group: usize, max: usize) -> bool {
-        if self.len >= max {
+    /// Insert `a`. When the table is full, replace one address from the largest group
+    /// (or a random group) so a first-come flood cannot freeze the table (T3R-M3).
+    fn insert_or_evict(
+        &mut self,
+        a: SocketAddr,
+        per_group: usize,
+        max: usize,
+        rng: Option<&mut Rng>,
+    ) -> bool {
+        if self.contains(&a) {
             return false;
         }
-        let set = self.groups.entry(netgroup(&a.ip())).or_default();
+        let g = netgroup(&a.ip());
+        if self.groups.get(&g).is_some_and(|s| s.len() >= per_group) {
+            return false;
+        }
+        if self.len >= max {
+            let Some(rng) = rng else {
+                return false;
+            };
+            if !self.evict_one(rng) {
+                return false;
+            }
+        }
+        let set = self.groups.entry(g).or_default();
         if set.len() >= per_group || !set.insert(a) {
             return false;
         }
         self.len = self.len.saturating_add(1);
         true
+    }
+
+    fn evict_one(&mut self, rng: &mut Rng) -> bool {
+        let Some((g, _)) = self
+            .groups
+            .iter()
+            .max_by_key(|(_, s)| s.len())
+            .map(|(g, s)| (*g, s.len()))
+        else {
+            return false;
+        };
+        let Some(set) = self.groups.get(&g) else {
+            return false;
+        };
+        let Some(victim) = set.iter().nth(rng.below(set.len())).copied() else {
+            return false;
+        };
+        self.remove(&victim)
     }
 
     fn remove(&mut self, a: &SocketAddr) -> bool {
@@ -166,10 +204,12 @@ impl AddrMan {
             if a.0.port() == 0 || a.0.ip().is_unspecified() || self.tried.contains(&a.0) {
                 continue;
             }
-            if self
-                .new
-                .insert(a.0, self.limits.per_group, self.limits.max_new)
-            {
+            if self.new.insert_or_evict(
+                a.0,
+                self.limits.per_group,
+                self.limits.max_new,
+                Some(&mut self.rng),
+            ) {
                 self.per_source.insert(sg, used.saturating_add(1));
                 added = added.saturating_add(1);
             }
@@ -180,17 +220,24 @@ impl AddrMan {
     /// Add a configured seed / bootstrap address directly to `new` (no source budget).
     pub fn add_seed(&mut self, a: SocketAddr) -> bool {
         !self.tried.contains(&a)
-            && self
-                .new
-                .insert(a, self.limits.per_group, self.limits.max_new)
+            && self.new.insert_or_evict(
+                a,
+                self.limits.per_group,
+                self.limits.max_new,
+                Some(&mut self.rng),
+            )
     }
 
     /// We completed a handshake with `a`: move it to `tried`.
     pub fn mark_good(&mut self, a: &SocketAddr) {
         self.new.remove(a);
         if !self.tried.contains(a) {
-            self.tried
-                .insert(*a, self.limits.per_group, self.limits.max_tried);
+            self.tried.insert_or_evict(
+                *a,
+                self.limits.per_group,
+                self.limits.max_tried,
+                Some(&mut self.rng),
+            );
         }
     }
 

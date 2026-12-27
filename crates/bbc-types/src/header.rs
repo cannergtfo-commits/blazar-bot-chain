@@ -33,7 +33,7 @@ pub struct BlockHeader {
     pub receipts_root: Hash32,
     /// PoW target: valid iff `pow_value <= target`. Full 256-bit, big-endian encoded.
     pub target: U256,
-    /// Base fee per gas (burned).
+    /// Base fee per gas (split 50/50 miner pool / vault; nothing is burned).
     pub base_fee: u128,
     /// Gas used by all transactions.
     pub gas_used: u64,

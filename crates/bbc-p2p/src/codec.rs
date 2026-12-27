@@ -17,6 +17,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Hard cap for any single message (a full block plus framing).
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Cap before the ML-DSA identity proof (Hello / IdentityProof are well under this).
+pub const MAX_PREAUTH_BYTES: usize = 64 * 1024;
 /// Max headers per `Headers` message.
 pub const MAX_HEADERS_PER_MSG: usize = 2_000;
 /// Max inventory items per announcement or request.

@@ -75,6 +75,8 @@ pub struct PackState {
     pub blocks: BTreeMap<Hash32, Loc>,
     /// Live events payloads.
     pub events: BTreeMap<Hash32, Loc>,
+    /// Ids forgotten by prune. Scan must not revive them (B3-7).
+    pub pruned: BTreeSet<Hash32>,
 }
 
 impl PackState {
@@ -198,7 +200,7 @@ fn encode_index(st: &PackState) -> Vec<u8> {
     let n = st.blocks.len().saturating_add(st.events.len());
     let mut body = Vec::new();
     body.extend_from_slice(INDEX_MAGIC);
-    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&2u32.to_le_bytes());
     body.extend_from_slice(&st.next_pack.to_le_bytes());
     body.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
     let mut write_map = |kind: u8, map: &BTreeMap<Hash32, Loc>| {
@@ -212,6 +214,14 @@ fn encode_index(st: &PackState) -> Vec<u8> {
     };
     write_map(KIND_BLOCK, &st.blocks);
     write_map(KIND_EVENTS, &st.events);
+    body.extend_from_slice(
+        &u32::try_from(st.pruned.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for id in &st.pruned {
+        body.extend_from_slice(id.as_bytes());
+    }
     let check = tagged_hash(INDEX_TAG, &[&body]);
     body.extend_from_slice(check.as_bytes().get(..8).unwrap_or(&[]));
     body
@@ -230,7 +240,7 @@ fn decode_index(bytes: &[u8]) -> Option<PackState> {
         return None;
     }
     let ver = u32::from_le_bytes(body.get(8..12)?.try_into().ok()?);
-    if ver != 1 {
+    if ver != 1 && ver != 2 {
         return None;
     }
     let next_pack = u32::from_le_bytes(body.get(12..16)?.try_into().ok()?);
@@ -262,6 +272,23 @@ fn decode_index(bytes: &[u8]) -> Option<PackState> {
             _ => return None,
         }
         off = off.saturating_add(49);
+    }
+    if ver == 2 {
+        let np = usize::try_from(u32::from_le_bytes(
+            body.get(off..off.saturating_add(4))?.try_into().ok()?,
+        ))
+        .ok()?;
+        off = off.saturating_add(4);
+        if np > MAX_INDEX_RECORDS {
+            return None;
+        }
+        for _ in 0..np {
+            let rec = body.get(off..off.saturating_add(32))?;
+            let mut id_bytes = [0u8; 32];
+            id_bytes.copy_from_slice(rec);
+            st.pruned.insert(Hash32(id_bytes));
+            off = off.saturating_add(32);
+        }
     }
     if off != body.len() {
         return None;
@@ -326,6 +353,10 @@ fn scan_pack(root: &Path, n: u32, st: &mut PackState) -> Result<u64, StoreError>
             offset: off,
             len,
         };
+        if st.pruned.contains(&id) {
+            off = off.saturating_add(rec_len);
+            continue;
+        }
         match kind {
             KIND_BLOCK => {
                 st.blocks.entry(id).or_insert(loc);
@@ -432,7 +463,7 @@ pub fn pack_one(
     block: &[u8],
     events: Option<&[u8]>,
 ) -> Result<(), StoreError> {
-    let mut dirty = false;
+    let mut dirty = st.pruned.remove(id);
     if !st.blocks.contains_key(id) {
         let loc = append_record(root, st, KIND_BLOCK, id, block)?;
         st.blocks.insert(*id, loc);
@@ -455,7 +486,8 @@ pub fn pack_one(
 pub fn forget(root: &Path, st: &mut PackState, id: &Hash32) -> Result<(), StoreError> {
     let a = st.blocks.remove(id).is_some();
     let b = st.events.remove(id).is_some();
-    if a || b {
+    let c = st.pruned.insert(*id);
+    if a || b || c {
         persist_index(root, st)?;
     }
     Ok(())

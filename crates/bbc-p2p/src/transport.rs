@@ -155,8 +155,22 @@ pub fn client_config_with(
 /// A dual-role (listen + dial) endpoint with the PQ-only provider. Must be called inside
 /// a tokio runtime.
 pub fn endpoint(bind: SocketAddr, idle: Duration) -> Result<quinn::Endpoint, TransportError> {
-    let mut ep = quinn::Endpoint::server(server_config_with(pq_provider(), idle)?, bind)
+    let socket = std::net::UdpSocket::bind(bind).map_err(|e| TransportError::Io(e.to_string()))?;
+    socket
+        .set_nonblocking(true)
         .map_err(|e| TransportError::Io(e.to_string()))?;
+    // Busy seeds saw kernel UDP receive-buffer drops at the default size (2026-12-27).
+    let sock = socket2::SockRef::from(&socket);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    let runtime = quinn::default_runtime().ok_or(TransportError::Io("no async runtime".into()))?;
+    let mut ep = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config_with(pq_provider(), idle)?),
+        socket,
+        runtime,
+    )
+    .map_err(|e| TransportError::Io(e.to_string()))?;
     ep.set_default_client_config(client_config_with(pq_provider(), idle)?);
     Ok(ep)
 }
@@ -230,6 +244,8 @@ pub struct FramedRecv {
     started_at: Option<tokio::time::Instant>,
     /// When the most recent byte(s) of the current incomplete frame arrived.
     last_byte_at: Option<tokio::time::Instant>,
+    /// Payload cap for the next frame (pre-auth uses [`crate::codec::MAX_PREAUTH_BYTES`]).
+    max_frame: usize,
 }
 
 /// A frame buffer larger than this is released after the frame is decoded, so an idle
@@ -256,7 +272,13 @@ impl FramedRecv {
             limits: None,
             started_at: None,
             last_byte_at: None,
+            max_frame: MAX_MESSAGE_BYTES,
         }
+    }
+
+    /// Cap the next frames (handshake uses a small pre-auth cap).
+    pub fn set_max_frame(&mut self, max_frame: usize) {
+        self.max_frame = max_frame.max(1);
     }
 
     /// Enforce per-frame stall deadlines (FS-1).
@@ -325,6 +347,9 @@ impl FramedRecv {
                     .and_then(|p| p.try_into().ok())
                     .ok_or(RecvError::Decode)?;
                 let n = frame_len(prefix).map_err(|_| RecvError::Oversize)?;
+                if n > self.max_frame {
+                    return Err(RecvError::Oversize);
+                }
                 self.buf.reserve_exact(n);
                 self.want = Some(n);
             }
@@ -439,6 +464,7 @@ pub async fn handshake(
                 (FramedSend(s), FramedRecv::new(r))
             }
         };
+        recv.set_max_frame(crate::codec::MAX_PREAUTH_BYTES);
         let remote = match role {
             Role::Dialer => {
                 if !send.send(&Message::Hello(local.clone())).await {
@@ -476,6 +502,7 @@ pub async fn handshake(
         if remote.0 == identity.id() {
             return Err(HandshakeError::SelfConnection);
         }
+        recv.set_max_frame(MAX_MESSAGE_BYTES);
         Ok(Established {
             node_id: remote.0,
             hello: remote.1,

@@ -212,6 +212,14 @@ impl Mempool {
         self.by_txid.get(txid).copied()
     }
 
+    /// Wtxid of `sender`'s highest pending nonce, if any.
+    fn highest_nonce_wtxid(&self, sender: &Address) -> Option<Hash32> {
+        self.by_sender
+            .range((*sender, 0)..=(*sender, u64::MAX))
+            .next_back()
+            .map(|(_, w)| *w)
+    }
+
     /// Pending txs of `sender`, in nonce order (at most `max_per_sender`).
     pub fn sender_txs(&self, sender: &Address) -> Vec<&SignedTx> {
         self.by_sender
@@ -335,9 +343,16 @@ impl Mempool {
                     return Err(PoolError::PoolFull);
                 }
                 let v = self.by_wtxid.get(vw).ok_or(PoolError::PoolFull)?;
+                // Evict a sender's highest nonce first so a cheap parent cannot strand
+                // its descendants (T3R-M2).
+                let victim = self.highest_nonce_wtxid(&v.tx.body.sender).unwrap_or(*vw);
+                if evicted.contains(&victim) {
+                    continue;
+                }
+                let v = self.by_wtxid.get(&victim).ok_or(PoolError::PoolFull)?;
                 count = count.saturating_sub(1);
                 used = used.saturating_sub(v.cost());
-                evicted.push(*vw);
+                evicted.push(victim);
                 if fits(count, used) {
                     break;
                 }

@@ -507,22 +507,32 @@ fn trim_newline(s: &mut String) {
     }
 }
 
+/// One password line from `input`, without the terminal check (tests and `--password-stdin`).
+fn read_password_line(input: &mut dyn BufRead) -> Result<Zeroizing<String>, String> {
+    let mut line = Zeroizing::new(String::new());
+    input
+        .read_line(&mut line)
+        .map_err(|e| format!("could not read the password: {e}"))?;
+    trim_newline(&mut line);
+    if line.is_empty() {
+        return Err("no password given".into());
+    }
+    Ok(line)
+}
+
 /// Read the password: one line from a pipe (`--password-stdin`), or typed with no echo.
 pub fn read_password(
     from_stdin: bool,
     input: &mut dyn BufRead,
 ) -> Result<Zeroizing<String>, String> {
-    let mut line = Zeroizing::new(String::new());
     if from_stdin {
         if std::io::stdin().is_terminal() {
             return Err("--password-stdin needs the password piped in, not typed".into());
         }
-        input
-            .read_line(&mut line)
-            .map_err(|e| format!("could not read the password: {e}"))?;
-    } else {
-        prompt_hidden(&mut line, input)?;
+        return read_password_line(input);
     }
+    let mut line = Zeroizing::new(String::new());
+    prompt_hidden(&mut line, input)?;
     trim_newline(&mut line);
     if line.is_empty() {
         return Err("no password given".into());
@@ -1080,18 +1090,20 @@ mod tests {
 
     #[test]
     fn password_from_a_pipe_is_one_line_and_never_empty() {
-        // (a test process's stdin is not a terminal)
+        // Drive the pipe reader directly: a test process stdin may be a TTY here.
         let mut i = Cursor::new(b"correct horse battery\r\nyes\n".to_vec());
-        let p = read_password(true, &mut i).unwrap();
+        let p = read_password_line(&mut i).unwrap();
         assert_eq!(p.as_str(), "correct horse battery");
         let mut rest = String::new();
         i.read_line(&mut rest).unwrap();
         assert_eq!(rest, "yes\n", "the confirmation line stays unread");
         let mut e = Cursor::new(b"\n".to_vec());
-        assert!(read_password(true, &mut e).is_err());
+        assert!(read_password_line(&mut e).is_err());
         // without --password-stdin a non-terminal stdin is refused, not read
-        let mut i = Cursor::new(b"correct horse battery\n".to_vec());
-        assert!(read_password(false, &mut i).is_err());
+        if !std::io::stdin().is_terminal() {
+            let mut i = Cursor::new(b"correct horse battery\n".to_vec());
+            assert!(read_password(false, &mut i).is_err());
+        }
     }
 
     #[test]

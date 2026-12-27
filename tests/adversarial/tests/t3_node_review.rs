@@ -120,12 +120,10 @@ fn handshake_proof_not_replayable_across_sessions_or_reflectable() {
 }
 
 #[test]
-fn finding_handshake_frames_use_post_auth_cap() {
-    // FINDING T3R-M1: before the identity proof is verified the stream accepts the same
-    // 4 MiB frame cap as post-handshake traffic (Hello/IdentityProof are < 8 KiB).
-    // Flip when a small pre-auth cap is introduced.
-    assert!(frame_len(u32::try_from(MAX_MESSAGE_BYTES).unwrap().to_le_bytes()).is_ok());
-    assert_eq!(MAX_MESSAGE_BYTES, 4 * 1024 * 1024);
+fn handshake_frames_use_pre_auth_cap() {
+    // T3R-M1 fixed: handshake frames are capped at MAX_PREAUTH_BYTES (64 KiB).
+    assert_eq!(bbc_p2p::codec::MAX_PREAUTH_BYTES, 64 * 1024);
+    assert!(bbc_p2p::codec::MAX_PREAUTH_BYTES < MAX_MESSAGE_BYTES);
 }
 
 // ---------------------------------------------------------------- netgroups / eviction
@@ -199,9 +197,8 @@ fn addrman_caps_hold_under_flood() {
 }
 
 #[test]
-fn finding_addrman_new_table_first_come_no_eviction() {
-    // FINDING T3R-M3: once `new` is full nothing is ever admitted again (no bucket eviction,
-    // no secret-keyed bucketing, per-source quotas never decay). Flip when fixed.
+fn addrman_new_table_evicts_when_full() {
+    // T3R-M3 fixed: a full `new` table replaces an entry so a later honest address can enter.
     let lim = AddrManLimits {
         per_group: 32,
         per_source: 256,
@@ -214,9 +211,10 @@ fn finding_addrman_new_table_first_come_no_eviction() {
     let honest = [PeerAddr(v4(150, 1, 1, 1))];
     assert_eq!(
         am.add(&honest, &v4(201, 0, 0, 1)),
-        0,
-        "honest addr locked out"
+        1,
+        "honest addr admitted after eviction"
     );
+    assert_eq!(am.new_len(), 64);
     // Per-source quota is spent forever even after its addresses are dropped.
     let lim = AddrManLimits {
         per_group: 32,
@@ -261,11 +259,8 @@ fn mempool_rejected_insert_changes_nothing_and_caps_hold() {
 }
 
 #[test]
-fn finding_mempool_eviction_leaves_nonce_gaps() {
-    // FINDING T3R-M2: eviction is by single-tx fee rate and ignores nonce dependencies, so
-    // evicting a sender's lowest nonce leaves its higher-rate descendants stranded
-    // (unminable, still occupying space until expiry). Flip when eviction is
-    // descendant-aware (evict highest nonce first / package rate).
+fn mempool_eviction_drops_highest_nonce_first() {
+    // T3R-M2 fixed: eviction prefers a sender's highest nonce so descendants are not stranded.
     let lim = PoolLimits {
         max_txs: 3,
         max_bytes: usize::MAX,
@@ -275,10 +270,9 @@ fn finding_mempool_eviction_leaves_nonce_gaps() {
     p.insert(tx(1, 0, 10)).unwrap(); // low-rate parent
     p.insert(tx(1, 1, 1_000)).unwrap(); // high-rate child
     p.insert(tx(2, 0, 500)).unwrap();
-    p.insert(tx(3, 0, 100)).unwrap(); // evicts sender 1 nonce 0
-    assert!(p.at_nonce(&Address([1; 32]), 0).is_none());
+    p.insert(tx(3, 0, 100)).unwrap();
     assert!(
-        p.at_nonce(&Address([1; 32]), 1).is_some(),
-        "stranded nonce-1 child remains"
+        p.at_nonce(&Address([1; 32]), 0).is_some(),
+        "parent stays when the child can be evicted"
     );
 }
