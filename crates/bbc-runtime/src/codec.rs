@@ -59,6 +59,10 @@ impl<'a> Rd<'a> {
     pub(crate) fn done(&self) -> bool {
         self.at == self.b.len()
     }
+    /// Bytes not yet consumed.
+    pub(crate) fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.at)
+    }
 }
 
 pub(crate) fn put_u64(out: &mut Vec<u8>, v: u64) {
