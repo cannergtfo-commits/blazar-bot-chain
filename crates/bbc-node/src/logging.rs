@@ -512,7 +512,7 @@ pub static EVICT_BUDGET: Budget = Budget::new(2.0, 20.0);
 pub static PEER_BUDGET: Budget = Budget::new(5.0, 50.0);
 
 /// Log the start-up recovery outcome.
-pub fn recovery(r: &crate::chain::Recovery, took: Duration) {
+pub fn recovery(r: &crate::chain::Recovery, took: Duration, in_memory: bool) {
     for (h, why) in &r.rejected_snapshots {
         tracing::warn!(
             target: "bbc_node::snapshot",
@@ -535,7 +535,14 @@ pub fn recovery(r: &crate::chain::Recovery, took: Duration) {
             "state snapshot loaded"
         ),
         None if r.height == 0 && r.replayed == 0 && r.rejected_snapshots.is_empty() => {
-            tracing::info!(target: "bbc_node::snapshot", "no stored chain: starting at genesis");
+            if in_memory {
+                tracing::info!(
+                    target: "bbc_node::snapshot",
+                    "in-memory preflight check (no data_dir): starting at genesis"
+                );
+            } else {
+                tracing::info!(target: "bbc_node::snapshot", "no stored chain: starting at genesis");
+            }
         }
         None => tracing::info!(
             target: "bbc_node::snapshot",
