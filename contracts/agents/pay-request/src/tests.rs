@@ -38,7 +38,15 @@ fn setup() -> (Chain, MlDsa65Keypair) {
     (c, k)
 }
 
-fn voucher(payee: Addr, amount: u128, nonce: u64, expiry: u64, chain_id: u32) -> Voucher {
+fn voucher(
+    c: &Chain,
+    k: &MlDsa65Keypair,
+    payee: Addr,
+    amount: u128,
+    nonce: u64,
+    expiry: u64,
+    chain_id: u32,
+) -> Voucher {
     Voucher {
         chain_id,
         genesis: GEN,
@@ -49,29 +57,26 @@ fn voucher(payee: Addr, amount: u128, nonce: u64, expiry: u64, chain_id: u32) ->
         nonce,
         expiry,
         resource: RES,
+        key_fingerprint: key_fingerprint(c, SCHEME_MLDSA65, &k.public_key()).unwrap(),
     }
 }
 
-fn sign_voucher(k: &MlDsa65Keypair, payee: Addr, amount: u128, nonce: u64, expiry: u64) -> Vec<u8> {
-    let msg = voucher_msg(&voucher(payee, amount, nonce, expiry, CHAIN_ID)).unwrap();
-    k.sign_deterministic(&msg, VOUCHER_CTX).unwrap()
-}
-
-fn redeem_args(
+fn sign_voucher(
+    c: &Chain,
     k: &MlDsa65Keypair,
     payee: Addr,
     amount: u128,
     nonce: u64,
     expiry: u64,
-    sig: &[u8],
-) -> Vec<u8> {
+) -> (Vec<u8>, Vec<u8>) {
+    let msg = voucher_msg(&voucher(c, k, payee, amount, nonce, expiry, CHAIN_ID)).unwrap();
+    let sig = k.sign_deterministic(&msg, VOUCHER_CTX).unwrap();
+    (msg.to_vec(), sig)
+}
+
+fn redeem_args(msg: &[u8], k: &MlDsa65Keypair, sig: &[u8]) -> Vec<u8> {
     let mut v = Vec::new();
-    v.extend(PAYER);
-    v.extend(payee);
-    v.extend(amount.to_le_bytes());
-    v.extend(nonce.to_le_bytes());
-    v.extend(expiry.to_le_bytes());
-    v.extend(RES);
+    v.extend(msg);
     v.extend(k.public_key());
     v.extend(sig);
     v
@@ -80,8 +85,8 @@ fn redeem_args(
 #[test]
 fn deposit_redeem_withdraw() {
     let (mut c, k) = setup();
-    let sig = sign_voucher(&k, PAYEE, 40, 0, 200);
-    c.run(PAYEE, 0, &redeem_args(&k, PAYEE, 40, 0, 200, &sig), redeem)
+    let (msg, sig) = sign_voucher(&c, &k, PAYEE, 40, 0, 200);
+    c.run(PAYEE, 0, &redeem_args(&msg, &k, &sig), settle)
         .unwrap();
     assert_eq!(c.bal(&PAYEE), 1_040);
     let cred = u128::from_le_bytes(
@@ -98,29 +103,29 @@ fn deposit_redeem_withdraw() {
 #[test]
 fn t_pr_1_replay_refused() {
     let (mut c, k) = setup();
-    let sig = sign_voucher(&k, PAYEE, 10, 0, 200);
-    let args = redeem_args(&k, PAYEE, 10, 0, 200, &sig);
-    c.run(PAYEE, 0, &args, redeem).unwrap();
-    assert_eq!(c.run(PAYEE, 0, &args, redeem), Err(Error::InvalidArgument));
+    let (msg, sig) = sign_voucher(&c, &k, PAYEE, 10, 0, 200);
+    let args = redeem_args(&msg, &k, &sig);
+    c.run(PAYEE, 0, &args, settle).unwrap();
+    assert_eq!(c.run(PAYEE, 0, &args, settle), Err(Error::InvalidArgument));
 }
 
 #[test]
 fn t_pr_2_wrong_chain_id_does_not_verify() {
     let (mut c, k) = setup();
-    let msg = voucher_msg(&voucher(PAYEE, 10, 0, 200, CHAIN_ID + 1)).unwrap();
+    let msg = voucher_msg(&voucher(&c, &k, PAYEE, 10, 0, 200, CHAIN_ID + 1)).unwrap();
     let sig = k.sign_deterministic(&msg, VOUCHER_CTX).unwrap();
     assert_eq!(
-        c.run(PAYEE, 0, &redeem_args(&k, PAYEE, 10, 0, 200, &sig), redeem),
-        Err(Error::Unauthorized)
+        c.run(PAYEE, 0, &redeem_args(&msg, &k, &sig), settle),
+        Err(Error::InvalidArgument)
     );
 }
 
 #[test]
 fn t_pr_3_third_party_cannot_redeem() {
     let (mut c, k) = setup();
-    let sig = sign_voucher(&k, PAYEE, 10, 0, 200);
+    let (msg, sig) = sign_voucher(&c, &k, PAYEE, 10, 0, 200);
     assert_eq!(
-        c.run(EVE, 0, &redeem_args(&k, PAYEE, 10, 0, 200, &sig), redeem),
+        c.run(EVE, 0, &redeem_args(&msg, &k, &sig), settle),
         Err(Error::Unauthorized)
     );
 }
@@ -129,20 +134,15 @@ fn t_pr_3_third_party_cannot_redeem() {
 fn t_pr_4_wrong_key_or_bad_sig() {
     let (mut c, k) = setup();
     let other = MlDsa65Keypair::from_seed(&[8; 32]);
-    let sig = sign_voucher(&other, PAYEE, 10, 0, 200);
+    let (msg, sig) = sign_voucher(&c, &other, PAYEE, 10, 0, 200);
     assert_eq!(
-        c.run(
-            PAYEE,
-            0,
-            &redeem_args(&other, PAYEE, 10, 0, 200, &sig),
-            redeem
-        ),
+        c.run(PAYEE, 0, &redeem_args(&msg, &other, &sig), settle),
         Err(Error::Unauthorized)
     );
-    let mut bad = sign_voucher(&k, PAYEE, 10, 0, 200);
+    let (msg, mut bad) = sign_voucher(&c, &k, PAYEE, 10, 0, 200);
     bad[0] ^= 1;
     assert_eq!(
-        c.run(PAYEE, 0, &redeem_args(&k, PAYEE, 10, 0, 200, &bad), redeem),
+        c.run(PAYEE, 0, &redeem_args(&msg, &k, &bad), settle),
         Err(Error::Unauthorized)
     );
 }
@@ -150,9 +150,9 @@ fn t_pr_4_wrong_key_or_bad_sig() {
 #[test]
 fn t_pr_5_overdraft() {
     let (mut c, k) = setup();
-    let sig = sign_voucher(&k, PAYEE, 501, 0, 200);
+    let (msg, sig) = sign_voucher(&c, &k, PAYEE, 501, 0, 200);
     assert_eq!(
-        c.run(PAYEE, 0, &redeem_args(&k, PAYEE, 501, 0, 200, &sig), redeem),
+        c.run(PAYEE, 0, &redeem_args(&msg, &k, &sig), settle),
         Err(Error::Insufficient)
     );
 }
@@ -170,10 +170,10 @@ fn t_pr_6_cannot_withdraw_others_credit() {
 #[test]
 fn t_pr_7_expired_voucher() {
     let (mut c, k) = setup();
-    let sig = sign_voucher(&k, PAYEE, 10, 0, 100);
+    let (msg, sig) = sign_voucher(&c, &k, PAYEE, 10, 0, 100);
     c.m.height = 100;
     assert_eq!(
-        c.run(PAYEE, 0, &redeem_args(&k, PAYEE, 10, 0, 100, &sig), redeem),
+        c.run(PAYEE, 0, &redeem_args(&msg, &k, &sig), settle),
         Err(Error::InvalidState)
     );
 }
@@ -184,9 +184,22 @@ fn t_pr_8_rebind_invalidates_old_key() {
     let newk = MlDsa65Keypair::from_seed(&[3; 32]);
     c.run(PAYER, 0, newk.public_key().as_slice(), bind_key)
         .unwrap();
-    let sig = sign_voucher(&k, PAYEE, 10, 0, 200);
+    let (msg, sig) = sign_voucher(&c, &k, PAYEE, 10, 0, 200);
     assert_eq!(
-        c.run(PAYEE, 0, &redeem_args(&k, PAYEE, 10, 0, 200, &sig), redeem),
+        c.run(PAYEE, 0, &redeem_args(&msg, &k, &sig), settle),
+        Err(Error::Unauthorized)
+    );
+}
+
+#[test]
+fn t_pr_9_fingerprint_must_match_presented_key() {
+    let (mut c, k) = setup();
+    let mut v = voucher(&c, &k, PAYEE, 10, 0, 200, CHAIN_ID);
+    v.key_fingerprint = [0xEE; 32];
+    let msg = voucher_msg(&v).unwrap();
+    let sig = k.sign_deterministic(&msg, VOUCHER_CTX).unwrap();
+    assert_eq!(
+        c.run(PAYEE, 0, &redeem_args(&msg, &k, &sig), settle),
         Err(Error::Unauthorized)
     );
 }
@@ -213,8 +226,8 @@ mod prop {
             let mut paid = 0u128;
             for amt in redeems {
                 let amount = u128::from(amt);
-                let sig = sign_voucher(&k, PAYEE, amount, nonce, 10_000);
-                if c.run(PAYEE, 0, &redeem_args(&k, PAYEE, amount, nonce, 10_000, &sig), redeem).is_ok() {
+                let (msg, sig) = sign_voucher(&c, &k, PAYEE, amount, nonce, 10_000);
+                if c.run(PAYEE, 0, &redeem_args(&msg, &k, &sig), settle).is_ok() {
                     paid += amount;
                     nonce += 1;
                 }

@@ -9,19 +9,23 @@
 //! must be key-holding accounts, never contracts). See the crate docs Limits and
 //! `docs/AGENT-CONTRACTS.md` for the channel recipe.
 //!
-//! Voucher message (exact bytes, signed with FIPS 204 context [`VOUCHER_CTX`]):
-//! `BBC/v1/pay-voucher ‖ chain_id u32 ‖ genesis[32] ‖ contract[32] ‖ payer[32] ‖
-//!  payee[32] ‖ amount u128 ‖ nonce u64 ‖ expiry_height u64 ‖ resource[32]`.
-//! `nonce` must equal the payer's current voucher nonce; redeem increments it.
+//! Voucher v1 is exactly [`VOUCHER_V1_LEN`] = 230 bytes, signed with FIPS 204
+//! context [`VOUCHER_CTX`]:
+//! `version u8 ‖ scheme u8 ‖ chain_id u32 ‖ genesis[32] ‖ contract[32] ‖
+//!  payer[32] ‖ payee[32] ‖ amount u128 ‖ nonce u64 ‖ expiry u64 ‖
+//!  resource[32] ‖ key_fingerprint[32]`.
+//! `key_fingerprint = H("BBC/v1/contract-hash", scheme ‖ pk)` of the key that
+//! signed. After `bind_key` rotates the payer key, vouchers carrying the old
+//! fingerprint are rejected. `nonce` must equal the payer's current voucher
+//! nonce; settle increments it.
 //!
 //! Entry points:
 //! * `init(chain_id u32 genesis[32])` once.
 //! * `deposit()` payable: credit `value` to caller.
 //! * `bind_key(pk[1952])`: caller binds / rotates the voucher key.
 //! * `withdraw(amount u128)`: pull unused credit.
-//! * `redeem(payer[32] payee[32] amount u128 nonce u64 expiry u64 resource[32]
-//!   pk[1952] sig[3309])`: payee only; verifies sig against the bound key.
-//! * `credit_of(who) -> u128`, `nonce_of(who) -> u64`.
+//! * `settle(voucher[230] pk[1952] sig[3309])`: payee only. `redeem` is an alias.
+//! * `credit_of(who) -> u128`, `nonce_of(who) -> u64`, `fingerprint_of(who) -> [32]`.
 //!
 //! Threats:
 //! * T-PR-1 replay of a voucher: nonce must match and then increments.
@@ -31,7 +35,8 @@
 //! * T-PR-5 overdraft: redeem fails if credit < amount.
 //! * T-PR-6 withdraw of someone else's credit: withdraw uses caller.
 //! * T-PR-7 expired voucher: `height >= expiry` refused.
-//! * T-PR-8 key rotation without rebind: old key no longer matches bound pk.
+//! * T-PR-8 key rotation: old fingerprint / old key vouchers are rejected.
+//! * T-PR-9 voucher fingerprint does not match the presented pk.
 //!
 //! Limits: ML-DSA-65 only (scheme 1); pk 1952 bytes; sig 3309 bytes; amount > 0;
 //! expiry > current height and at most `MAX_VOUCHER_LIFE` blocks ahead. Deposit
@@ -56,8 +61,10 @@ pub const REDEEMED: Topic = topic("Redeemed");
 
 /// FIPS 204 context for voucher signatures.
 pub const VOUCHER_CTX: &[u8] = b"BBC/v1/pay-voucher";
-/// Domain prefix inside the signed message.
-pub const VOUCHER_TAG: &[u8] = b"BBC/v1/pay-voucher";
+/// Voucher v1 version byte.
+pub const VOUCHER_VERSION: u8 = 1;
+/// Canonical voucher v1 length.
+pub const VOUCHER_V1_LEN: usize = 230;
 /// ML-DSA-65 public key length.
 pub const PK_LEN: usize = 1952;
 /// ML-DSA-65 signature length.
@@ -78,6 +85,19 @@ fn nonce_key(a: &Addr) -> Result<[u8; 33]> {
 }
 fn pk_key(a: &Addr) -> Result<[u8; 33]> {
     c::skey(b'K', &[a])
+}
+fn fp_key(a: &Addr) -> Result<[u8; 33]> {
+    c::skey(b'F', &[a])
+}
+
+/// Key fingerprint bound into voucher v1.
+pub fn key_fingerprint(h: &impl Host, scheme: u8, pk: &[u8]) -> Result<[u8; 32]> {
+    let mut buf = [0u8; 1 + PK_LEN];
+    buf[0] = scheme;
+    buf.get_mut(1..)
+        .ok_or(Error::Decode)?
+        .copy_from_slice(pk.get(..PK_LEN).ok_or(Error::Decode)?);
+    Ok(h.hash(&buf))
 }
 
 fn chain_id(h: &impl Host) -> Result<u32> {
@@ -110,13 +130,16 @@ pub struct Voucher {
     pub expiry: u64,
     /// Hash of the HTTP resource / request.
     pub resource: [u8; 32],
+    /// Fingerprint of the signing key.
+    pub key_fingerprint: [u8; 32],
 }
 
-/// Canonical voucher message.
-pub fn voucher_msg(v: &Voucher) -> Result<[u8; 214]> {
-    let mut out = [0u8; 214];
+/// Canonical voucher v1 (also the signed message).
+pub fn voucher_msg(v: &Voucher) -> Result<[u8; VOUCHER_V1_LEN]> {
+    let mut out = [0u8; VOUCHER_V1_LEN];
     let mut w = Writer::new(&mut out);
-    w.put(VOUCHER_TAG)?;
+    w.u8(VOUCHER_VERSION)?;
+    w.u8(SCHEME_MLDSA65)?;
     w.u32(v.chain_id)?;
     w.put(&v.genesis)?;
     w.put(&v.contract)?;
@@ -126,7 +149,32 @@ pub fn voucher_msg(v: &Voucher) -> Result<[u8; 214]> {
     w.u64(v.nonce)?;
     w.u64(v.expiry)?;
     w.put(&v.resource)?;
+    w.put(&v.key_fingerprint)?;
     Ok(out)
+}
+
+/// Strict decode of voucher v1.
+pub fn decode_voucher(b: &[u8]) -> Result<Voucher> {
+    let mut r = bbc_contract_sdk::codec::Reader::new(b);
+    let version = r.u8()?;
+    let scheme = r.u8()?;
+    if version != VOUCHER_VERSION || scheme != SCHEME_MLDSA65 {
+        return Err(Error::InvalidArgument);
+    }
+    let v = Voucher {
+        chain_id: r.u32()?,
+        genesis: r.addr()?,
+        contract: r.addr()?,
+        payer: r.addr()?,
+        payee: r.addr()?,
+        amount: r.u128()?,
+        nonce: r.u64()?,
+        expiry: r.u64()?,
+        resource: r.addr()?,
+        key_fingerprint: r.addr()?,
+    };
+    r.finish()?;
+    Ok(v)
 }
 
 /// `init(chain_id, genesis)`.
@@ -179,8 +227,10 @@ pub fn bind_key(h: &mut impl Host) -> Result<()> {
         return Err(Error::InvalidArgument);
     }
     let who = h.caller();
+    let fp = key_fingerprint(h, SCHEME_MLDSA65, pk)?;
     h.storage_write(&pk_key(&who)?, pk);
-    c::emit_parts::<32>(h, &KEY_BOUND, &[&who])
+    h.storage_write(&fp_key(&who)?, &fp);
+    c::emit_parts::<64>(h, &KEY_BOUND, &[&who, &fp])
 }
 
 /// `withdraw(amount)`.
@@ -202,74 +252,75 @@ pub fn withdraw(h: &mut impl Host) -> Result<()> {
     h.transfer(&who, amount)
 }
 
-/// `redeem(...)`.
-pub fn redeem(h: &mut impl Host) -> Result<()> {
+/// `settle(voucher v1 ‖ pk ‖ sig)` and `redeem` alias.
+pub fn settle(h: &mut impl Host) -> Result<()> {
     c::no_value(h)?;
-    const N: usize = 32 + 32 + 16 + 8 + 8 + 32 + PK_LEN + SIG_LEN;
+    const N: usize = VOUCHER_V1_LEN + PK_LEN + SIG_LEN;
     let (buf, n) = c::args::<N>(h)?;
     let mut r = c::reader(&buf, n)?;
-    let payer = r.addr()?;
-    let payee = r.addr()?;
-    let amount = r.u128()?;
-    let nonce = r.u64()?;
-    let expiry = r.u64()?;
-    let resource = r.addr()?;
+    let raw = r.take(VOUCHER_V1_LEN)?;
+    let v = decode_voucher(raw)?;
     let pk = r.take(PK_LEN)?;
     let sig = r.take(SIG_LEN)?;
     r.finish()?;
-    if amount == 0 {
+    if v.amount == 0 {
         return Err(Error::InvalidArgument);
     }
-    if h.caller() != payee {
+    if h.caller() != v.payee {
         return Err(Error::Unauthorized);
     }
-    c::check_party(h, &payee)?;
-    if h.block_height() >= expiry {
+    c::check_party(h, &v.payee)?;
+    if v.contract != h.self_address() || v.chain_id != chain_id(h)? || v.genesis != genesis(h)? {
+        return Err(Error::InvalidArgument);
+    }
+    if h.block_height() >= v.expiry {
         return Err(Error::InvalidState);
     }
-    let bound = get_array::<PK_LEN>(h, &pk_key(&payer)?)?.ok_or(Error::Unauthorized)?;
+    let bound_fp = get_array::<32>(h, &fp_key(&v.payer)?)?.ok_or(Error::Unauthorized)?;
+    if bound_fp != v.key_fingerprint {
+        return Err(Error::Unauthorized);
+    }
+    let presented = key_fingerprint(h, SCHEME_MLDSA65, pk)?;
+    if presented != v.key_fingerprint {
+        return Err(Error::Unauthorized);
+    }
+    let bound = get_array::<PK_LEN>(h, &pk_key(&v.payer)?)?.ok_or(Error::Unauthorized)?;
     if bound.as_slice() != pk {
         return Err(Error::Unauthorized);
     }
-    let expect = get_u64(h, &nonce_key(&payer)?)?;
-    if nonce != expect {
+    let expect = get_u64(h, &nonce_key(&v.payer)?)?;
+    if v.nonce != expect {
         return Err(Error::InvalidArgument);
     }
-    let msg = voucher_msg(&Voucher {
-        chain_id: chain_id(h)?,
-        genesis: genesis(h)?,
-        contract: h.self_address(),
-        payer,
-        payee,
-        amount,
-        nonce,
-        expiry,
-        resource,
-    })?;
-    if !h.verify_sig(SCHEME_MLDSA65, pk, &msg, VOUCHER_CTX, sig) {
+    if !h.verify_sig(SCHEME_MLDSA65, pk, raw, VOUCHER_CTX, sig) {
         return Err(Error::Unauthorized);
     }
-    let ck = credit_key(&payer)?;
+    let ck = credit_key(&v.payer)?;
     let bal = get_u128(h, &ck)?;
-    let next = bal.checked_sub(amount).ok_or(Error::Insufficient)?;
+    let next = bal.checked_sub(v.amount).ok_or(Error::Insufficient)?;
     set_u128(h, &ck, next);
     set_u64(
         h,
-        &nonce_key(&payer)?,
-        nonce.checked_add(1).ok_or(Error::Overflow)?,
+        &nonce_key(&v.payer)?,
+        v.nonce.checked_add(1).ok_or(Error::Overflow)?,
     );
     c::emit_parts::<{ 32 + 32 + 16 + 8 + 32 }>(
         h,
         &REDEEMED,
         &[
-            &payer,
-            &payee,
-            &amount.to_le_bytes(),
-            &nonce.to_le_bytes(),
-            &resource,
+            &v.payer,
+            &v.payee,
+            &v.amount.to_le_bytes(),
+            &v.nonce.to_le_bytes(),
+            &v.resource,
         ],
     )?;
-    h.transfer(&payee, amount)
+    h.transfer(&v.payee, v.amount)
+}
+
+/// Alias of [`settle`] for older callers.
+pub fn redeem(h: &mut impl Host) -> Result<()> {
+    settle(h)
 }
 
 /// `credit_of(who) -> u128`.
@@ -280,6 +331,18 @@ pub fn credit_of(h: &mut impl Host) -> Result<()> {
     let who = r.addr()?;
     r.finish()?;
     h.set_return(&get_u128(h, &credit_key(&who)?)?.to_le_bytes());
+    Ok(())
+}
+
+/// `fingerprint_of(who) -> [32]`.
+pub fn fingerprint_of(h: &mut impl Host) -> Result<()> {
+    c::no_value(h)?;
+    let (buf, n) = c::args::<32>(h)?;
+    let mut r = c::reader(&buf, n)?;
+    let who = r.addr()?;
+    r.finish()?;
+    let fp = get_array::<32>(h, &fp_key(&who)?)?.ok_or(Error::NotFound)?;
+    h.set_return(&fp);
     Ok(())
 }
 
@@ -296,7 +359,15 @@ pub fn nonce_of(h: &mut impl Host) -> Result<()> {
 
 #[cfg(target_arch = "wasm32")]
 bbc_contract_env::export!(
-    init, deposit, bind_key, withdraw, redeem, credit_of, nonce_of
+    init,
+    deposit,
+    bind_key,
+    withdraw,
+    settle,
+    redeem,
+    credit_of,
+    nonce_of,
+    fingerprint_of
 );
 
 #[cfg(test)]

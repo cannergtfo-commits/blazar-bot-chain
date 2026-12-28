@@ -104,12 +104,48 @@ fn t_kp_3_cancel_after_due_refused() {
 }
 
 #[test]
-fn t_kp_4_reverting_target_still_pays_keeper() {
+fn t_kp_4_reverting_target_splits_bounty_and_blocks_reexecute() {
     let mut c = setup();
     c.callees.insert(TARGET, fail_target);
     let id = register_job(&mut c, 100, 200, 50);
     c.run(KEEPER, 0, &id, execute).unwrap();
-    assert_eq!(c.bal(&KEEPER), 1_050);
+    assert_eq!(c.bal(&KEEPER), 1_025);
+    assert_eq!(c.bal(&OWNER), 1_000_000 - 50 + 25);
+    assert_eq!(c.bal(&C), 0);
+    assert_eq!(c.run(KEEPER, 0, &id, execute), Err(Error::InvalidState));
+    assert_eq!(c.run(EVE, 0, &id, execute), Err(Error::InvalidState));
+}
+
+#[test]
+fn t_kp_9_only_owner_reschedules_failed_job() {
+    let mut c = setup();
+    c.callees.insert(TARGET, fail_target);
+    let id = register_job(&mut c, 100, 200, 40);
+    c.run(KEEPER, 0, &id, execute).unwrap();
+    let mut args = id.to_vec();
+    args.extend(120u64.to_le_bytes());
+    args.extend(180u64.to_le_bytes());
+    assert_eq!(c.run(EVE, 30, &args, reschedule), Err(Error::Unauthorized));
+    c.callees.insert(TARGET, ok_target);
+    c.run(OWNER, 30, &args, reschedule).unwrap();
+    c.m.height = 120;
+    c.run(KEEPER, 0, &id, execute).unwrap();
+    assert_eq!(c.bal(&KEEPER), 1_000 + 20 + 30);
+}
+
+#[test]
+fn t_kp_10_list_due_skips_failed_and_future_jobs() {
+    let mut c = setup();
+    let future = register_job(&mut c, 150, 200, 10);
+    let due = register_job(&mut c, 100, 200, 10);
+    let listed = c.run(EVE, 0, &[8], list_due).unwrap();
+    assert_eq!(listed.first().copied(), Some(1));
+    assert_eq!(listed.get(1..33), Some(due.as_slice()));
+    c.callees.insert(TARGET, fail_target);
+    c.run(KEEPER, 0, &due, execute).unwrap();
+    let listed = c.run(EVE, 0, &[8], list_due).unwrap();
+    assert_eq!(listed.first().copied(), Some(0));
+    let _ = future;
 }
 
 #[test]
@@ -180,6 +216,7 @@ mod prop {
             if do_cancel {
                 c.run(OWNER, 0, &id, cancel).unwrap();
             } else {
+                c.m.height = 150;
                 c.m.height = 150;
                 c.run(KEEPER, 0, &id, execute).unwrap();
             }

@@ -6,9 +6,12 @@
 //! stops free sybil spam. Module 4 (`GET`) is consulted when `require_registry`
 //! is set: both parties need a live, non-revoked profile. Module 4 names are
 //! untrusted and not unique; this contract keys everything by address.
+//! Production deploys **require** a live module-4 profile (`init`). Tests and
+//! regtest may call `init_with_registry` with the flag cleared.
 //!
 //! Entry points:
-//! * `init(job_board[32] require_registry u8 min_bounty u128)` once.
+//! * `init(job_board[32] min_bounty u128)` once; module 4 required.
+//! * `init_with_registry(job_board[32] require_registry u8 min_bounty u128)` once.
 //! * `record_job(id[32] poster[32] worker[32] bbc u128 token_amount u128 disputed u8)`
 //!   job board only.
 //! * `rate(id[32] score u8)` poster of that job, score 1..=5, once.
@@ -132,8 +135,34 @@ fn bump(h: &mut impl Host, who: &Addr, disputed: bool, volume: u128) -> Result<(
     save_stats(h, who, &s)
 }
 
-/// `init(job_board, require_registry, min_bounty)`.
+fn write_init(h: &mut impl Host, jb: Addr, req: u8, min: u128) -> Result<()> {
+    c::check_party(h, &jb)?;
+    if req > 1 {
+        return Err(Error::InvalidArgument);
+    }
+    h.storage_write(K_BOARD, &jb);
+    h.storage_write(K_REQ, &[req]);
+    h.storage_write(K_MIN, &min.to_le_bytes());
+    Ok(())
+}
+
+/// `init(job_board, min_bounty)`: module 4 required.
 pub fn init(h: &mut impl Host) -> Result<()> {
+    c::no_value(h)?;
+    if get_array::<32>(h, K_BOARD)?.is_some() {
+        return Err(Error::AlreadyExists);
+    }
+    let (buf, n) = c::args::<{ 32 + 16 }>(h)?;
+    let mut r = c::reader(&buf, n)?;
+    let jb = r.addr()?;
+    let min = r.u128()?;
+    r.finish()?;
+    write_init(h, jb, 1, min)
+}
+
+/// `init_with_registry(job_board, require_registry, min_bounty)`: flag 0 disables
+/// the module-4 check (tests / regtest only).
+pub fn init_with_registry(h: &mut impl Host) -> Result<()> {
     c::no_value(h)?;
     if get_array::<32>(h, K_BOARD)?.is_some() {
         return Err(Error::AlreadyExists);
@@ -144,14 +173,7 @@ pub fn init(h: &mut impl Host) -> Result<()> {
     let req = r.u8()?;
     let min = r.u128()?;
     r.finish()?;
-    c::check_party(h, &jb)?;
-    if req > 1 {
-        return Err(Error::InvalidArgument);
-    }
-    h.storage_write(K_BOARD, &jb);
-    h.storage_write(K_REQ, &[req]);
-    h.storage_write(K_MIN, &min.to_le_bytes());
-    Ok(())
+    write_init(h, jb, req, min)
 }
 
 /// `record_job(...)`: job board only.
@@ -253,7 +275,7 @@ pub fn get(h: &mut impl Host) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-bbc_contract_env::export!(init, record_job, rate, get);
+bbc_contract_env::export!(init, init_with_registry, record_job, rate, get);
 
 #[cfg(test)]
 mod tests;

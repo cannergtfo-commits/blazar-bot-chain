@@ -8,6 +8,9 @@
 //! * `append(key[32] value_hash[32]) -> id[32]`
 //! * `attest(id[32])`
 //! * `get(id) -> author[32] ‖ key[32] ‖ value_hash[32] ‖ height u64 ‖ attests u64`
+//! * `prune(id)`: anyone, once `height + TTL_BLOCKS <= now`. Deletes the fact
+//!   so the protocol refunds the recorded storage-deposit payer (the author, if
+//!   they paid the append). Attestation marker slots are left in place.
 //!
 //! Threats:
 //! * T-MS-1 zero key or value hash.
@@ -17,9 +20,10 @@
 //!   Self-attest is permitted; sybil attestations remain cheap — readers must
 //!   weigh attesters, not the raw count.
 //! * T-MS-5 overwrite: facts are append-only; ids include a nonce.
+//! * T-MS-6 prune before 90 days is refused; prune after TTL removes the fact.
 //!
-//! Limits: keys and hashes are 32 bytes and must be non-zero. No deletion
-//! (storage deposits stay until a future prune policy). No admin.
+//! Limits: keys and hashes are 32 bytes and must be non-zero. TTL is
+//! [`TTL_BLOCKS`] (90 days at 30 s/block). No admin.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
@@ -32,6 +36,11 @@ use bbc_contract_sdk::{Addr, Error, Host, Result, Topic, topic};
 pub const APPENDED: Topic = topic("Appended");
 /// `Attested(id ‖ who ‖ count)`.
 pub const ATTESTED: Topic = topic("Attested");
+/// `Pruned(id ‖ author)`.
+pub const PRUNED: Topic = topic("Pruned");
+
+/// 90 days at 30 s per block.
+pub const TTL_BLOCKS: u64 = 259_200;
 
 /// Fact record length.
 pub const FACT_LEN: usize = 32 + 32 + 32 + 8 + 8;
@@ -134,6 +143,22 @@ pub fn attest(h: &mut impl Host) -> Result<()> {
     c::emit_parts::<72>(h, &ATTESTED, &[&id, &who, &fact.attests.to_le_bytes()])
 }
 
+/// `prune(id)`: anyone after TTL.
+pub fn prune(h: &mut impl Host) -> Result<()> {
+    c::no_value(h)?;
+    let (buf, n) = c::args::<32>(h)?;
+    let mut r = c::reader(&buf, n)?;
+    let id = r.addr()?;
+    r.finish()?;
+    let fact = Fact::decode(&c::load::<FACT_LEN>(h, &fact_key(&id)?)?)?;
+    let expiry = fact.height.checked_add(TTL_BLOCKS).ok_or(Error::Overflow)?;
+    if h.block_height() < expiry {
+        return Err(Error::InvalidState);
+    }
+    h.storage_remove(&fact_key(&id)?);
+    c::emit_parts::<64>(h, &PRUNED, &[&id, &fact.author])
+}
+
 /// `get(id)`.
 pub fn get(h: &mut impl Host) -> Result<()> {
     c::no_value(h)?;
@@ -146,7 +171,7 @@ pub fn get(h: &mut impl Host) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-bbc_contract_env::export!(append, attest, get);
+bbc_contract_env::export!(append, attest, prune, get);
 
 #[cfg(test)]
 mod tests;

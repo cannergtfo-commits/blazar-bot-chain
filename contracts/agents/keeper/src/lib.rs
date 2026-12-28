@@ -3,8 +3,10 @@
 //! A user registers a future call `(target, entry, args)` with a BBC bounty
 //! (`value`). After `due_height`, any keeper may `execute`. The job is marked
 //! done **before** the sub-call (CEI) so it cannot run twice. If the target
-//! reverts, the keeper is still paid: otherwise a malicious target could grief
-//! every keeper. The owner may cancel only while `height < due_height`.
+//! reverts, the keeper receives `floor(bounty / 2)` and the owner receives the
+//! rest; the job is marked failed and cannot be executed again until the owner
+//! `reschedule`s it with a new bounty. The owner may cancel only while
+//! `height < due_height`.
 //!
 //! Optional condition: if `cond_target` is non-zero, `execute` first calls
 //! `cond_entry(cond_args)` and requires the first return byte to be `1`.
@@ -13,14 +15,19 @@
 //! * `register(target[32] due u64 expiry u64 entry_len u8 entry[entry_len]
 //!   args_len u16 args[args_len] cond_target[32] cond_entry_len u8 ...
 //!   cond_args_len u16 ...) -> id[32]` payable, `value` is the bounty.
-//! * `execute(id)`, `cancel(id)`, `get(id) -> record`.
+//! * `execute(id)`, `cancel(id)`, `expire(id)`, `get(id) -> record`.
+//! * `list_due(limit u8) -> n u8 ‖ n × id[32]` (open jobs with `due <= height < expiry`).
+//! * `reschedule(id[32] due u64 expiry u64)` payable: owner only, failed jobs;
+//!   `value` is the new bounty.
 //!
 //! Threats:
 //! * T-KP-1 double execution: done flag written before the call.
 //! * T-KP-2 execute before due: refused.
 //! * T-KP-3 owner front-runs the keeper after due: cancel refused at/after due.
-//! * T-KP-4 reverting target griefs keepers: keeper paid even if the call fails.
+//! * T-KP-4 reverting target: 50/50 split, job failed, no second execute.
 //! * T-KP-5 bounty theft by cancel after execute: cancelled/done jobs are gone.
+//! * T-KP-9 reschedule by a stranger, or of a live job, is refused.
+//! * T-KP-10 list_due never returns failed, cancelled, or not-yet-due jobs.
 //! * T-KP-6 oversized args grief storage: caps `MAX_ENTRY` / `MAX_ARGS`.
 //! * T-KP-7 self-call / zero target: refused.
 //! * T-KP-8 condition not met: execute refused, job stays live.
@@ -38,10 +45,21 @@ use bbc_contract_sdk::{Addr, Error, Host, Result, Topic, topic};
 
 /// `Registered(id ‖ owner ‖ due ‖ bounty)`.
 pub const REGISTERED: Topic = topic("Registered");
-/// `Executed(id ‖ keeper ‖ call_ok u8)`.
+/// `Executed(id ‖ keeper ‖ call_ok u8 ‖ keeper_paid u128 ‖ owner_paid u128)`.
 pub const EXECUTED: Topic = topic("Executed");
 /// `Cancelled(id)`.
 pub const CANCELLED: Topic = topic("Cancelled");
+/// `Failed(id ‖ keeper ‖ keeper_paid ‖ owner_paid)`.
+pub const FAILED: Topic = topic("Failed");
+/// `Rescheduled(id ‖ due ‖ bounty)`.
+pub const RESCHEDULED: Topic = topic("Rescheduled");
+
+/// Job is open and executable when due.
+pub const ST_OPEN: u8 = 0;
+/// Target reverted; waiting for owner reschedule.
+pub const ST_FAILED: u8 = 1;
+/// Max open jobs in the on-chain index.
+pub const MAX_OPEN: u64 = 64;
 
 /// Minimum bounty (base units).
 pub const MIN_BOUNTY: u128 = 1;
@@ -56,7 +74,7 @@ pub const CALL_GAS: u64 = 1_000_000;
 
 const ID_TAG: &[u8] = b"BBC/keeper/v1/id";
 /// Fixed header of a stored job, followed by entry/args/cond blobs.
-pub const HEAD_LEN: usize = 32 + 32 + 8 + 8 + 16 + 1 + 2 + 32 + 1 + 2;
+pub const HEAD_LEN: usize = 32 + 32 + 8 + 8 + 16 + 1 + 2 + 32 + 1 + 2 + 1;
 
 /// Decoded job header plus payload slices handled separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +99,8 @@ pub struct Head {
     pub cond_entry_len: u8,
     /// Condition args length.
     pub cond_args_len: u16,
+    /// [`ST_OPEN`] or [`ST_FAILED`].
+    pub status: u8,
 }
 
 impl Head {
@@ -97,6 +117,7 @@ impl Head {
         w.put(&self.cond_target)?;
         w.u8(self.cond_entry_len)?;
         w.put(&self.cond_args_len.to_le_bytes())?;
+        w.u8(self.status)?;
         Ok(out)
     }
     fn decode(b: &[u8]) -> Result<Head> {
@@ -112,6 +133,7 @@ impl Head {
             cond_target: r.addr()?,
             cond_entry_len: r.u8()?,
             cond_args_len: u16::from_le_bytes([r.u8()?, r.u8()?]),
+            status: r.u8()?,
         };
         r.finish()?;
         Ok(h)
@@ -130,6 +152,55 @@ fn job_key(id: &[u8; 32]) -> Result<[u8; 33]> {
 }
 fn nonce_key(a: &Addr) -> Result<[u8; 33]> {
     c::skey(b'N', &[a])
+}
+fn open_count_key() -> &'static [u8] {
+    b"C"
+}
+fn open_slot_key(i: u64) -> Result<[u8; 9]> {
+    c::skey(b'D', &[&i.to_le_bytes()])
+}
+
+fn open_count(h: &impl Host) -> Result<u64> {
+    get_u64(h, open_count_key())
+}
+
+fn index_add(h: &mut impl Host, id: &[u8; 32]) -> Result<()> {
+    let n = open_count(h)?;
+    if n >= MAX_OPEN {
+        return Err(Error::InvalidState);
+    }
+    h.storage_write(&open_slot_key(n)?, id);
+    set_u64(
+        h,
+        open_count_key(),
+        n.checked_add(1).ok_or(Error::Overflow)?,
+    );
+    Ok(())
+}
+
+fn index_remove(h: &mut impl Host, id: &[u8; 32]) -> Result<()> {
+    let n = open_count(h)?;
+    let mut found = None;
+    let mut i = 0u64;
+    while i < n {
+        if bbc_contract_sdk::storage::get_array::<32>(h, &open_slot_key(i)?)? == Some(*id) {
+            found = Some(i);
+            break;
+        }
+        i = i.checked_add(1).ok_or(Error::Overflow)?;
+    }
+    let Some(at) = found else {
+        return Ok(());
+    };
+    let last = n.checked_sub(1).ok_or(Error::Overflow)?;
+    if at != last
+        && let Some(moved) = bbc_contract_sdk::storage::get_array::<32>(h, &open_slot_key(last)?)?
+    {
+        h.storage_write(&open_slot_key(at)?, &moved);
+    }
+    h.storage_remove(&open_slot_key(last)?);
+    set_u64(h, open_count_key(), last);
+    Ok(())
 }
 
 fn load_raw(h: &impl Host, id: &[u8; 32]) -> Result<([u8; 2048], usize)> {
@@ -221,7 +292,9 @@ pub fn register(h: &mut impl Host) -> Result<()> {
         cond_target,
         cond_entry_len,
         cond_args_len,
+        status: ST_OPEN,
     };
+    index_add(h, &id)?;
     let mut rec = [0u8; 2048];
     let mut w = Writer::new(&mut rec);
     w.put(&head.encode()?)?;
@@ -261,6 +334,9 @@ pub fn execute(h: &mut impl Host) -> Result<()> {
     if now >= head.expiry {
         return Err(Error::InvalidState);
     }
+    if head.status != ST_OPEN {
+        return Err(Error::InvalidState);
+    }
     let mut off = HEAD_LEN;
     let entry_end = off
         .checked_add(usize::from(head.entry_len))
@@ -291,15 +367,62 @@ pub fn execute(h: &mut impl Host) -> Result<()> {
         }
     }
 
-    // Effects before interactions.
-    h.storage_remove(&job_key(&id)?);
+    // Effects before interactions: leave the open index first so a second
+    // execute cannot pay twice even if a later transfer fails and rolls back.
+    index_remove(h, &id)?;
     let keeper = h.caller();
     let call_ok = match h.call(&head.target, 0, entry, args, CALL_GAS) {
         Ok(()) => 1u8,
         Err(_) => 0u8,
     };
-    c::emit_parts::<65>(h, &EXECUTED, &[&id, &keeper, &[call_ok]])?;
-    h.transfer(&keeper, head.bounty)
+    if call_ok == 1 {
+        h.storage_remove(&job_key(&id)?);
+        c::emit_parts::<97>(
+            h,
+            &EXECUTED,
+            &[
+                &id,
+                &keeper,
+                &[1],
+                &head.bounty.to_le_bytes(),
+                &0u128.to_le_bytes(),
+            ],
+        )?;
+        h.transfer(&keeper, head.bounty)
+    } else {
+        let keeper_paid = head.bounty.checked_div(2).ok_or(Error::Overflow)?;
+        let owner_paid = head
+            .bounty
+            .checked_sub(keeper_paid)
+            .ok_or(Error::Overflow)?;
+        let mut failed = head;
+        failed.status = ST_FAILED;
+        failed.bounty = 0;
+        // Keep payload; rewrite header only by rewriting the whole record.
+        let mut rec = [0u8; 2048];
+        let mut w = Writer::new(&mut rec);
+        w.put(&failed.encode()?)?;
+        let payload = slice.get(HEAD_LEN..).ok_or(Error::Decode)?;
+        w.put(payload)?;
+        h.storage_write(&job_key(&id)?, w.written());
+        c::emit_parts::<96>(
+            h,
+            &FAILED,
+            &[
+                &id,
+                &keeper,
+                &keeper_paid.to_le_bytes(),
+                &owner_paid.to_le_bytes(),
+            ],
+        )?;
+        if keeper_paid != 0 {
+            h.transfer(&keeper, keeper_paid)?;
+        }
+        if owner_paid != 0 {
+            h.transfer(&head.owner, owner_paid)?;
+        }
+        Ok(())
+    }
 }
 
 /// `cancel(id)`: owner, only before due.
@@ -314,6 +437,10 @@ pub fn cancel(h: &mut impl Host) -> Result<()> {
     if h.block_height() >= head.due {
         return Err(Error::InvalidState);
     }
+    if head.status != ST_OPEN {
+        return Err(Error::InvalidState);
+    }
+    index_remove(h, &id)?;
     h.storage_remove(&job_key(&id)?);
     c::emit_parts::<32>(h, &CANCELLED, &[&id])?;
     h.transfer(&head.owner, head.bounty)
@@ -328,9 +455,102 @@ pub fn expire(h: &mut impl Host) -> Result<()> {
     if h.block_height() < head.expiry {
         return Err(Error::InvalidState);
     }
+    if head.status == ST_OPEN {
+        index_remove(h, &id)?;
+    }
+    let refund = head.bounty;
     h.storage_remove(&job_key(&id)?);
     c::emit_parts::<32>(h, &CANCELLED, &[&id])?;
-    h.transfer(&head.owner, head.bounty)
+    if refund != 0 {
+        h.transfer(&head.owner, refund)?;
+    }
+    Ok(())
+}
+
+/// `list_due(limit) -> n ‖ ids`.
+pub fn list_due(h: &mut impl Host) -> Result<()> {
+    c::no_value(h)?;
+    let (buf, n) = c::args::<1>(h)?;
+    let mut r = c::reader(&buf, n)?;
+    let limit = r.u8()?;
+    r.finish()?;
+    let cap = if limit == 0 { 16 } else { limit };
+    let now = h.block_height();
+    let total = open_count(h)?;
+    let mut out = [0u8; 1 + 32 * 64];
+    let mut w = Writer::new(&mut out);
+    w.u8(0)?; // placeholder count
+    let mut listed = 0u8;
+    let mut i = 0u64;
+    while i < total && listed < cap {
+        if let Some(id) = bbc_contract_sdk::storage::get_array::<32>(h, &open_slot_key(i)?)?
+            && let Ok((raw, rn)) = load_raw(h, &id)
+            && let Ok((head, _)) = parse_job(raw.get(..rn).ok_or(Error::Decode)?)
+            && head.status == ST_OPEN
+            && now >= head.due
+            && now < head.expiry
+        {
+            w.put(&id)?;
+            listed = listed.checked_add(1).ok_or(Error::Overflow)?;
+        }
+        i = i.checked_add(1).ok_or(Error::Overflow)?;
+    }
+    let written = w.written();
+    let mut result = [0u8; 1 + 32 * 64];
+    result
+        .get_mut(..written.len())
+        .ok_or(Error::BufferTooSmall)?
+        .copy_from_slice(written);
+    if let Some(slot) = result.first_mut() {
+        *slot = listed;
+    }
+    h.set_return(result.get(..written.len()).ok_or(Error::Decode)?);
+    Ok(())
+}
+
+/// `reschedule(id, due, expiry)` payable.
+pub fn reschedule(h: &mut impl Host) -> Result<()> {
+    let bounty = h.value();
+    if bounty < MIN_BOUNTY {
+        return Err(Error::InvalidArgument);
+    }
+    let (buf, n) = c::args::<48>(h)?;
+    let mut r = c::reader(&buf, n)?;
+    let id = r.addr()?;
+    let due = r.u64()?;
+    let expiry = r.u64()?;
+    r.finish()?;
+    let (raw, rn) = load_raw(h, &id)?;
+    let slice = raw.get(..rn).ok_or(Error::Decode)?;
+    let (mut head, _) = parse_job(slice)?;
+    if h.caller() != head.owner {
+        return Err(Error::Unauthorized);
+    }
+    if head.status != ST_FAILED {
+        return Err(Error::InvalidState);
+    }
+    let now = h.block_height();
+    if due < now || expiry <= due {
+        return Err(Error::InvalidArgument);
+    }
+    if expiry.checked_sub(now).ok_or(Error::Overflow)? > MAX_LIFE {
+        return Err(Error::InvalidArgument);
+    }
+    head.due = due;
+    head.expiry = expiry;
+    head.bounty = bounty;
+    head.status = ST_OPEN;
+    let mut rec = [0u8; 2048];
+    let mut w = Writer::new(&mut rec);
+    w.put(&head.encode()?)?;
+    w.put(slice.get(HEAD_LEN..).ok_or(Error::Decode)?)?;
+    h.storage_write(&job_key(&id)?, w.written());
+    index_add(h, &id)?;
+    c::emit_parts::<56>(
+        h,
+        &RESCHEDULED,
+        &[&id, &due.to_le_bytes(), &bounty.to_le_bytes()],
+    )
 }
 
 /// `get(id) -> stored bytes`.
@@ -343,7 +563,7 @@ pub fn get(h: &mut impl Host) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-bbc_contract_env::export!(register, execute, cancel, expire, get);
+bbc_contract_env::export!(register, execute, cancel, expire, get, list_due, reschedule);
 
 #[cfg(test)]
 mod tests;

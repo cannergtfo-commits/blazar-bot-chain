@@ -63,6 +63,21 @@ fn t_ms_3_double_attest() {
 }
 
 #[test]
+fn t_ms_6_prune_only_after_ttl() {
+    let mut c = Chain::new(C);
+    let id: [u8; 32] = c
+        .run(ALICE, 0, &append_args(), append)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(c.run(BOB, 0, &id, prune), Err(Error::InvalidState));
+    c.m.height = 100 + TTL_BLOCKS;
+    c.run(BOB, 0, &id, prune).unwrap();
+    assert_eq!(c.run(ALICE, 0, &id, get), Err(Error::NotFound));
+    assert_eq!(c.run(BOB, 0, &id, prune), Err(Error::NotFound));
+}
+
+#[test]
 fn t_ms_5_ids_differ_per_nonce() {
     let mut c = Chain::new(C);
     let a: [u8; 32] = c

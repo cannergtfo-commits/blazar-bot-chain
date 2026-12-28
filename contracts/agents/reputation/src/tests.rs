@@ -24,6 +24,12 @@ fn init_args(req: u8, min: u128) -> Vec<u8> {
     v
 }
 
+fn init_default_args(min: u128) -> Vec<u8> {
+    let mut v = BOARD.to_vec();
+    v.extend(min.to_le_bytes());
+    v
+}
+
 fn rec_args(id: [u8; 32], bbc: u128, disputed: u8) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend(id);
@@ -39,7 +45,8 @@ fn setup(req: u8, min: u128) -> Chain {
     let mut c = Chain::new(C);
     c.register_agent(POSTER);
     c.register_agent(WORKER);
-    c.run(EVE, 0, &init_args(req, min), init).unwrap();
+    c.run(EVE, 0, &init_args(req, min), init_with_registry)
+        .unwrap();
     c
 }
 
@@ -120,6 +127,20 @@ fn t_rp_6_unregistered_or_revoked_blocked_when_required() {
         c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job),
         Err(Error::Unauthorized)
     );
+}
+
+#[test]
+fn t_rp_8_default_init_requires_module_4() {
+    let mut c = Chain::new(C);
+    c.run(EVE, 0, &init_default_args(0), init).unwrap();
+    // Neither party is registered.
+    assert_eq!(
+        c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job),
+        Err(Error::Unauthorized)
+    );
+    c.register_agent(POSTER);
+    c.register_agent(WORKER);
+    c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job).unwrap();
 }
 
 #[test]

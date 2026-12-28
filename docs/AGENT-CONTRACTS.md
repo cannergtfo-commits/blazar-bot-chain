@@ -28,10 +28,8 @@ account has the same window rule.
 2. Server returns 402 with `{contract, payee, amount, resource, expiry}`.
 3. Client signs the canonical voucher (FIPS 204 context `BBC/v1/pay-voucher`):
 
-```
-BBC/v1/pay-voucher ‖ chain_id u32 ‖ genesis[32] ‖ contract[32] ‖ payer[32]
-  ‖ payee[32] ‖ amount u128 ‖ nonce u64 ‖ expiry_height u64 ‖ resource[32]
-```
+Voucher v1 is 230 bytes; see `contracts/agents/ABI.md`. Settlement entry:
+`settle` (`redeem` is an alias).
 
 4. Server verifies off-chain (needs the bound pk) and serves the request.
 5. Server `redeem`s on chain (payee only). Nonce increments.
@@ -50,7 +48,8 @@ times; use vouchers when the service wants a prepaid pot and per-request hashes.
 On completion the job board calls `reputation.record_job` if `init` stored a
 non-zero reputation address. Ratings are poster-only, once per job, and only
 after a real escrowed job. Optional module-4 check: both parties need a live
-profile (`require_registry = 1`). Identify agents by address; module-4 names
+profile. `init` requires module 4; `init_with_registry(..., 0, ...)` disables
+that check for tests and regtest. Identify agents by address; module-4 names
 are untrusted.
 
 ## Code hashes

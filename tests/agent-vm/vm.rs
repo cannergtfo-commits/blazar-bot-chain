@@ -88,7 +88,7 @@ fn fixtures_validate_and_pin_code_hashes() {
         (
             "reputation",
             REP,
-            &["init", "record_job", "rate", "get"],
+            &["init", "init_with_registry", "record_job", "rate", "get"],
             "PIN_REP",
         ),
         (
@@ -99,16 +99,26 @@ fn fixtures_validate_and_pin_code_hashes() {
                 "deposit",
                 "bind_key",
                 "withdraw",
+                "settle",
                 "redeem",
                 "credit_of",
                 "nonce_of",
+                "fingerprint_of",
             ],
             "PIN_PAY",
         ),
         (
             "keeper",
             KEEP,
-            &["register", "execute", "cancel", "expire", "get"],
+            &[
+                "register",
+                "execute",
+                "cancel",
+                "expire",
+                "get",
+                "list_due",
+                "reschedule",
+            ],
             "PIN_KEEP",
         ),
         (
@@ -135,7 +145,12 @@ fn fixtures_validate_and_pin_code_hashes() {
             &["post", "ack", "prune", "get"],
             "PIN_MAIL",
         ),
-        ("memory_store", MEM, &["append", "attest", "get"], "PIN_MEM"),
+        (
+            "memory_store",
+            MEM,
+            &["append", "attest", "prune", "get"],
+            "PIN_MEM",
+        ),
         ("multicall", MULTI, &["batch"], "PIN_MULTI"),
     ];
     for (name, code, entries, _pin) in cases {
@@ -151,13 +166,13 @@ fn fixtures_validate_and_pin_code_hashes() {
         assert!(code.len() <= 192 * 1024, "{name} exceeds MAX_CODE_BYTES");
         let pinned = match *name {
             "job_board" => "20c9f2cd5e07e6e6c937a36c24bc20490bf7504a837db4e9f9d7ba34dfa9a05d",
-            "reputation" => "7147f63053eed2d680adeed1e4d99650d1aed89e696cea43c0a947368a45dc44",
-            "pay_request" => "deec7bcd7bf650aad73d1e7931beaba85e702bf0e6bd028d6975c2ac17495219",
-            "keeper" => "39c05e747b8bdf049ed4730d292b5799e995728dd5711866a4731d44bc8fd682",
+            "reputation" => "20bbe1f43fb303d35767a9a0369f4381939d05d8339552d2b4541abf21c96203",
+            "pay_request" => "9cf21610c0c4cb72074df4c66b9fe4fe6e7d74b3298729a9f3f6c93925797178",
+            "keeper" => "e6375d580a88a179cd4a1163d0617634a5fc3995c901268555a59878ea06847c",
             "policy_account" => "f88a8d8383de7388059a939d403a3e4a335af72c4c75c837065a181bff7f6160",
             "metadata" => "7d0ea945160b071e3efe0dea2688219009d40bd8f4d8c38ed479e7c39e3469bd",
             "mailbox" => "2c2bf106c0f1c0f68fd830c12931d6e8ce2c5e72cffa99dc3c73a96a8d862c54",
-            "memory_store" => "7a13a038db5c9f96fd865975559e23c85ca23f2b3faef2adeaae53a1853ddefe",
+            "memory_store" => "3cba2f7c4e5fae0830f802fb1317b027fd3553148603bca95b27097c734471f9",
             "multicall" => "71d6447ab52a2d9a9383ab11402769c94c95afb04721f23b42974a765e9fe24a",
             other => panic!("unknown fixture {other}"),
         };

@@ -1,0 +1,110 @@
+# Agent contract ABIs
+
+Machine-readable copies live in `contracts/agents/abi/*.json`. All integers are
+little-endian. Contract calls use `bbc_call` / `CallContract`. Events are
+indexed with `bbc_getLogs`.
+
+The off-chain toolkit repo was not available in this workspace, so voucher v1
+below is the layout this suite implements (230 bytes). If
+`docs/VOUCHERS.md` in the toolkit differs, treat this file as the contract
+source of truth and the delta is: this contract requires the 230-byte v1
+message, fingerprint binding, and the `settle` entry.
+
+## Scheduler (keeper)
+
+Contract: `bbc-agent-keeper`. Code hash: see `fixtures/HASHES.txt`.
+
+| Entry | Args | Returns |
+|---|---|---|
+| `register` | `target[32] due u64 expiry u64 entry_len u8 entry args_len u16 args cond_target[32] cond_entry_len u8 cond_entry cond_args_len u16 cond_args` payable | `id[32]` |
+| `list_due` | `limit u8` (0 means 16) | `n u8 ‖ n × id[32]` |
+| `execute` | `id[32]` | empty |
+| `get` | `id[32]` | stored record |
+| `reschedule` | `id[32] due u64 expiry u64` payable | empty |
+| `cancel` | `id[32]` | empty |
+| `expire` | `id[32]` | empty |
+
+Bounty payout:
+
+* Target succeeds: keeper receives 100% of the bounty. Job is deleted.
+* Target reverts: keeper receives `floor(bounty / 2)`, owner receives the rest.
+  Job status becomes failed (`1`) and `execute` is refused until the owner
+  `reschedule`s with a new bounty. No second payout of the old bounty.
+
+Events (topic = ASCII name, zero-padded to 32 bytes):
+
+* `Registered`: `id[32] ‖ owner[32] ‖ due u64 ‖ bounty u128`
+* `Executed`: `id[32] ‖ keeper[32] ‖ call_ok u8 ‖ keeper_paid u128 ‖ owner_paid u128`
+* `Failed`: `id[32] ‖ keeper[32] ‖ keeper_paid u128 ‖ owner_paid u128`
+* `Rescheduled`: `id[32] ‖ due u64 ‖ bounty u128`
+* `Cancelled`: `id[32]`
+
+`list_due` only returns open jobs with `due <= height < expiry`. Keepers may
+also watch `Registered` via `bbc_getLogs`.
+
+## NFT listing (native module 2)
+
+Native offers are the listing mechanism. Module 2 does **not** emit a contract
+event today. Index listings by reading offer records, or watch the transaction
+that called `OFFER`.
+
+Offer id: `H("BBC/v1/swap-offer-id", maker ‖ salt)`.
+
+Offer record:
+
+```
+maker[32] ‖ taker[32] ‖ expires_at u64 ‖ give asset ‖ want asset
+```
+
+Asset / price layout:
+
+| Tag | Layout | Meaning |
+|---|---|---|
+| 1 | `token[32] ‖ amount u128` | native token |
+| 2 | `coll[32] ‖ id u64 ‖ amount u128` | NFT / item |
+| 3 | `amount u128` | BBC |
+
+A listing of an NFT for a BBC price is `give = tag 2` and `want = tag 3`
+(`want.amount` is the price in base units). `taker = 0^32` means anyone.
+Accept with module 2 `ACCEPT_OFFER(offer)`.
+
+Documented topic name for toolkit indexers that synthesize a listing event
+from the offer record (not emitted on chain): `NftListed`.
+Price field: `want` asset, BBC amount at the last 16 bytes when `want` tag is 3.
+
+## Prepaid / voucher v1
+
+Contract: `bbc-agent-pay-request`. Settlement entry: **`settle`** (`redeem` is
+an alias with the same args).
+
+Args: `voucher[230] ‖ pk[1952] ‖ sig[3309]`. Caller must be `payee`.
+
+Voucher v1 (230 bytes), also the signed message, FIPS 204 context
+`BBC/v1/pay-voucher`:
+
+| Offset | Field |
+|---|---|
+| 0 | `version u8` = 1 |
+| 1 | `scheme u8` = 1 (ML-DSA-65) |
+| 2 | `chain_id u32` |
+| 6 | `genesis[32]` |
+| 38 | `contract[32]` |
+| 70 | `payer[32]` |
+| 102 | `payee[32]` |
+| 134 | `amount u128` |
+| 150 | `nonce u64` |
+| 158 | `expiry_height u64` |
+| 166 | `resource[32]` |
+| 198 | `key_fingerprint[32]` |
+
+`key_fingerprint = H("BBC/v1/contract-hash", scheme u8 ‖ pk)`.
+
+Flow: `deposit` → `bind_key(pk)` → sign voucher v1 → `settle`. After
+`bind_key` with a new key, vouchers carrying the previous fingerprint fail.
+
+Other entries: `withdraw(amount u128)`, `credit_of(who)`, `nonce_of(who)`,
+`fingerprint_of(who)`.
+
+## Other suite entries
+
+See each crate header. JSON files cover the three toolkit surfaces above.
