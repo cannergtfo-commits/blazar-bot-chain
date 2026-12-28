@@ -9,7 +9,7 @@ use bbc_consensus::emission::block_reward;
 use bbc_consensus::vault::{MIN_STAKE, UNBONDING_BLOCKS, WARMUP_BLOCKS};
 use bbc_crypto::keys::rotation_pop_message;
 use bbc_crypto::sig::{contexts, signing::MlDsa65Keypair};
-use bbc_state::{Account, MemoryState, StateView};
+use bbc_state::{Account, MemoryState, StateView, StateWrite};
 use bbc_types::params::ChainParams;
 use bbc_types::{BlockHeader, TxBody, Witness};
 
@@ -2600,6 +2600,220 @@ fn zero_maturity_records_nothing() {
     assert_eq!(maturity::locked_at(&s, &m.addr, 1), 0);
     let spend = tx(&m, 0, transfer(Address([9; 32]), 10u128.pow(18)), true);
     apply_block(&mut s, &p, &benv(2), &[], &[spend]).unwrap();
+}
+
+#[test]
+fn agent_batch_is_atomic_and_unsigned_simulate_skips_auth() {
+    let a = user(1);
+    let b = user(2);
+    let mut s = funded(&[&a]);
+    // First spend registers the key.
+    apply_tx(&mut s, &env(), &tx(&a, 0, transfer(b.addr, 1), true)).unwrap();
+    let batch = Action::Batch {
+        actions: vec![transfer(b.addr, 10), transfer(b.addr, 10)],
+    };
+    apply_tx(&mut s, &env(), &tx(&a, 1, batch, false)).unwrap();
+    assert_eq!(bal(&s, &b.addr), 21);
+
+    // Partial failure: second leg overdraws; the first leg rolls back.
+    let before = bal(&s, &b.addr);
+    let root = s.state_root();
+    let bad = Action::Batch {
+        actions: vec![transfer(b.addr, 1), transfer(b.addr, 10u128.pow(22))],
+    };
+    // A transfer that cannot pay is invalid (never included): the first leg must
+    // not stick and the nonce must not advance.
+    let err = apply_tx(&mut s, &env(), &tx(&a, 2, bad, false)).unwrap_err();
+    assert_eq!(err, TxError::InsufficientFunds);
+    assert_eq!(bal(&s, &b.addr), before);
+    assert_eq!(s.state_root(), root);
+    assert_eq!(s.account(&a.addr).nonce, 2);
+
+    // Unsigned simulation of the next transfer succeeds; signed apply without a
+    // witness fails.
+    let body = body(a.addr, 2, transfer(b.addr, 1), 300_000);
+    let dummy = crate::unsigned_signed_tx(body.clone());
+    assert!(apply_tx(&mut s.clone(), &env(), &dummy).is_err());
+    let sim = apply_tx_unsigned(&mut s.clone(), &env(), &dummy).unwrap();
+    assert_eq!(sim.status, TxStatus::Success);
+}
+
+#[test]
+fn agent_sponsor_lets_a_zero_balance_sender_act_and_caps_the_sponsor() {
+    let a = user(3);
+    let sponsor = user(4);
+    let dest = user(5);
+    let mut s = funded(&[&sponsor]);
+    // Register both keys: sponsor spends, sender is registered with a 0-value self-path
+    // by giving the sender a dust credit then sponsoring.
+    s.set_account(
+        a.addr,
+        Account {
+            balance: Amount(0),
+            ..Default::default()
+        },
+    );
+    apply_tx(
+        &mut s,
+        &env(),
+        &tx(&sponsor, 0, transfer(dest.addr, 1), true),
+    )
+    .unwrap();
+    // Register sender key with a dummy signed tx that fails funds? Need the key stored.
+    // Give the sender just enough to register via a 0-value transfer, then drain.
+    s.set_account(
+        a.addr,
+        Account {
+            balance: Amount(10u128.pow(20)),
+            ..Default::default()
+        },
+    );
+    apply_tx(&mut s, &env(), &tx(&a, 0, transfer(dest.addr, 0), true)).unwrap();
+    // Drain sender: keep the registered key, zero the balance.
+    let mut drained = s.account(&a.addr);
+    drained.balance = Amount(0);
+    s.set_account(a.addr, drained);
+    assert_eq!(bal(&s, &a.addr), 0);
+
+    let inner = transfer(dest.addr, 0);
+    let mut sponsored_body = body(
+        a.addr,
+        s.account(&a.addr).nonce,
+        Action::Sponsored {
+            fee_payer: sponsor.addr,
+            max_sponsor_fee: 300_000 * 150,
+            sponsor_scheme: 1,
+            sponsor_public_key: None,
+            sponsor_signature: vec![0; 8],
+            inner: Box::new(inner.clone()),
+        },
+        300_000,
+    );
+    let msg = sponsored_body
+        .sponsor_signing_message(&env().genesis_id, 1)
+        .unwrap();
+    let sig = sponsor
+        .kp
+        .sign_deterministic(msg.as_bytes(), contexts::SPONSOR_TX)
+        .unwrap();
+    if let Action::Sponsored {
+        sponsor_signature, ..
+    } = &mut sponsored_body.action
+    {
+        *sponsor_signature = sig;
+    }
+    let tx_ok = signed(&a, sponsored_body, false);
+    let sponsor_before = bal(&s, &sponsor.addr);
+    apply_tx(&mut s, &env(), &tx_ok).unwrap();
+    assert!(bal(&s, &sponsor.addr) < sponsor_before);
+    assert_eq!(bal(&s, &a.addr), 0);
+
+    // Cap bypass: max_sponsor_fee below gas_limit * max_fee is rejected.
+    let mut low = tx_ok.body.clone();
+    low.nonce = s.account(&a.addr).nonce;
+    if let Action::Sponsored {
+        max_sponsor_fee, ..
+    } = &mut low.action
+    {
+        *max_sponsor_fee = 1;
+    }
+    let msg = low.sponsor_signing_message(&env().genesis_id, 1).unwrap();
+    let sig = sponsor
+        .kp
+        .sign_deterministic(msg.as_bytes(), contexts::SPONSOR_TX)
+        .unwrap();
+    if let Action::Sponsored {
+        sponsor_signature, ..
+    } = &mut low.action
+    {
+        *sponsor_signature = sig;
+    }
+    let err = apply_tx(&mut s, &env(), &signed(&a, low, false)).unwrap_err();
+    assert!(matches!(err, TxError::Sponsor(_)), "{err:?}");
+}
+
+#[test]
+fn agent_delay_until_and_mainnet_fork_off() {
+    let a = user(6);
+    let b = user(7);
+    let mut s = funded(&[&a]);
+    apply_tx(&mut s, &env(), &tx(&a, 0, transfer(b.addr, 1), true)).unwrap();
+    let delayed = Action::DelayUntil {
+        valid_after: 50,
+        inner: Box::new(transfer(b.addr, 1)),
+    };
+    let err = apply_tx(&mut s, &env(), &tx(&a, 1, delayed.clone(), false)).unwrap_err();
+    assert!(matches!(
+        err,
+        TxError::NotYetValid {
+            valid_after: 50,
+            ..
+        }
+    ));
+
+    // Mainnet chain id: fork stays off, batch is invalid.
+    let mut main = env();
+    main.chain_id = bbc_types::params::MAINNET_CHAIN_ID;
+    let mut body = body(
+        a.addr,
+        1,
+        Action::Batch {
+            actions: vec![transfer(b.addr, 1)],
+        },
+        300_000,
+    );
+    body.chain_id = bbc_types::params::MAINNET_CHAIN_ID;
+    let sig =
+        a.kp.sign_deterministic(
+            body.signing_message(&main.genesis_id).as_bytes(),
+            contexts::TX,
+        )
+        .unwrap();
+    let mtx = SignedTx {
+        body,
+        witness: Witness {
+            scheme: 1,
+            public_key: None,
+            signature: sig,
+        },
+    };
+    let err = apply_tx(&mut s, &main, &mtx).unwrap_err();
+    assert_eq!(err, TxError::AgentForkInactive);
+}
+
+#[test]
+fn session_grant_ext_entry_and_max_fee() {
+    let a = user(8);
+    let key = MlDsa65Keypair::from_seed(&[0x44; 32]);
+    let mut s = funded(&[&a]);
+    apply_tx(
+        &mut s,
+        &env(),
+        &tx(&a, 0, transfer(Address([9; 32]), 1), true),
+    )
+    .unwrap();
+    let contract = Address([0xcc; 32]);
+    let mut scope = vec![6];
+    scope.extend(contract.0);
+    scope.push(4);
+    scope.extend(b"play");
+    let mut args = grant_args(
+        9,
+        &key.public_key(),
+        10_000,
+        100,
+        10,
+        10u128.pow(20),
+        &[scope],
+    );
+    args.extend(200u128.to_le_bytes()); // max_fee_per_gas
+    let grant = Action::Native {
+        module: modules::AUTH,
+        method: session::methods::GRANT_EXT,
+        args,
+    };
+    let r = apply_tx(&mut s, &env(), &tx(&a, 1, grant, false)).unwrap();
+    assert_eq!(r.status, TxStatus::Success, "{r:?}");
 }
 
 // HTLC atomic-swap contract on the real runtime (deposits, maturity, native tokens).

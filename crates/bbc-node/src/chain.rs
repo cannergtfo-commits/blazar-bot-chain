@@ -266,9 +266,21 @@ pub const MAX_READMIT_BACKLOG: usize = 65_536;
 /// session `EXECUTE` counts its inner action). Policy for the pending chain (HoS F1,
 /// E2R-f); stricter than the runtime's up-front `max fee + value`. `None` on overflow.
 pub fn max_cost<S: StateView>(state: &S, tx: &SignedTx) -> Option<u128> {
+    let outflow = bbc_runtime::max_bbc_outflow(state, tx)?;
+    if matches!(
+        tx.body.action.executed(),
+        bbc_types::Action::Sponsored { .. }
+    ) || matches!(&tx.body.action, bbc_types::Action::Sponsored { .. })
+        || matches!(
+            &tx.body.action,
+            bbc_types::Action::DelayUntil { inner, .. } if matches!(inner.as_ref(), bbc_types::Action::Sponsored { .. })
+        )
+    {
+        return Some(outflow);
+    }
     u128::from(tx.body.gas_limit)
         .checked_mul(tx.body.max_fee_per_gas)?
-        .checked_add(bbc_runtime::max_bbc_outflow(state, tx)?)
+        .checked_add(outflow)
 }
 
 /// A block template for mining.
@@ -2202,11 +2214,36 @@ impl ChainManager {
 
     /// Dry-run `tx` on the active state (never mutates).
     pub fn simulate(&mut self, tx: &SignedTx) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        self.simulate_mode(tx, false)
+    }
+
+    /// Dry-run an unsigned body (never mutates, never admitted).
+    pub fn simulate_unsigned(
+        &mut self,
+        body: &bbc_types::TxBody,
+    ) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        let tx = bbc_runtime::unsigned_signed_tx(body.clone());
+        self.simulate_mode(&tx, true)
+    }
+
+    fn simulate_mode(
+        &mut self,
+        tx: &SignedTx,
+        unsigned: bool,
+    ) -> (BlockEnv, Result<Receipt, TxError>, u128) {
         let env = self.sim_env();
-        let needed = bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0);
+        let needed = if unsigned {
+            bbc_runtime::storage_deposit_needed_unsigned(&mut self.state, &env, tx).unwrap_or(0)
+        } else {
+            bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0)
+        };
         let mut j = Journaled::new(&mut self.state);
         let mark = j.checkpoint();
-        let r = apply_tx(&mut j, &env, tx);
+        let r = if unsigned {
+            bbc_runtime::apply_tx_unsigned(&mut j, &env, tx)
+        } else {
+            apply_tx(&mut j, &env, tx)
+        };
         j.rollback(mark);
         (env, r, needed)
     }

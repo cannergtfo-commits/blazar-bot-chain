@@ -387,6 +387,101 @@ impl StateBackend for NodeBackend {
         })
     }
 
+    fn simulate_unsigned(&self, body: &bbc_types::TxBody) -> Simulation {
+        let tx = bbc_runtime::unsigned_signed_tx(body.clone());
+        let mut c = lock(&self.node.chain);
+        let cap = self.node.cfg.rpc_simulate_gas_cap;
+        if tx.body.gas_limit > cap {
+            return Simulation {
+                ok: false,
+                txid: tx.body.txid().to_hex(),
+                gas_used: 0,
+                fees: TxFees::zero(c.params().network),
+                height: c.tip_header().height.saturating_add(1),
+                storage_deposit_needed: "0".to_string(),
+                error: Some(Rejection {
+                    reason: "GasAboveSimulateCap".to_string(),
+                    detail: Some(serde_json::json!({
+                        "gas_limit": tx.body.gas_limit,
+                        "rpc_simulate_gas_cap": cap,
+                    })),
+                }),
+                status: None,
+                revert_data: None,
+                state_diff: Vec::new(),
+            };
+        }
+        if !self.node.view_gas.take(tx.body.gas_limit) {
+            return Simulation {
+                ok: false,
+                txid: tx.body.txid().to_hex(),
+                gas_used: 0,
+                fees: TxFees::zero(c.params().network),
+                height: c.tip_header().height.saturating_add(1),
+                storage_deposit_needed: "0".to_string(),
+                error: Some(Rejection {
+                    reason: "ViewGasBudgetExhausted".to_string(),
+                    detail: Some(serde_json::json!({
+                        "rpc_view_gas_per_sec": self.node.cfg.rpc_view_gas_per_sec,
+                        "retry_after_ms": 1_000,
+                    })),
+                }),
+                status: None,
+                revert_data: None,
+                state_diff: Vec::new(),
+            };
+        }
+        let (env, r, needed) = c.simulate_unsigned(body);
+        let used = r.as_ref().map_or(0, |rc| rc.gas_used);
+        self.node
+            .view_gas
+            .refund(tx.body.gas_limit.saturating_sub(used));
+        let txid = tx.body.txid().to_hex();
+        match r {
+            Ok(rc) => Simulation {
+                ok: true,
+                txid,
+                gas_used: rc.gas_used,
+                fees: TxFees::from_receipt(&rc, c.params().network),
+                height: env.height,
+                storage_deposit_needed: needed.to_string(),
+                error: None,
+                status: Some(bbc_rpc::mock::receipt_status(&rc.status).to_string()),
+                revert_data: bbc_rpc::mock::revert_data_hex(&rc.status),
+                state_diff: Vec::new(),
+            },
+            Err(e) => Simulation {
+                ok: false,
+                txid,
+                gas_used: 0,
+                fees: TxFees::zero(c.params().network),
+                height: env.height,
+                storage_deposit_needed: "0".to_string(),
+                error: Some(rejection(&e)),
+                status: None,
+                revert_data: None,
+                state_diff: Vec::new(),
+            },
+        }
+    }
+
+    fn contract_metadata(
+        &self,
+        addr: &Address,
+    ) -> Result<bbc_rpc::backend::ContractMetadata, BackendError> {
+        let c = lock(&self.node.chain);
+        let acct = c.state().account(addr);
+        let Some(hash) = acct.code_hash else {
+            return Err(BackendError::NotFound);
+        };
+        let code = c.state().code(&hash).ok_or(BackendError::NotFound)?;
+        Ok(bbc_rpc::backend::parse_contract_metadata(
+            &addr.encode(c.params().network),
+            &hash.to_hex(),
+            &code,
+        ))
+    }
+
     fn simulate(&self, tx: &SignedTx) -> Simulation {
         let mut c = lock(&self.node.chain);
         // Review R2-4: the dry run holds the chain lock, so its gas is capped well below

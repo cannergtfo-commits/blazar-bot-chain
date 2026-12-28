@@ -624,7 +624,7 @@ pub struct AccountInfo {
     pub locked: String,
     /// `balance - locked`: what a tx sent now may spend (decimal string, base units).
     pub spendable: String,
-    /// Code hash of a contract account (`H("BBC/v1/code-hash", wasm)`, hex), else `null`.
+    /// Code hash of a contract account (`H("BBC/v1/contract-code", wasm)`, hex), else `null`.
     /// The contract's address commits to it (`contract_address(deployer, salt,
     /// code_hash)`) and contract code is immutable, so a client can check "this address
     /// runs exactly that wasm" by comparing it with the hash of the reviewed build
@@ -705,6 +705,86 @@ pub struct Simulation {
     pub revert_data: Option<String>,
     /// Account changes.
     pub state_diff: Vec<AccountDiff>,
+}
+
+/// Wasm custom section name for advisory contract metadata.
+pub const ABI_SECTION: &str = "bbc.abi";
+/// Max `bbc.abi` section bytes parsed by RPC.
+pub const MAX_ABI_BYTES: usize = 16 * 1024;
+
+/// Parse `bbc.abi` from stored wasm. Never fails the contract; a bad section is
+/// reported in `parse_error`.
+pub fn parse_contract_metadata(address: &str, code_hash: &str, code: &[u8]) -> ContractMetadata {
+    let found = bbc_vm::custom_section(code, ABI_SECTION);
+    let Some(data) = found else {
+        return ContractMetadata {
+            address: address.to_string(),
+            code_hash: code_hash.to_string(),
+            present: false,
+            abi: None,
+            source_hash: None,
+            parse_error: None,
+        };
+    };
+    if data.len() > MAX_ABI_BYTES {
+        return ContractMetadata {
+            address: address.to_string(),
+            code_hash: code_hash.to_string(),
+            present: true,
+            abi: None,
+            source_hash: None,
+            parse_error: Some("bbc.abi too large".into()),
+        };
+    }
+    match serde_json::from_slice::<serde_json::Value>(data) {
+        Ok(v) if v.is_object() => {
+            let source_hash = v
+                .get("source_hash")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            ContractMetadata {
+                address: address.to_string(),
+                code_hash: code_hash.to_string(),
+                present: true,
+                abi: Some(v),
+                source_hash,
+                parse_error: None,
+            }
+        }
+        Ok(_) => ContractMetadata {
+            address: address.to_string(),
+            code_hash: code_hash.to_string(),
+            present: true,
+            abi: None,
+            source_hash: None,
+            parse_error: Some("bbc.abi must be a JSON object".into()),
+        },
+        Err(_) => ContractMetadata {
+            address: address.to_string(),
+            code_hash: code_hash.to_string(),
+            present: true,
+            abi: None,
+            source_hash: None,
+            parse_error: Some("bbc.abi is not valid JSON".into()),
+        },
+    }
+}
+
+/// Advisory contract metadata from the `bbc.abi` custom section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContractMetadata {
+    /// Contract address.
+    pub address: String,
+    /// Code hash (`H("BBC/v1/contract-code", wasm)`).
+    pub code_hash: String,
+    /// Whether a `bbc.abi` section was present.
+    pub present: bool,
+    /// Parsed JSON object when the section is valid UTF-8 JSON.
+    pub abi: Option<serde_json::Value>,
+    /// Optional source hash from the ABI (`source_hash` field), hex.
+    pub source_hash: Option<String>,
+    /// Parse error if the section is present but not usable. Untrusted contract data.
+    pub parse_error: Option<String>,
 }
 
 /// View-call result.
@@ -938,6 +1018,30 @@ pub trait StateBackend: Send + Sync + 'static {
     ) -> Result<HoldingsPage, BackendError>;
     /// Dry-run `tx` on a sandbox copy of head state. Must never mutate real state.
     fn simulate(&self, tx: &SignedTx) -> Simulation;
+    /// Dry-run an unsigned body. Never mutates state and is never broadcastable.
+    fn simulate_unsigned(&self, body: &bbc_types::TxBody) -> Simulation {
+        let _ = body;
+        Simulation {
+            ok: false,
+            txid: String::new(),
+            gas_used: 0,
+            fees: crate::fees::TxFees::zero(self.params().network),
+            height: 0,
+            storage_deposit_needed: "0".to_string(),
+            error: Some(Rejection {
+                reason: "Unavailable".to_string(),
+                detail: None,
+            }),
+            status: None,
+            revert_data: None,
+            state_diff: Vec::new(),
+        }
+    }
+    /// Parsed `bbc.abi` metadata of a deployed contract, if any.
+    fn contract_metadata(&self, addr: &Address) -> Result<ContractMetadata, BackendError> {
+        let _ = addr;
+        Err(BackendError::NotFound)
+    }
     /// Contract logs matching `q` (range and page size already validated by the API).
     /// Backends without an event index answer `Unavailable`.
     fn logs(&self, q: &LogQuery) -> Result<LogsPage, BackendError> {

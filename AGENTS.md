@@ -168,6 +168,8 @@ Rate limit: burst 100, 20/s per client; batch ≤ 20; body ≤ 512 KiB.
 | `bbc_getTokenBalances` | `address`, `cursor?`, `limit?` | native token and NFT holdings |
 | `bbc_estimateFee` | `gas_limit?`, `tx?` | base fee, tips (slow/normal/fast), transfer gas, `storage_deposit_per_byte`; with `tx` a dry run |
 | `bbc_simulate` | `tx` | dry-run a signed tx: ok, gas, fees, storage deposit, state diff, typed error. Never broadcasts |
+| `bbc_simulatePlan` | `body` | dry-run an unsigned tx body so an agent can plan before signing. Never broadcasts |
+| `bbc_getContractMetadata` | `address` | advisory `bbc.abi` metadata and optional source hash |
 | `bbc_call` | `address`, `entry`, `args?`, `gas_limit?` | read-only contract call |
 | `bbc_sendRawTransaction` | `tx` (hex) | **write**, needs `rpc_allow_writes`; idempotent; returns txid |
 | `bbc_getWork` / `bbc_submitWork` | see [docs/MINING-RPC.md](docs/MINING-RPC.md) | mining; loopback callers only; submit needs writes |

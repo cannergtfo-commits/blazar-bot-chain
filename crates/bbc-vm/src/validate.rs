@@ -72,6 +72,20 @@ fn sig_matches(f: &FuncType, imp: &abi::Import) -> bool {
     p.as_deref() == Some(imp.params) && r.as_deref() == Some(imp.results)
 }
 
+/// First custom section named `name`, or `None`. Advisory only: validation ignores
+/// unknown custom sections. Duplicate names return the first.
+pub fn custom_section<'a>(code: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    for payload in Parser::new(0).parse_all(code) {
+        let Ok(payload) = payload else { return None };
+        if let Payload::CustomSection(c) = payload
+            && c.name() == name
+        {
+            return Some(c.data());
+        }
+    }
+    None
+}
+
 /// Validate `code`. Rules (all fail closed):
 /// * `1 <= len <= MAX_CODE_BYTES` (192 KiB), checked before parsing;
 /// * passes the wasmparser validator with exactly [`features`];

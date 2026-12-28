@@ -43,8 +43,8 @@ use bbc_consensus::miner_pool::{is_reserved_address, miner_pool_address};
 use bbc_consensus::vault::vault_address;
 use bbc_crypto::hash::{tagged_hash, tags};
 use bbc_crypto::keys::{AccountKey, PublicKey};
-use bbc_crypto::sig::SigScheme;
-use bbc_state::{Journaled, StateView, StateWrite};
+use bbc_crypto::sig::{SigScheme, contexts, verify_signature};
+use bbc_state::{Account, Journaled, StateView, StateWrite};
 use bbc_types::encode::Canonical;
 use bbc_types::tx::{AuthError, MAX_TX_BYTES};
 use bbc_types::{Action, Address, Amount, Hash32, SignedTx};
@@ -94,8 +94,31 @@ pub fn max_bbc_outflow<S: StateView>(s: &S, tx: &SignedTx) -> Option<u128> {
         },
         a => a,
     };
+    let action = unwrap_wrappers(action);
     let out = match action {
         Action::Transfer { amount, .. } | Action::CallContract { value: amount, .. } => amount.0,
+        Action::Batch { actions } => {
+            let mut sum = 0u128;
+            for inner in actions {
+                let part = match inner {
+                    Action::Transfer { amount, .. }
+                    | Action::CallContract { value: amount, .. } => amount.0,
+                    Action::Native {
+                        module: modules::VAULT,
+                        method,
+                        args,
+                    } => vault::bbc_outflow_bound(*method, args),
+                    Action::Native {
+                        module,
+                        method,
+                        args,
+                    } => native::bbc_outflow_bound(s, &body.sender, *module, *method, args),
+                    _ => 0,
+                };
+                sum = sum.checked_add(part)?;
+            }
+            sum
+        }
         Action::Native {
             module: modules::VAULT,
             method,
@@ -287,6 +310,20 @@ pub enum TxError {
     /// A session-key transaction is not authorized (or a GRANT/REVOKE is malformed).
     #[error("session key: {0}")]
     Session(session::SessionError),
+    /// Agent-fork action or session method used before activation.
+    #[error("agent fork not active")]
+    AgentForkInactive,
+    /// `DelayUntil` and `height < valid_after`. Not permanent: resubmit later.
+    #[error("not yet valid: height {height} < valid_after {valid_after}")]
+    NotYetValid {
+        /// Current execution height.
+        height: u64,
+        /// First height at which the tx may be included.
+        valid_after: u64,
+    },
+    /// Sponsor authorization or funding failed.
+    #[error("sponsor: {0}")]
+    Sponsor(&'static str),
     /// The state is inconsistent (a protocol invariant failed); fail closed.
     #[error("internal state error")]
     Internal,
@@ -299,13 +336,75 @@ pub fn intrinsic_gas(tx: &SignedTx, encoded_len: usize) -> Result<u64, TxError> 
         .checked_add(gas::PER_BYTE.checked_mul(bytes).ok_or(TxError::Overflow)?)
         .and_then(|g| g.checked_add(gas::SIG_VERIFY))
         .ok_or(TxError::Overflow)?;
-    if tx.witness.public_key.is_some() || matches!(tx.body.action, Action::RotateKey { .. }) {
+    if tx.witness.public_key.is_some() || action_has_rotate(tx.body.action.executed()) {
         g = g.checked_add(gas::KEY_WRITE).ok_or(TxError::Overflow)?;
     }
-    if matches!(tx.body.action, Action::RotateKey { .. }) {
+    if action_has_rotate(tx.body.action.executed()) {
         g = g.checked_add(gas::ROTATION_POP).ok_or(TxError::Overflow)?;
     }
+    if let Action::Sponsored {
+        sponsor_public_key, ..
+    } = &tx.body.action
+    {
+        g = g.checked_add(gas::SIG_VERIFY).ok_or(TxError::Overflow)?;
+        if sponsor_public_key.is_some() {
+            g = g.checked_add(gas::KEY_WRITE).ok_or(TxError::Overflow)?;
+        }
+    }
     Ok(g)
+}
+
+fn action_has_rotate(a: &Action) -> bool {
+    match a {
+        Action::RotateKey { .. } => true,
+        Action::Batch { actions } => actions.iter().any(action_has_rotate),
+        Action::Sponsored { inner, .. } | Action::DelayUntil { inner, .. } => {
+            action_has_rotate(inner)
+        }
+        _ => false,
+    }
+}
+
+fn agent_fork(env: &BlockEnv) -> bool {
+    bbc_types::params::agent_fork_active_for_chain(env.chain_id, env.height)
+}
+
+/// Unwrap `DelayUntil` / `Sponsored` wrappers. Depth is bounded by decode rules.
+fn unwrap_wrappers(a: &Action) -> &Action {
+    a.executed()
+}
+
+fn sponsor_of(a: &Action) -> Option<&Action> {
+    match a {
+        Action::Sponsored { .. } => Some(a),
+        Action::DelayUntil { inner, .. } => sponsor_of(inner),
+        _ => None,
+    }
+}
+
+fn delay_of(a: &Action) -> Option<u64> {
+    match a {
+        Action::DelayUntil { valid_after, .. } => Some(*valid_after),
+        Action::Sponsored { inner, .. } => delay_of(inner),
+        _ => None,
+    }
+}
+
+fn action_value(a: &Action) -> Option<u128> {
+    match a {
+        Action::Transfer { amount, .. } | Action::CallContract { value: amount, .. } => {
+            Some(amount.0)
+        }
+        Action::Batch { actions } => {
+            let mut sum = 0u128;
+            for inner in actions {
+                sum = sum.checked_add(action_value(inner)?)?;
+            }
+            Some(sum)
+        }
+        Action::Sponsored { inner, .. } | Action::DelayUntil { inner, .. } => action_value(inner),
+        _ => Some(0),
+    }
 }
 
 /// `H("BBC/v1/contract-address", deployer ‖ salt ‖ code_hash)` (SPEC §5.6). Its own
@@ -347,13 +446,45 @@ pub fn apply_tx<S: StateWrite>(
     env: &BlockEnv,
     tx: &SignedTx,
 ) -> Result<Receipt, TxError> {
+    apply_tx_mode(state, env, tx, false)
+}
+
+/// Dry-run a transaction **without** checking signatures. Used only by
+/// `bbc_simulatePlan`. Never call this from block execution or admission.
+pub fn apply_tx_unsigned<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    tx: &SignedTx,
+) -> Result<Receipt, TxError> {
+    apply_tx_mode(state, env, tx, true)
+}
+
+fn apply_tx_mode<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    tx: &SignedTx,
+    skip_auth: bool,
+) -> Result<Receipt, TxError> {
     let mut j = Journaled::new(state);
     let mark = j.checkpoint();
-    let r = apply_tx_inner(&mut j, env, tx, tx.body.max_storage_deposit);
+    let r = apply_tx_inner(&mut j, env, tx, tx.body.max_storage_deposit, skip_auth);
     if r.is_err() {
         j.rollback(mark);
     }
     r
+}
+
+/// Build a dummy-witness tx for unsigned simulation. The witness is not valid
+/// and [`apply_tx`] will reject it; only [`apply_tx_unsigned`] accepts it.
+pub fn unsigned_signed_tx(body: bbc_types::TxBody) -> SignedTx {
+    SignedTx {
+        body,
+        witness: bbc_types::Witness {
+            scheme: bbc_crypto::sig::SigScheme::MlDsa65.id(),
+            public_key: None,
+            signature: Vec::new(),
+        },
+    }
 }
 
 /// Dry run for `bbc_simulate` / `bbc_estimateFee` (T3): how much storage deposit `tx`
@@ -369,7 +500,20 @@ pub fn storage_deposit_needed<S: StateWrite>(
 ) -> Result<u128, TxError> {
     let mut j = Journaled::new(state);
     let mark = j.checkpoint();
-    let r = apply_tx_inner(&mut j, env, tx, u128::MAX);
+    let r = apply_tx_inner(&mut j, env, tx, u128::MAX, false);
+    j.rollback(mark);
+    r.map(|r| r.storage_deposit_charged)
+}
+
+/// Same as [`storage_deposit_needed`] but skips signatures (unsigned simulation).
+pub fn storage_deposit_needed_unsigned<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    tx: &SignedTx,
+) -> Result<u128, TxError> {
+    let mut j = Journaled::new(state);
+    let mark = j.checkpoint();
+    let r = apply_tx_inner(&mut j, env, tx, u128::MAX, true);
     j.rollback(mark);
     r.map(|r| r.storage_deposit_charged)
 }
@@ -379,6 +523,7 @@ fn apply_tx_inner<S: StateWrite>(
     env: &BlockEnv,
     tx: &SignedTx,
     deposit_cap: u128,
+    skip_auth: bool,
 ) -> Result<Receipt, TxError> {
     let encoded_len = tx.to_canonical_bytes().len();
     if encoded_len > MAX_TX_BYTES {
@@ -388,43 +533,70 @@ fn apply_tx_inner<S: StateWrite>(
     if is_reserved_address(&body.sender) || is_reserved_address(&env.miner) {
         return Err(TxError::ReservedAddress);
     }
+    if body.action.requires_agent_fork() && !agent_fork(env) {
+        return Err(TxError::AgentForkInactive);
+    }
+    if let Some(valid_after) = delay_of(&body.action)
+        && env.height < valid_after
+    {
+        return Err(TxError::NotYetValid {
+            height: env.height,
+            valid_after,
+        });
+    }
+    let top = unwrap_wrappers(&body.action);
     // Auth module (session keys): an EXECUTE runs its inner action under the session key.
-    let session_call = match &body.action {
+    let session_call = match top {
         Action::Native {
             module: modules::AUTH,
             method,
             args,
         } => Some(session::parse(*method, args).map_err(TxError::Session)?),
+        Action::Batch { actions } => {
+            // A batch may GRANT/REVOKE; EXECUTE stays a top-level session tx.
+            for inner in actions {
+                if let Action::Native {
+                    module: modules::AUTH,
+                    method,
+                    args,
+                } = inner
+                {
+                    let call = session::parse(*method, args).map_err(TxError::Session)?;
+                    if matches!(call, session::Call::Execute(..)) {
+                        return Err(TxError::Unsupported);
+                    }
+                    if matches!(call, session::Call::Grant(_))
+                        && *method == session::methods::GRANT_EXT
+                        && !agent_fork(env)
+                    {
+                        return Err(TxError::AgentForkInactive);
+                    }
+                }
+            }
+            None
+        }
         _ => None,
     };
+    if let Some(session::Call::Grant(_)) = &session_call
+        && matches!(
+            top,
+            Action::Native {
+                method: session::methods::GRANT_EXT,
+                ..
+            }
+        )
+        && !agent_fork(env)
+    {
+        return Err(TxError::AgentForkInactive);
+    }
     let action: &Action = match &session_call {
         Some(session::Call::Execute(_, inner)) => inner,
-        _ => &body.action,
+        _ => top,
     };
-    match action {
-        Action::Transfer { to, .. } | Action::CallContract { contract: to, .. }
-            if is_reserved_address(to) =>
-        {
-            return Err(TxError::ReservedAddress);
-        }
-        _ => {}
+    if action.requires_agent_fork() && !agent_fork(env) {
+        return Err(TxError::AgentForkInactive);
     }
-    if let Action::Native {
-        module: modules::VAULT,
-        method,
-        args,
-    } = action
-    {
-        vault::check_static(*method, args)?;
-    }
-    if let Action::Native {
-        module: module @ (modules::TOKENS | modules::NFTS | modules::CHANNELS | modules::AGENTS),
-        method,
-        args,
-    } = action
-    {
-        native::Op::parse(*module, *method, args).map_err(TxError::Native)?;
-    }
+    check_action_static(j, action)?;
     if body.chain_id != env.chain_id {
         return Err(TxError::WrongChain);
     }
@@ -452,6 +624,11 @@ fn apply_tx_inner<S: StateWrite>(
             .map_err(TxError::Session)?
             .ok_or(TxError::Session(session::SessionError::NotFound))?;
         session_rec = Some((*id, rec));
+    } else if skip_auth {
+        // Unsigned simulation: bind the stored key if present; never register a new one.
+        if sender.auth_key.is_none() && tx.witness.public_key.is_none() {
+            // First-spend planning: KEY_WRITE is charged below when the account has no key.
+        }
     } else {
         match (&sender.auth_key, &tx.witness.public_key) {
             (Some((s, pk)), None) => {
@@ -488,28 +665,54 @@ fn apply_tx_inner<S: StateWrite>(
     let max_fee = u128::from(body.gas_limit)
         .checked_mul(body.max_fee_per_gas)
         .ok_or(TxError::Overflow)?;
-    let value = match action {
-        Action::Transfer { amount, .. } | Action::CallContract { value: amount, .. } => *amount,
-        _ => Amount::ZERO,
+    let value = Amount(action_value(action).ok_or(TxError::Overflow)?);
+    let sponsored = sponsor_of(&body.action);
+    let fee_payer = match sponsored {
+        Some(Action::Sponsored { fee_payer, .. }) => *fee_payer,
+        _ => body.sender,
     };
-    let needed = max_fee.checked_add(value.0).ok_or(TxError::Overflow)?;
-    if sender.balance.0 < needed {
+    if let Some(sp) = sponsored {
+        authorize_sponsor(j, env, tx, sp, max_fee, skip_auth)?;
+    }
+    // Sender covers value (and, when not sponsored, fees). Sponsor covers fees.
+    let sender_need = if sponsored.is_some() {
+        value.0
+    } else {
+        max_fee.checked_add(value.0).ok_or(TxError::Overflow)?
+    };
+    if sender.balance.0 < sender_need {
         return Err(TxError::InsufficientFunds);
     }
     let locked = maturity::locked_at(j, &body.sender, env.height);
-    if sender.balance.0.saturating_sub(locked) < needed {
+    if sender.balance.0.saturating_sub(locked) < sender_need {
         return Err(TxError::ImmatureCoinbase {
             locked,
-            spendable_from: maturity::spendable_from(j, &body.sender, sender.balance.0, needed),
+            spendable_from: maturity::spendable_from(
+                j,
+                &body.sender,
+                sender.balance.0,
+                sender_need,
+            ),
         });
+    }
+    if sponsored.is_some() {
+        let sponsor_acct = j.account(&fee_payer);
+        if sponsor_acct.balance.0 < max_fee {
+            return Err(TxError::Sponsor("insufficient funds"));
+        }
+        let slocked = maturity::locked_at(j, &fee_payer, env.height);
+        if sponsor_acct.balance.0.saturating_sub(slocked) < max_fee {
+            return Err(TxError::Sponsor("immature coinbase"));
+        }
     }
     let session_update = match &session_rec {
         None => None,
         Some((id, rec)) => {
-            let spend = needed
-                .checked_add(body.max_storage_deposit)
+            let spend = max_fee
+                .checked_add(value.0)
+                .and_then(|v| v.checked_add(body.max_storage_deposit))
                 .ok_or(TxError::Overflow)?;
-            let updated = session::authorize(
+            let updated = session::authorize_mode(
                 rec,
                 tx,
                 env.chain_id,
@@ -517,6 +720,7 @@ fn apply_tx_inner<S: StateWrite>(
                 env.height,
                 action,
                 spend,
+                skip_auth,
             )
             .map_err(TxError::Session)?;
             Some((*id, updated))
@@ -530,15 +734,15 @@ fn apply_tx_inner<S: StateWrite>(
         pop,
     } = action
     {
-        let (cur_s, cur_pk) = sender.auth_key.clone().ok_or(TxError::MissingKey)?;
-        let current = PublicKey::from_wire(cur_s, cur_pk).map_err(AuthError::from)?;
-        let new_key = PublicKey::from_wire(*new_s, public_key.clone()).map_err(AuthError::from)?;
-        let key = AccountKey::from_parts(body.sender, current, sender.key_epoch);
-        let rot = key.propose_rotation(new_key).map_err(AuthError::from)?;
-        rot.verify_pop(env.chain_id, &env.genesis_id, pop)
-            .map_err(AuthError::from)?;
-        sender.auth_key = Some((rot.new_key.scheme().id(), rot.new_key.as_bytes().to_vec()));
-        sender.key_epoch = rot.new_key_epoch;
+        apply_rotation(
+            env,
+            &mut sender,
+            body.sender,
+            *new_s,
+            public_key,
+            pop,
+            skip_auth,
+        )?;
     }
 
     // --- prepay the whole gas limit at the effective price; refund the rest below ---
@@ -546,11 +750,16 @@ fn apply_tx_inner<S: StateWrite>(
         .checked_mul(price)
         .ok_or(TxError::Overflow)?;
     sender.nonce = sender.nonce.checked_add(1).ok_or(TxError::Overflow)?;
-    sender.balance = sender
-        .balance
-        .checked_sub(Amount(prepay))
-        .ok_or(TxError::InsufficientFunds)?;
+    if sponsored.is_none() {
+        sender.balance = sender
+            .balance
+            .checked_sub(Amount(prepay))
+            .ok_or(TxError::InsufficientFunds)?;
+    }
     j.set_account(body.sender, sender);
+    if sponsored.is_some() {
+        debit(j, fee_payer, prepay)?;
+    }
     // An included session tx consumes its use and spend even if the action fails.
     if let Some((id, rec)) = &session_update {
         session::store_same_size(j, &body.sender, id, rec).map_err(|_| TxError::Internal)?;
@@ -722,6 +931,36 @@ fn apply_tx_inner<S: StateWrite>(
                 }
             }
         }
+        Action::Batch { actions } => {
+            let mut batch_status = TxStatus::Success;
+            for inner in actions {
+                match exec_leaf(
+                    j,
+                    env,
+                    body.sender,
+                    inner,
+                    &mut meter,
+                    &mut deposits,
+                    &mut contract_address_out,
+                    &mut events,
+                    skip_auth,
+                ) {
+                    Ok(TxStatus::Success) => {}
+                    Ok(failed) => {
+                        j.rollback(exec_mark);
+                        events.clear();
+                        contract_address_out = None;
+                        batch_status = failed;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            batch_status
+        }
+        Action::Sponsored { .. } | Action::DelayUntil { .. } => {
+            return Err(TxError::Internal);
+        }
     };
 
     // Defence in depth: whatever path moved funds, no account debited by this tx (the
@@ -751,7 +990,7 @@ fn apply_tx_inner<S: StateWrite>(
     let refund = u128::from(body.gas_limit.saturating_sub(gas_used))
         .checked_mul(price)
         .ok_or(TxError::Overflow)?;
-    credit(j, body.sender, refund)?;
+    credit(j, fee_payer, refund)?;
     let base_fee = u128::from(gas_used)
         .checked_mul(env.base_fee)
         .ok_or(TxError::Overflow)?;
@@ -785,6 +1024,276 @@ fn failure(e: VmError) -> ExecFailure {
         VmError::Revert(d) => ExecFailure::Revert(d),
         VmError::OutOfGas => ExecFailure::OutOfGas,
         other => ExecFailure::Failed(other.to_string()),
+    }
+}
+
+fn check_action_static<S: StateView>(j: &S, action: &Action) -> Result<(), TxError> {
+    let _ = j;
+    match action {
+        Action::Transfer { to, .. } | Action::CallContract { contract: to, .. }
+            if is_reserved_address(to) =>
+        {
+            Err(TxError::ReservedAddress)
+        }
+        Action::Batch { actions } => {
+            for inner in actions {
+                check_action_static(j, inner)?;
+            }
+            Ok(())
+        }
+        Action::Native {
+            module: modules::VAULT,
+            method,
+            args,
+        } => vault::check_static(*method, args).map_err(TxError::from),
+        Action::Native {
+            module: module @ (modules::TOKENS | modules::NFTS | modules::CHANNELS | modules::AGENTS),
+            method,
+            args,
+        } => native::Op::parse(*module, *method, args)
+            .map(|_| ())
+            .map_err(TxError::Native),
+        Action::Native {
+            module: modules::AUTH,
+            method,
+            args,
+        } => session::parse(*method, args)
+            .map(|_| ())
+            .map_err(TxError::Session),
+        Action::Sponsored { inner, .. } | Action::DelayUntil { inner, .. } => {
+            check_action_static(j, inner)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn authorize_sponsor<S: StateWrite>(
+    j: &mut Journaled<'_, S>,
+    env: &BlockEnv,
+    tx: &SignedTx,
+    sponsored: &Action,
+    max_fee: u128,
+    skip_auth: bool,
+) -> Result<(), TxError> {
+    let Action::Sponsored {
+        fee_payer,
+        max_sponsor_fee,
+        sponsor_scheme,
+        sponsor_public_key,
+        sponsor_signature,
+        inner,
+    } = sponsored
+    else {
+        return Err(TxError::Internal);
+    };
+    if is_reserved_address(fee_payer) {
+        return Err(TxError::ReservedAddress);
+    }
+    if *fee_payer == tx.body.sender {
+        return Err(TxError::Sponsor("fee payer is the sender"));
+    }
+    if max_fee > *max_sponsor_fee {
+        return Err(TxError::Sponsor("max fee above sponsor cap"));
+    }
+    let _ = inner;
+    if skip_auth {
+        return Ok(());
+    }
+    let scheme = SigScheme::from_id(*sponsor_scheme).map_err(AuthError::from)?;
+    let mut acct = j.account(fee_payer);
+    let pk = match (&acct.auth_key, sponsor_public_key) {
+        (Some((s, pk)), None) => {
+            if *s != *sponsor_scheme {
+                return Err(TxError::Sponsor("scheme mismatch"));
+            }
+            pk.clone()
+        }
+        (Some(_), Some(_)) => return Err(TxError::Sponsor("key already registered")),
+        (None, Some(pk)) => {
+            if Address::from_public_key(scheme, pk) != *fee_payer {
+                return Err(TxError::Sponsor("key mismatch"));
+            }
+            acct.auth_key = Some((scheme.id(), pk.clone()));
+            j.set_account(*fee_payer, acct);
+            pk.clone()
+        }
+        (None, None) => return Err(TxError::Sponsor("missing public key")),
+    };
+    let msg = tx
+        .body
+        .sponsor_signing_message(&env.genesis_id, scheme.id())
+        .ok_or(TxError::Internal)?;
+    verify_signature(
+        scheme,
+        &pk,
+        msg.as_bytes(),
+        contexts::SPONSOR_TX,
+        sponsor_signature,
+    )
+    .map_err(|_| TxError::Sponsor("bad signature"))?;
+    Ok(())
+}
+
+fn apply_rotation(
+    env: &BlockEnv,
+    sender: &mut Account,
+    sender_addr: Address,
+    new_s: u8,
+    public_key: &[u8],
+    pop: &[u8],
+    skip_auth: bool,
+) -> Result<(), TxError> {
+    let (cur_s, cur_pk) = sender.auth_key.clone().ok_or(TxError::MissingKey)?;
+    let current = PublicKey::from_wire(cur_s, cur_pk).map_err(AuthError::from)?;
+    let new_key = PublicKey::from_wire(new_s, public_key.to_vec()).map_err(AuthError::from)?;
+    let key = AccountKey::from_parts(sender_addr, current, sender.key_epoch);
+    let rot = key.propose_rotation(new_key).map_err(AuthError::from)?;
+    if !skip_auth {
+        rot.verify_pop(env.chain_id, &env.genesis_id, pop)
+            .map_err(AuthError::from)?;
+    }
+    sender.auth_key = Some((rot.new_key.scheme().id(), rot.new_key.as_bytes().to_vec()));
+    sender.key_epoch = rot.new_key_epoch;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_leaf<S: StateWrite>(
+    j: &mut Journaled<'_, S>,
+    env: &BlockEnv,
+    sender: Address,
+    action: &Action,
+    meter: &mut GasMeter,
+    deposits: &mut deposit::DepositMeter,
+    contract_address_out: &mut Option<Address>,
+    events: &mut Vec<Event>,
+    skip_auth: bool,
+) -> Result<TxStatus, TxError> {
+    match action {
+        Action::Transfer { to, amount } => {
+            debit(j, sender, amount.0)?;
+            credit(j, *to, amount.0)?;
+            Ok(TxStatus::Success)
+        }
+        Action::RotateKey {
+            scheme,
+            public_key,
+            pop,
+        } => {
+            let mut acct = j.account(&sender);
+            apply_rotation(env, &mut acct, sender, *scheme, public_key, pop, skip_auth)?;
+            j.set_account(sender, acct);
+            Ok(TxStatus::Success)
+        }
+        Action::Native {
+            module: modules::AUTH,
+            method,
+            args,
+        } => {
+            let call = session::parse(*method, args).map_err(TxError::Session)?;
+            if matches!(call, session::Call::Execute(..)) {
+                return Err(TxError::Unsupported);
+            }
+            meter
+                .charge(native::gas::writes(1))
+                .map_err(|_| TxError::GasLimitTooLow)?;
+            match session::exec(j, deposits, &sender, env.height, &call) {
+                Ok(_) => Ok(TxStatus::Success),
+                Err(_) if deposits.exceeded => {
+                    Ok(TxStatus::Failed(ExecFailure::StorageDepositLimit))
+                }
+                Err(e) if e.is_state_dependent() => Ok(TxStatus::Failed(ExecFailure::Failed(
+                    format!("native 6: {e}"),
+                ))),
+                Err(e) => Err(TxError::Native(e)),
+            }
+        }
+        Action::Native {
+            module,
+            method,
+            args,
+        } => {
+            if matches!(
+                *module,
+                modules::TOKENS | modules::NFTS | modules::CHANNELS | modules::AGENTS
+            ) {
+                let op = native::Op::parse(*module, *method, args).map_err(TxError::Native)?;
+                meter
+                    .charge(op.gas())
+                    .map_err(|_| TxError::GasLimitTooLow)?;
+                let mut ctx = native::Ctx {
+                    state: &mut *j,
+                    deposits,
+                    payer: sender,
+                    caller: sender,
+                    env,
+                };
+                match op.exec(&mut ctx) {
+                    Ok(_) => Ok(TxStatus::Success),
+                    Err(_) if deposits.exceeded => {
+                        Ok(TxStatus::Failed(ExecFailure::StorageDepositLimit))
+                    }
+                    Err(e) if e.is_state_dependent() => Ok(TxStatus::Failed(ExecFailure::Failed(
+                        format!("native {module}: {e}"),
+                    ))),
+                    Err(e) => Err(TxError::Native(e)),
+                }
+            } else {
+                if *module != modules::VAULT {
+                    return Err(TxError::Unsupported);
+                }
+                meter
+                    .charge(gas::VAULT_OP)
+                    .map_err(|_| TxError::GasLimitTooLow)?;
+                match vault::call(
+                    j,
+                    &sender,
+                    *method,
+                    args,
+                    env.height,
+                    env.vault_warmup_blocks,
+                    env.vault_unbonding_blocks,
+                ) {
+                    Ok(()) => Ok(TxStatus::Success),
+                    Err(e) if e.is_state_dependent() => Ok(TxStatus::Failed(ExecFailure::Vault(e))),
+                    Err(e) => Err(TxError::Vault(e)),
+                }
+            }
+        }
+        Action::DeployContract {
+            code,
+            init_args,
+            salt,
+        } => match deploy(j, env, &sender, code, init_args, salt, meter, deposits) {
+            _ if deposits.exceeded => Ok(TxStatus::Failed(ExecFailure::StorageDepositLimit)),
+            Ok((addr, ev)) => {
+                *contract_address_out = Some(addr);
+                events.extend(ev);
+                Ok(TxStatus::Success)
+            }
+            Err(e) => Ok(TxStatus::Failed(failure(e))),
+        },
+        Action::CallContract {
+            contract,
+            value,
+            entry,
+            args,
+        } => {
+            let code_hash = j.account(contract).code_hash.ok_or(TxError::NoContract)?;
+            let entry = core::str::from_utf8(entry).map_err(|_| TxError::BadEntry)?;
+            let code = j.code(&code_hash).ok_or(TxError::Internal)?;
+            match call_contract(
+                j, env, &sender, contract, *value, &code, entry, args, meter, deposits,
+            ) {
+                _ if deposits.exceeded => Ok(TxStatus::Failed(ExecFailure::StorageDepositLimit)),
+                Ok((ev, _)) => {
+                    events.extend(ev);
+                    Ok(TxStatus::Success)
+                }
+                Err(e) => Ok(TxStatus::Failed(failure(e))),
+            }
+        }
+        _ => Err(TxError::Unsupported),
     }
 }
 

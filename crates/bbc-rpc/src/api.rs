@@ -6,6 +6,7 @@ use crate::backend::{
     MAX_LOGS_PER_PAGE, StateBackend,
 };
 use crate::{Kind, Method, Param, ParamType, errors, fees, method};
+use bbc_types::encode::Canonical;
 use bbc_types::tx::{MAX_ARGS_BYTES, MAX_ENTRY_BYTES, MAX_TX_BYTES};
 use bbc_types::{Address, Hash32, Network, SignedTx};
 use serde::Serialize;
@@ -191,7 +192,7 @@ pub fn call_cost(name: &str, params: &Value) -> Option<u32> {
         && Params::parse(m, params)
             .ok()
             .is_some_and(|p| p.get("tx").is_some());
-    if has_tx {
+    if has_tx || name == "bbc_simulatePlan" {
         let sim = crate::method("bbc_simulate").map_or(m.cost, |s| s.cost);
         return Some(m.cost.max(sim));
     }
@@ -547,6 +548,19 @@ impl Api {
                 let tx = self.tx(&p)?;
                 let _slot = self.sim_slot()?;
                 to_json(&b.simulate(&tx))
+            }
+            "bbc_simulatePlan" => {
+                let (_, v) = p.get("body").ok_or(RpcError::param("body", "required"))?;
+                let bytes = parse_hex("body", v, MAX_TX_BYTES)?;
+                let body = bbc_types::TxBody::from_canonical_bytes(&bytes).map_err(|_| {
+                    RpcError::param("body", "not a canonical unsigned transaction body")
+                })?;
+                let _slot = self.sim_slot()?;
+                to_json(&b.simulate_unsigned(&body))
+            }
+            "bbc_getContractMetadata" => {
+                let addr = self.req_address(&p, "address")?;
+                to_json(&b.contract_metadata(&addr).map_err(backend_err)?)
             }
             "bbc_call" => {
                 let addr = self.req_address(&p, "address")?;

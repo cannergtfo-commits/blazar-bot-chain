@@ -837,14 +837,36 @@ async fn rest_handler(
 struct SseState {
     api: Api,
     last: Option<u64>,
+    last_id: Option<bbc_types::Hash32>,
     poll: Duration,
     deadline: tokio::time::Instant,
+    contract: Option<String>,
+    topic: Option<String>,
+    pending: std::collections::VecDeque<Event>,
     _permit: OwnedSemaphorePermit,
+}
+
+fn parse_topic(s: &str) -> Option<bbc_types::Hash32> {
+    let h = s.strip_prefix("0x").unwrap_or(s);
+    if h.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, chunk) in out.iter_mut().zip(h.as_bytes().chunks(2)) {
+        let hex = std::str::from_utf8(chunk).ok()?;
+        *slot = u8::from_str_radix(hex, 16).ok()?;
+    }
+    Some(bbc_types::Hash32(out))
+}
+
+fn bbc_rpc_parse_addr(network: &bbc_types::Network, s: &str) -> Option<bbc_types::Address> {
+    bbc_types::Address::decode(s, *network).ok()
 }
 
 async fn sse_handler(
     State(s): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
     let cost = method("bbc_subscribe").map_or(5, |m| m.cost);
     // Never the mining budget, so forwarding headers do not matter here.
@@ -857,26 +879,54 @@ async fn sse_handler(
     let Ok(permit) = s.sse.clone().try_acquire_owned() else {
         return rest_error(&RpcError::new(errors::UNAVAILABLE, "too many streams"));
     };
+    let contract = query.get("contract").cloned();
+    let topic = query.get("topic").cloned();
     let st = SseState {
         api: s.api.clone(),
         last: None,
+        last_id: None,
         poll: s.sse_poll,
         deadline: tokio::time::Instant::now()
             .checked_add(s.sse_max_lifetime)
             .unwrap_or_else(tokio::time::Instant::now),
+        contract,
+        topic,
+        pending: std::collections::VecDeque::new(),
         _permit: permit,
     };
     let stream = futures_util::stream::unfold(st, |mut st| async move {
         loop {
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok::<Event, Infallible>(ev), st));
+            }
             if tokio::time::Instant::now() >= st.deadline {
                 return None;
             }
             let backend = st.api.backend().clone();
-            let head = tokio::task::spawn_blocking(move || backend.head())
-                .await
-                .ok()?;
-            if st.last != Some(head.height) {
+            let head = tokio::task::spawn_blocking({
+                let backend = backend.clone();
+                move || backend.head()
+            })
+            .await
+            .ok()?;
+            let height_changed = st.last != Some(head.height);
+            let id_changed = st.last_id.as_ref() != Some(&head.id);
+            if height_changed || id_changed {
+                if let (Some(prev_h), Some(prev_id)) = (st.last, st.last_id)
+                    && (head.height < prev_h || (head.height == prev_h && head.id != prev_id))
+                {
+                    let data = json!({
+                        "type": "reorg",
+                        "from_height": prev_h,
+                        "from_id": prev_id.to_hex(),
+                        "to_height": head.height,
+                        "to_id": head.id.to_hex(),
+                    });
+                    st.pending
+                        .push_back(Event::default().event("reorg").data(data.to_string()));
+                }
                 st.last = Some(head.height);
+                st.last_id = Some(head.id);
                 let data = json!({
                     "type": "head",
                     "height": head.height,
@@ -885,8 +935,33 @@ async fn sse_handler(
                     "gas_used": head.gas_used,
                     "timestamp": head.timestamp,
                 });
-                let ev = Event::default().event("head").data(data.to_string());
-                return Some((Ok::<Event, Infallible>(ev), st));
+                st.pending
+                    .push_back(Event::default().event("head").data(data.to_string()));
+                if (st.contract.is_some() || st.topic.is_some()) && head.height > 0 {
+                    let q = crate::backend::LogQuery {
+                        from_height: head.height,
+                        to_height: head.height,
+                        start: crate::backend::LogPos {
+                            height: head.height,
+                            tx: 0,
+                            log: 0,
+                        },
+                        contract: st
+                            .contract
+                            .as_ref()
+                            .and_then(|c| bbc_rpc_parse_addr(&backend.params().network, c)),
+                        topic: st.topic.as_ref().and_then(|t| parse_topic(t)),
+                        limit: 100,
+                    };
+                    if let Ok(page) = backend.logs(&q) {
+                        for log in page.items {
+                            let data = serde_json::to_value(&log).unwrap_or(json!({}));
+                            st.pending
+                                .push_back(Event::default().event("log").data(data.to_string()));
+                        }
+                    }
+                }
+                continue;
             }
             tokio::time::sleep(st.poll).await;
         }

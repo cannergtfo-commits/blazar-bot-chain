@@ -81,6 +81,13 @@ is committed at OPEN/JOIN. On-chain WASM re-execution of a disputed move is defe
 `1 REGISTER(name(1..=64) manifest[32] endpoint(empty or https://…, ≤ 256))`,
 `2 REVOKE()` (one-way), `3 GET(owner)`. Self-asserted and **untrusted**.
 
+## Module 6 extensions (agent fork)
+
+After the agent-features fork (regtest height 1; mainnet/testnet unset):
+`4 GRANT_EXT` is GRANT plus `max_fee_per_gas u128` after the scopes (`0` rejected).
+Scope tag 6 is `ContractEntry(addr, entry)`: the session may call only that entry
+unless a whole-contract `Contract(addr)` scope is also present.
+
 ## Holdings
 `bbc_getTokenBalances` lists module 1 balances then module 2 holdings of an address
 (owner-first key ranges; cursor `<module>-<hex>`). Names/symbols are untrusted text.

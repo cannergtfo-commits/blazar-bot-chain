@@ -58,6 +58,9 @@ pub mod methods {
     pub const REVOKE: u32 = 2;
     /// `session_id[32] ‖ inner Action (canonical)`.
     pub const EXECUTE: u32 = 3;
+    /// Same as GRANT plus `max_fee_per_gas u128` after the scopes (agent fork).
+    /// `0` is rejected (fail closed). Scope tag 6 (`ContractEntry`) is allowed.
+    pub const GRANT_EXT: u32 = 4;
 }
 
 /// Max scopes per session.
@@ -107,13 +110,19 @@ pub enum SessionError {
     /// Session signature does not verify.
     #[error("bad session signature")]
     BadSignature,
+    /// `max_fee_per_gas` of the tx is above the session ceiling.
+    #[error("session max fee exceeded")]
+    FeeTooHigh,
+    /// GRANT_EXT / ContractEntry used before the agent fork.
+    #[error("session extension requires the agent fork")]
+    NeedsFork,
     /// Malformed stored record (fail closed).
     #[error("invalid session state")]
     BadState,
 }
 
 /// One allowlist entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     /// `1 ‖ addr`: `CallContract` to this contract.
     Contract(Address),
@@ -131,6 +140,9 @@ pub enum Scope {
     /// session may mint, transfer, burn or offer per period (review R2-1). A session
     /// without an `ItemCap` for a collection can't touch its items.
     ItemCap([u8; 32], u128),
+    /// `6 ‖ addr[32] ‖ entry (u8 len ‖ bytes)`: `CallContract` to this contract and
+    /// entry only (agent fork). A `Contract(addr)` scope still allows every entry.
+    ContractEntry(Address, Vec<u8>),
 }
 
 impl Scope {
@@ -145,6 +157,21 @@ impl Scope {
             3 => Scope::Recipient(Address(r.b32()?)),
             4 => Scope::TokenCap(r.b32()?, r.u128()?),
             5 => Scope::ItemCap(r.b32()?, r.u128()?),
+            6 => {
+                let addr = Address(r.b32()?);
+                let n = usize::from(r.u8()?);
+                if n == 0 || n > 64 {
+                    return None;
+                }
+                let entry = r.bytes(n)?.to_vec();
+                if !entry
+                    .iter()
+                    .all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                {
+                    return None;
+                }
+                Scope::ContractEntry(addr, entry)
+            }
             _ => return None,
         })
     }
@@ -173,12 +200,27 @@ impl Scope {
                 v.extend_from_slice(coll);
                 put_u128(v, *cap);
             }
+            Scope::ContractEntry(a, entry) => {
+                v.push(6);
+                v.extend_from_slice(&a.0);
+                v.push(u8::try_from(entry.len()).unwrap_or(u8::MAX));
+                v.extend_from_slice(entry);
+            }
         }
     }
     fn valid(&self) -> bool {
         match self {
             Scope::Contract(a) | Scope::Recipient(a) => {
                 *a != Address([0; 32]) && !is_reserved_address(a)
+            }
+            Scope::ContractEntry(a, entry) => {
+                *a != Address([0; 32])
+                    && !is_reserved_address(a)
+                    && !entry.is_empty()
+                    && entry.len() <= 64
+                    && entry
+                        .iter()
+                        .all(|c| c.is_ascii_alphanumeric() || *c == b'_')
             }
             Scope::Module(m, f) => {
                 (native::TOKENS..=native::AGENTS).contains(m)
@@ -204,6 +246,8 @@ pub struct Session {
     pub scopes: Vec<Scope>,
     /// Amounts used this period, one per `TokenCap` / `ItemCap` scope (in scope order).
     pub cap_spent: Vec<u128>,
+    /// Ceiling on `tx.max_fee_per_gas`. [`u128::MAX`] means no extra ceiling (v1 GRANT).
+    pub max_fee_per_gas: u128,
 }
 
 /// What a cap scope limits.
@@ -244,6 +288,14 @@ impl Session {
         for t in &self.cap_spent {
             put_u128(&mut v, *t);
         }
+        if self.max_fee_per_gas != u128::MAX
+            || self
+                .scopes
+                .iter()
+                .any(|s| matches!(s, Scope::ContractEntry(..)))
+        {
+            put_u128(&mut v, self.max_fee_per_gas);
+        }
         v
     }
     /// Strict decode.
@@ -268,6 +320,14 @@ impl Session {
         let cap_spent = (0..cap_count(&scopes))
             .map(|_| r.u128())
             .collect::<Option<Vec<_>>>()?;
+        let needs_ext = scopes.iter().any(|s| matches!(s, Scope::ContractEntry(..)));
+        let max_fee_per_gas = if r.remaining() == 16 {
+            r.u128()?
+        } else if needs_ext {
+            return None;
+        } else {
+            u128::MAX
+        };
         r.done().then_some(Session {
             scheme,
             pk,
@@ -279,6 +339,7 @@ impl Session {
             spent,
             scopes,
             cap_spent,
+            max_fee_per_gas,
         })
     }
 }
@@ -343,7 +404,8 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
     let mut r = Rd::new(args);
     let bad = SessionError::BadArgs;
     let c = match method {
-        methods::GRANT => {
+        methods::GRANT | methods::GRANT_EXT => {
+            let ext = method == methods::GRANT_EXT;
             let salt = r.b32().ok_or(bad.clone())?;
             let scheme = r.u8().ok_or(bad.clone())?;
             let pk = r.medium().ok_or(bad.clone())?.to_vec();
@@ -363,6 +425,9 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
             let mut scopes: Vec<Scope> = Vec::with_capacity(n);
             for _ in 0..n {
                 let s = Scope::parse(&mut r).ok_or(bad.clone())?;
+                if !ext && matches!(s, Scope::ContractEntry(..)) {
+                    return Err(bad);
+                }
                 let key = cap_of(&s).map(|(k, _)| k);
                 let dup_token = |x: &Scope| key.is_some() && cap_of(x).map(|(k, _)| k) == key;
                 if !s.valid() || scopes.contains(&s) || scopes.iter().any(dup_token) {
@@ -370,6 +435,15 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
                 }
                 scopes.push(s);
             }
+            let max_fee_per_gas = if ext {
+                let m = r.u128().ok_or(bad.clone())?;
+                if m == 0 {
+                    return Err(bad);
+                }
+                m
+            } else {
+                u128::MAX
+            };
             let cap_spent = vec![0; cap_count(&scopes)];
             let key = PublicKey::from_wire(scheme, pk.clone()).map_err(|_| SessionError::BadKey)?;
             if !key.scheme().is_active() {
@@ -388,6 +462,7 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
                     spent: 0,
                     scopes,
                     cap_spent,
+                    max_fee_per_gas,
                 },
             }))
         }
@@ -411,6 +486,19 @@ pub fn parse(method: u32, args: &[u8]) -> Result<Call, SessionError> {
 fn static_scope(a: &Action) -> Result<(), SessionError> {
     match a {
         Action::Transfer { .. } | Action::CallContract { .. } => Ok(()),
+        Action::Batch { actions } => {
+            if actions.is_empty() {
+                return Err(SessionError::OutOfScope);
+            }
+            for inner in actions {
+                static_scope(inner)?;
+            }
+            Ok(())
+        }
+        Action::DelayUntil { inner, .. } => static_scope(inner),
+        Action::Sponsored { .. } | Action::RotateKey { .. } | Action::DeployContract { .. } => {
+            Err(SessionError::OutOfScope)
+        }
         Action::Native {
             module,
             method,
@@ -525,7 +613,14 @@ fn effects(account: &Address, op: &native::Op) -> Effects {
 fn in_scope(s: &Session, account: &Address, a: &Action) -> bool {
     match a {
         Action::Transfer { to, .. } => s.scopes.contains(&Scope::Recipient(*to)),
-        Action::CallContract { contract, .. } => s.scopes.contains(&Scope::Contract(*contract)),
+        Action::CallContract {
+            contract, entry, ..
+        } => s.scopes.contains(&Scope::Contract(*contract))
+            || s.scopes.iter().any(
+                |sc| matches!(sc, Scope::ContractEntry(addr, e) if addr == contract && e == entry),
+            ),
+        Action::Batch { actions } => actions.iter().all(|inner| in_scope(s, account, inner)),
+        Action::DelayUntil { inner, .. } => in_scope(s, account, inner),
         Action::Native {
             module,
             method,
@@ -548,6 +643,16 @@ fn in_scope(s: &Session, account: &Address, a: &Action) -> bool {
 
 /// Add the inner action's capped amounts (tokens, items) to the period's usage.
 fn charge_caps(n: &mut Session, account: &Address, a: &Action) -> Result<(), SessionError> {
+    match a {
+        Action::Batch { actions } => {
+            for inner in actions {
+                charge_caps(n, account, inner)?;
+            }
+            return Ok(());
+        }
+        Action::DelayUntil { inner, .. } => return charge_caps(n, account, inner),
+        _ => {}
+    }
     let Action::Native {
         module,
         method,
@@ -587,7 +692,22 @@ pub fn authorize(
     inner: &Action,
     spend: u128,
 ) -> Result<Session, SessionError> {
-    if tx.witness.public_key.is_some() || tx.witness.scheme != s.scheme {
+    authorize_mode(s, tx, chain_id, genesis, height, inner, spend, false)
+}
+
+/// [`authorize`], optionally skipping the session signature (unsigned simulation only).
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_mode(
+    s: &Session,
+    tx: &SignedTx,
+    chain_id: u32,
+    genesis: &bbc_types::Hash32,
+    height: u64,
+    inner: &Action,
+    spend: u128,
+    skip_sig: bool,
+) -> Result<Session, SessionError> {
+    if !skip_sig && (tx.witness.public_key.is_some() || tx.witness.scheme != s.scheme) {
         return Err(SessionError::BadWitness);
     }
     if tx.body.chain_id != chain_id {
@@ -603,16 +723,21 @@ pub fn authorize(
     if !in_scope(s, &account, inner) {
         return Err(SessionError::OutOfScope);
     }
-    let scheme = SigScheme::from_id(s.scheme).map_err(|_| SessionError::BadKey)?;
-    let msg = tx.body.signing_message_for(genesis, s.scheme);
-    verify_signature(
-        scheme,
-        &s.pk,
-        msg.as_bytes(),
-        contexts::SESSION_TX,
-        &tx.witness.signature,
-    )
-    .map_err(|_| SessionError::BadSignature)?;
+    if tx.body.max_fee_per_gas > s.max_fee_per_gas {
+        return Err(SessionError::FeeTooHigh);
+    }
+    if !skip_sig {
+        let scheme = SigScheme::from_id(s.scheme).map_err(|_| SessionError::BadKey)?;
+        let msg = tx.body.signing_message_for(genesis, s.scheme);
+        verify_signature(
+            scheme,
+            &s.pk,
+            msg.as_bytes(),
+            contexts::SESSION_TX,
+            &tx.witness.signature,
+        )
+        .map_err(|_| SessionError::BadSignature)?;
+    }
     let mut n = s.clone();
     let idx = height
         .checked_div(s.period_blocks)

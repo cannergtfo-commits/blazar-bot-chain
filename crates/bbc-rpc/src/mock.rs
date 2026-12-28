@@ -130,6 +130,15 @@ pub fn rejection(e: &TxError) -> Rejection {
         TxError::Vault(v) => ("VaultRejected", Some(json!(v.to_string()))),
         TxError::Native(n) => ("NativeRejected", Some(json!(n.to_string()))),
         TxError::Session(e) => ("SessionRejected", Some(json!(e.to_string()))),
+        TxError::AgentForkInactive => ("AgentForkInactive", None),
+        TxError::NotYetValid {
+            height,
+            valid_after,
+        } => (
+            "NotYetValid",
+            Some(json!({ "height": height, "valid_after": valid_after })),
+        ),
+        TxError::Sponsor(why) => ("SponsorRejected", Some(json!(why))),
         TxError::Internal => ("Internal", None),
     };
     Rejection {
@@ -339,6 +348,10 @@ impl MockBackend {
     }
 
     fn simulate_locked(&self, g: &Inner, tx: &SignedTx) -> Simulation {
+        self.simulate_locked_mode(g, tx, false)
+    }
+
+    fn simulate_locked_mode(&self, g: &Inner, tx: &SignedTx, unsigned: bool) -> Simulation {
         let env = self.env(&g.head);
         let mut sandbox = g.state.clone();
         let txid = tx.body.txid();
@@ -354,8 +367,17 @@ impl MockBackend {
         touched.sort();
         touched.dedup();
         let before: Vec<_> = touched.iter().map(|a| sandbox.account(a)).collect();
-        let needed = bbc_runtime::storage_deposit_needed(&mut sandbox, &env, tx).unwrap_or(0);
-        match apply_tx(&mut sandbox, &env, tx) {
+        let needed = if unsigned {
+            bbc_runtime::storage_deposit_needed_unsigned(&mut sandbox, &env, tx).unwrap_or(0)
+        } else {
+            bbc_runtime::storage_deposit_needed(&mut sandbox, &env, tx).unwrap_or(0)
+        };
+        let applied = if unsigned {
+            bbc_runtime::apply_tx_unsigned(&mut sandbox, &env, tx)
+        } else {
+            apply_tx(&mut sandbox, &env, tx)
+        };
+        match applied {
             Ok(r) => {
                 let state_diff = touched
                     .iter()
@@ -533,6 +555,26 @@ impl StateBackend for MockBackend {
     fn simulate(&self, tx: &SignedTx) -> Simulation {
         let g = self.lock();
         self.simulate_locked(&g, tx)
+    }
+
+    fn simulate_unsigned(&self, body: &bbc_types::TxBody) -> Simulation {
+        let g = self.lock();
+        let tx = bbc_runtime::unsigned_signed_tx(body.clone());
+        self.simulate_locked_mode(&g, &tx, true)
+    }
+
+    fn contract_metadata(&self, addr: &Address) -> Result<ContractMetadata, BackendError> {
+        let g = self.lock();
+        let acct = g.state.account(addr);
+        let Some(hash) = acct.code_hash else {
+            return Err(BackendError::NotFound);
+        };
+        let code = g.state.code(&hash).ok_or(BackendError::NotFound)?;
+        Ok(crate::backend::parse_contract_metadata(
+            &self.addr(addr),
+            &hash.to_hex(),
+            &code,
+        ))
     }
 
     fn call(
