@@ -1,0 +1,17 @@
+[package]
+name = "bbc-agent-common"
+description = "Shared helpers for BBC agent contracts: encoding, native-module pulls, CEI payouts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+bbc-contract-sdk.workspace = true
+
+[lints]
+workspace = true

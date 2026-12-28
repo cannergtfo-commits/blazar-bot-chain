@@ -1,0 +1,21 @@
+[package]
+name = "bbc-agent-regtest"
+description = "In-process regtest: deploy agent contracts with signed txs (simulate first)"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+bbc-crypto = { workspace = true, features = ["signing", "deterministic-signing"] }
+bbc-node = { path = "../../crates/bbc-node" }
+bbc-runtime.workspace = true
+bbc-types.workspace = true
+bbc-vm.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[test]]
+name = "regtest"
+path = "regtest.rs"
+
+[lints]
+workspace = true

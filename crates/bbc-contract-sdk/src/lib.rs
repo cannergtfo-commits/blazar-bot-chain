@@ -125,6 +125,16 @@ pub trait Host {
     fn return_data(&self, buf: &mut [u8]) -> Result<usize>;
     /// Domain-separated SHA3-256 (tag `BBC/v1/contract-hash`).
     fn hash(&self, data: &[u8]) -> [u8; 32];
+    /// Verify a signature (`verify_sig` host import). Returns `true` only when the
+    /// signature is valid. Hosts that cannot verify fail closed (`false`).
+    ///
+    /// Default keeps existing [`Host`] impls compiling; the on-chain wasm host and
+    /// test hosts override it. Needed so contracts can check off-chain vouchers
+    /// and signed facts without duplicating ML-DSA.
+    fn verify_sig(&self, scheme: u8, pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+        let _ = (scheme, pk, msg, ctx, sig);
+        false
+    }
 }
 
 /// Build a topic from a short ASCII name (zero padded, truncated at 32 bytes).

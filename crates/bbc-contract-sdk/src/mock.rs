@@ -162,6 +162,9 @@ impl Host for MockHost {
         }
         out
     }
+    fn verify_sig(&self, _scheme: u8, _pk: &[u8], _msg: &[u8], _ctx: &[u8], _sig: &[u8]) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -52,6 +52,7 @@ step "contracts workspace (guest wasm)"
     && cargo clippy --workspace --all-targets --locked -- -D warnings \
     && cargo test --workspace --locked )
 step "contract fixtures reproducible"; scripts/build-contracts.sh --check
+step "agent contract fixtures reproducible"; scripts/build-agent-contracts.sh --check
 step "e2e harness (tests/e2e, own workspace): fmt + clippy"
 ( cd tests/e2e && cargo fmt -- --check \
     && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../../target}/harness" \
