@@ -624,7 +624,7 @@ pub struct AccountInfo {
     pub locked: String,
     /// `balance - locked`: what a tx sent now may spend (decimal string, base units).
     pub spendable: String,
-    /// Code hash of a contract account (`H("BBC/v1/code-hash", wasm)`, hex), else `null`.
+    /// Code hash of a contract account (`H("BBC/v1/contract-code", wasm)`, hex), else `null`.
     /// The contract's address commits to it (`contract_address(deployer, salt,
     /// code_hash)`) and contract code is immutable, so a client can check "this address
     /// runs exactly that wasm" by comparing it with the hash of the reviewed build
@@ -705,6 +705,107 @@ pub struct Simulation {
     pub revert_data: Option<String>,
     /// Account changes.
     pub state_diff: Vec<AccountDiff>,
+}
+
+/// Wasm custom section name for advisory contract metadata.
+pub const ABI_SECTION: &str = "bbc.abi";
+/// Max `bbc.abi` section bytes parsed by RPC.
+pub const MAX_ABI_BYTES: usize = 16 * 1024;
+/// Max JSON object keys accepted in `bbc.abi`.
+pub const MAX_ABI_KEYS: usize = 32;
+/// Max UTF-8 bytes of any string value nested in `bbc.abi`.
+pub const MAX_ABI_STRING: usize = 1024;
+/// Max JSON nesting depth in `bbc.abi`.
+pub const MAX_ABI_DEPTH: usize = 6;
+
+/// Advisory contract metadata from the `bbc.abi` custom section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContractMetadata {
+    /// Contract address.
+    pub address: String,
+    /// Code hash (`H("BBC/v1/contract-code", wasm)`).
+    pub code_hash: String,
+    /// Whether a `bbc.abi` section was present.
+    pub present: bool,
+    /// Parsed JSON object when the section is valid and within limits.
+    pub abi: Option<serde_json::Value>,
+    /// Optional source hash from the ABI (`source_hash` field), 64 lowercase hex.
+    pub source_hash: Option<String>,
+    /// Parse error if the section is present but not usable. Untrusted contract data.
+    pub parse_error: Option<String>,
+}
+
+fn abi_value_ok(v: &serde_json::Value, depth: usize) -> bool {
+    if depth > MAX_ABI_DEPTH {
+        return false;
+    }
+    match v {
+        serde_json::Value::String(s) => s.len() <= MAX_ABI_STRING,
+        serde_json::Value::Array(a) => {
+            a.len() <= 64 && a.iter().all(|x| abi_value_ok(x, depth.saturating_add(1)))
+        }
+        serde_json::Value::Object(m) => {
+            m.len() <= MAX_ABI_KEYS
+                && m.iter()
+                    .all(|(k, x)| k.len() <= 64 && abi_value_ok(x, depth.saturating_add(1)))
+        }
+        _ => true,
+    }
+}
+
+fn valid_source_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Parse `bbc.abi` from stored wasm. Never fails the contract; a bad section is
+/// reported in `parse_error`. Strings are untrusted chain data.
+pub fn parse_contract_metadata(address: &str, code_hash: &str, code: &[u8]) -> ContractMetadata {
+    let sections = bbc_vm::custom_sections(code, ABI_SECTION);
+    let fail = |why: &str| ContractMetadata {
+        address: address.to_string(),
+        code_hash: code_hash.to_string(),
+        present: true,
+        abi: None,
+        source_hash: None,
+        parse_error: Some(why.to_string()),
+    };
+    match sections.as_slice() {
+        [] => ContractMetadata {
+            address: address.to_string(),
+            code_hash: code_hash.to_string(),
+            present: false,
+            abi: None,
+            source_hash: None,
+            parse_error: None,
+        },
+        [data] => {
+            if data.len() > MAX_ABI_BYTES {
+                return fail("bbc.abi too large");
+            }
+            match serde_json::from_slice::<serde_json::Value>(data) {
+                Ok(v) if v.is_object() && abi_value_ok(&v, 0) => {
+                    let source_hash = match v.get("source_hash") {
+                        None => None,
+                        Some(serde_json::Value::String(s)) if valid_source_hash(s) => {
+                            Some(s.clone())
+                        }
+                        Some(_) => return fail("source_hash must be 64 lowercase hex"),
+                    };
+                    ContractMetadata {
+                        address: address.to_string(),
+                        code_hash: code_hash.to_string(),
+                        present: true,
+                        abi: Some(v),
+                        source_hash,
+                        parse_error: None,
+                    }
+                }
+                Ok(_) => fail("bbc.abi must be a bounded JSON object"),
+                Err(_) => fail("bbc.abi is not valid JSON"),
+            }
+        }
+        _ => fail("duplicate bbc.abi section"),
+    }
 }
 
 /// View-call result.
@@ -938,6 +1039,30 @@ pub trait StateBackend: Send + Sync + 'static {
     ) -> Result<HoldingsPage, BackendError>;
     /// Dry-run `tx` on a sandbox copy of head state. Must never mutate real state.
     fn simulate(&self, tx: &SignedTx) -> Simulation;
+    /// Dry-run an unsigned body. Never mutates state and is never broadcastable.
+    fn simulate_unsigned(&self, body: &bbc_types::TxBody) -> Simulation {
+        let _ = body;
+        Simulation {
+            ok: false,
+            txid: String::new(),
+            gas_used: 0,
+            fees: crate::fees::TxFees::zero(self.params().network),
+            height: 0,
+            storage_deposit_needed: "0".to_string(),
+            error: Some(Rejection {
+                reason: "Unavailable".to_string(),
+                detail: None,
+            }),
+            status: None,
+            revert_data: None,
+            state_diff: Vec::new(),
+        }
+    }
+    /// Parsed `bbc.abi` metadata of a deployed contract, if any.
+    fn contract_metadata(&self, addr: &Address) -> Result<ContractMetadata, BackendError> {
+        let _ = addr;
+        Err(BackendError::NotFound)
+    }
     /// Contract logs matching `q` (range and page size already validated by the API).
     /// Backends without an event index answer `Unavailable`.
     fn logs(&self, q: &LogQuery) -> Result<LogsPage, BackendError> {

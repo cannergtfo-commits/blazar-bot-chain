@@ -26,7 +26,7 @@ pub mod memory_host;
 pub mod validate;
 
 pub use exec::WasmiVm;
-pub use validate::{ModuleInfo, validate};
+pub use validate::{ModuleInfo, custom_sections, validate};
 
 use bbc_types::{Address, Amount, Hash32};
 

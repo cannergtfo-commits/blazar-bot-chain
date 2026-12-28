@@ -347,13 +347,46 @@ pub fn apply_tx<S: StateWrite>(
     env: &BlockEnv,
     tx: &SignedTx,
 ) -> Result<Receipt, TxError> {
+    apply_tx_mode(state, env, tx, false)
+}
+
+/// Dry-run a transaction **without** checking signatures. RPC `bbc_simulatePlan`
+/// only. Never call this from block execution, admission, or `bbc_sendRawTransaction`.
+/// Consensus [`apply_tx`] is unchanged: it always verifies signatures.
+pub fn apply_tx_unsigned<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    tx: &SignedTx,
+) -> Result<Receipt, TxError> {
+    apply_tx_mode(state, env, tx, true)
+}
+
+fn apply_tx_mode<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    tx: &SignedTx,
+    skip_auth: bool,
+) -> Result<Receipt, TxError> {
     let mut j = Journaled::new(state);
     let mark = j.checkpoint();
-    let r = apply_tx_inner(&mut j, env, tx, tx.body.max_storage_deposit);
+    let r = apply_tx_inner(&mut j, env, tx, tx.body.max_storage_deposit, skip_auth);
     if r.is_err() {
         j.rollback(mark);
     }
     r
+}
+
+/// Dummy-witness tx for unsigned planning. The witness is not valid;
+/// [`apply_tx`] rejects it. Only [`apply_tx_unsigned`] accepts it.
+pub fn unsigned_signed_tx(body: bbc_types::TxBody) -> SignedTx {
+    SignedTx {
+        body,
+        witness: bbc_types::Witness {
+            scheme: bbc_crypto::sig::SigScheme::MlDsa65.id(),
+            public_key: None,
+            signature: Vec::new(),
+        },
+    }
 }
 
 /// Dry run for `bbc_simulate` / `bbc_estimateFee` (T3): how much storage deposit `tx`
@@ -369,7 +402,20 @@ pub fn storage_deposit_needed<S: StateWrite>(
 ) -> Result<u128, TxError> {
     let mut j = Journaled::new(state);
     let mark = j.checkpoint();
-    let r = apply_tx_inner(&mut j, env, tx, u128::MAX);
+    let r = apply_tx_inner(&mut j, env, tx, u128::MAX, false);
+    j.rollback(mark);
+    r.map(|r| r.storage_deposit_charged)
+}
+
+/// Same as [`storage_deposit_needed`] but skips signatures (unsigned planning only).
+pub fn storage_deposit_needed_unsigned<S: StateWrite>(
+    state: &mut S,
+    env: &BlockEnv,
+    tx: &SignedTx,
+) -> Result<u128, TxError> {
+    let mut j = Journaled::new(state);
+    let mark = j.checkpoint();
+    let r = apply_tx_inner(&mut j, env, tx, u128::MAX, true);
     j.rollback(mark);
     r.map(|r| r.storage_deposit_charged)
 }
@@ -379,6 +425,7 @@ fn apply_tx_inner<S: StateWrite>(
     env: &BlockEnv,
     tx: &SignedTx,
     deposit_cap: u128,
+    skip_auth: bool,
 ) -> Result<Receipt, TxError> {
     let encoded_len = tx.to_canonical_bytes().len();
     if encoded_len > MAX_TX_BYTES {
@@ -452,6 +499,9 @@ fn apply_tx_inner<S: StateWrite>(
             .map_err(TxError::Session)?
             .ok_or(TxError::Session(session::SessionError::NotFound))?;
         session_rec = Some((*id, rec));
+    } else if skip_auth {
+        // Unsigned planning: do not register a key and do not verify a signature.
+        let _ = scheme;
     } else {
         match (&sender.auth_key, &tx.witness.public_key) {
             (Some((s, pk)), None) => {
@@ -509,7 +559,7 @@ fn apply_tx_inner<S: StateWrite>(
             let spend = needed
                 .checked_add(body.max_storage_deposit)
                 .ok_or(TxError::Overflow)?;
-            let updated = session::authorize(
+            let updated = session::authorize_mode(
                 rec,
                 tx,
                 env.chain_id,
@@ -517,6 +567,7 @@ fn apply_tx_inner<S: StateWrite>(
                 env.height,
                 action,
                 spend,
+                skip_auth,
             )
             .map_err(TxError::Session)?;
             Some((*id, updated))
@@ -535,8 +586,10 @@ fn apply_tx_inner<S: StateWrite>(
         let new_key = PublicKey::from_wire(*new_s, public_key.clone()).map_err(AuthError::from)?;
         let key = AccountKey::from_parts(body.sender, current, sender.key_epoch);
         let rot = key.propose_rotation(new_key).map_err(AuthError::from)?;
-        rot.verify_pop(env.chain_id, &env.genesis_id, pop)
-            .map_err(AuthError::from)?;
+        if !skip_auth {
+            rot.verify_pop(env.chain_id, &env.genesis_id, pop)
+                .map_err(AuthError::from)?;
+        }
         sender.auth_key = Some((rot.new_key.scheme().id(), rot.new_key.as_bytes().to_vec()));
         sender.key_epoch = rot.new_key_epoch;
     }

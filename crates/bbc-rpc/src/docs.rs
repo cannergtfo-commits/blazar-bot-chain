@@ -217,7 +217,7 @@ pub fn agent_md() -> String {
     );
     let _ = writeln!(
         s,
-        "2. Build and sign the tx locally (SDK/wallet; keys never leave the signer)."
+        "2. Optionally `bbc_simulatePlan` an unsigned body to plan before signing (loopback only unless the operator sets `rpc_simulate_plan_remote`). Then build and sign the tx locally (SDK/wallet; keys never leave the signer)."
     );
     let _ = writeln!(
         s,

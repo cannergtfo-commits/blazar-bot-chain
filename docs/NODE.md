@@ -73,7 +73,8 @@ rpc_peer_list = false       # true: serve read-only admin_peers to loopback call
 # mcp_bind = "127.0.0.1:8650" # MCP `POST /mcp` (off when absent; loopback only; read tools)
 mcp_allow_writes = false    # true (also needs rpc_allow_writes): relay already-signed txs
 rpc_call_gas_cap = 5000000  # bbc_call gas cap (100000..=30000000; runs under the chain lock)
-rpc_simulate_gas_cap = 5000000  # max tx gas_limit bbc_simulate dry-runs (100000..=30000000)
+rpc_simulate_gas_cap = 5000000  # max tx gas_limit bbc_simulate / bbc_simulatePlan dry-run (100000..=30000000)
+rpc_simulate_plan_remote = false # true: allow bbc_simulatePlan for non-loopback callers
 rpc_view_gas_per_sec = 20000000 # node-wide view gas/s under the chain lock (W3-C; >= both caps)
 
 [limits]

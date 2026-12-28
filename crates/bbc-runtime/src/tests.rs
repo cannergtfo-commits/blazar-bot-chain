@@ -2602,5 +2602,27 @@ fn zero_maturity_records_nothing() {
     apply_block(&mut s, &p, &benv(2), &[], &[spend]).unwrap();
 }
 
+#[test]
+fn unsigned_plan_does_not_change_signed_apply_tx() {
+    let a = user(1);
+    let b = user(2);
+    let mut s = funded(&[&a]);
+    let signed_tx = tx(&a, 0, transfer(b.addr, 1), true);
+    let before = s.state_root();
+    let receipt = apply_tx(&mut s, &env(), &signed_tx).unwrap();
+    assert_eq!(receipt.status, TxStatus::Success);
+    // Dummy unsigned witness is never accepted by consensus apply_tx.
+    let dummy = crate::unsigned_signed_tx(body(a.addr, 1, transfer(b.addr, 1), 300_000));
+    let root = s.state_root();
+    assert!(apply_tx(&mut s, &env(), &dummy).is_err());
+    assert_eq!(s.state_root(), root);
+    // Planning dry-run succeeds and still leaves state unchanged when the caller
+    // uses a clone (RPC always sandboxes).
+    let mut sandbox = s.clone();
+    let plan = apply_tx_unsigned(&mut sandbox, &env(), &dummy).unwrap();
+    assert_eq!(plan.status, TxStatus::Success);
+    let _ = before;
+}
+
 // HTLC atomic-swap contract on the real runtime (deposits, maturity, native tokens).
 mod htlc;
