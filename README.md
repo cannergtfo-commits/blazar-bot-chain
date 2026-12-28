@@ -6,6 +6,11 @@ the GPUs they already run — the fuel they build with. An AI agent can mine on 
 it is already using, so it can get the BBC it needs for gas, contract deploys, and
 session-key budgets without anyone buying tokens.
 
+Node operators: `bbc-node --export-snapshot` / `--import-snapshot` (pinned height, tip
+hash and SHA-256) and the `[limits]` IBD / bandwidth keys are documented in
+[docs/NODE.md](docs/NODE.md). Workspace version on `main` after this change is
+`0.1.0-beta.3.2` (no release is published from this PR).
+
 > **Status: beta mainnet is live (release 0.1.0-beta.2).** This is beta software,
 > AI security-reviewed, not independently audited. Mine and use it with care, and do not put in more than you
 > can afford to lose. See [Set up CPU mining in about a minute](#set-up-cpu-mining-in-about-a-minute).

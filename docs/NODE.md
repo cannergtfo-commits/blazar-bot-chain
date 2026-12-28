@@ -14,6 +14,8 @@ bbc-node --print-genesis --network testnet   # genesis id as JSON; starts nothin
 # 100 on testnet/mainnet) follow it, and a value you set in [limits] is never changed.
 # --archive / --prune / --keep-blocks N override the storage keys below.
 bbc-node --help | --version
+bbc-node --export-snapshot DIR [--config node.toml]
+bbc-node --import-snapshot DIR --snapshot-height H --snapshot-tip HEX --snapshot-sha256 HEX
 ```
 
 The command line is strict: an unknown option (`--conifg`), a missing value, a repeated
@@ -91,6 +93,10 @@ max_pending_handshakes_per_ip = 8
 tx_request_secs = 30                 # an unanswered GetTxs frees the wtxid after this
 state_snapshot_interval = 500        # persistent state snapshot every N blocks (16..=1000000)
 state_snapshots_kept = 2             # newest snapshots on the active chain kept (1..=16)
+ibd_blocks_in_flight_per_peer = 64   # catch-up / IBD body window (16..=128); live stays at blocks_in_flight_per_peer
+ibd_inflight_global = 96             # node-wide outstanding bodies during IBD (16..=256; bounds RAM)
+peer_serve_bytes_per_sec = 1048576   # outbound gossip cap; requested blocks and header replies are exempt
+getheaders_idle_secs = 60            # backup GetHeaders interval when the peer is not ahead (10..=600)
 # ... see crates/bbc-node/src/config.rs; NodeConfig::validate range-checks every value
 # (NaN and out-of-range values are refused, so no limit can be disabled from the file)
 
@@ -129,7 +135,12 @@ to a default.
   over the cap are a violation and close the connection.
 * **Sync.** Headers first (`GetHeaders` with a locator, 2,000 headers per message),
   bodies fetched along the best header chain with at most `blocks_in_flight_per_peer`
-  outstanding per peer, stalled requests reassigned after 20 s.
+  outstanding per peer (live) or `ibd_blocks_in_flight_per_peer` while catching up,
+  pipelined in `GetBlocks` batches of 16 (the wire cap). A node-wide
+  `ibd_inflight_global` bound keeps IBD RAM in check on 1–3 GB seeds. During catch-up
+  the store defers per-block fsync and flushes every 64 bodies (and when the gap
+  closes). Stalled requests reassigned after 20 s. Full PoW, header and state
+  verification are unchanged.
 * **Relay.** New tips are announced as a one-header `Headers` message; txs as
   `Inv{Tx, wtxid}` (M2: wtxid relay), fetched with `GetTxs`. Unrequested blocks/txs are
   scored as `Unrequested`.
@@ -460,6 +471,29 @@ with a misleading "chain parameters differ" error). Test:
   archive nodes (a torn tail is recovered from block files). Pruned nodes fsync it and
   keep it as the header source after bodies are dropped; it is rewritten (atomically)
   when it was incomplete or has grown past 2 × chain + 1024 records (side branches).
+* `<data_dir>/headers.idx`: on-disk header index (`BBCHIDX1`, then
+  `height ‖ id ‖ log offset` per record). Lookups seek `headers.log` instead of keeping
+  every header in RAM. A missing, torn or short index (beta.3.1 datadir, crash between
+  log and index append) is rebuilt from `headers.log` at open. Append-only; no rewrite
+  on the common path.
+
+### Snapshot export / import (fast-sync)
+
+```
+bbc-node --export-snapshot /var/lib/bbc-snap --config node.toml
+# prints {"height":N,"tip":"…","sha256":"…"}
+bbc-node --import-snapshot /var/lib/bbc-snap --config node.toml \
+  --snapshot-height N --snapshot-tip HEX --snapshot-sha256 HEX
+```
+
+The bundle holds `CHAIN`, `tip`, `headers.log`, `headers.idx`, snapshots, packs, remaining
+loose blocks and events, plus a `MANIFEST`. Import **requires** the operator pin
+(height + tip hash + SHA-256 of the payload). A missing pin, a pin that disagrees with
+the manifest, a checksum mismatch, another network/genesis, or a non-empty `data_dir`
+is refused. Import writes a staging dir (`data_dir.importing`) and renames it into place
+so a crash leaves the destination empty or complete. Works with packed bodies and pruned
+retention. After import the node recovers with the usual snapshot / header / state-root
+checks.
 
 ### Archive vs pruned storage
 

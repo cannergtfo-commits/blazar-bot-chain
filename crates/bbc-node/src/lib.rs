@@ -26,6 +26,7 @@ pub mod chain;
 pub mod cli;
 pub mod config;
 pub mod events;
+pub mod fastsync;
 pub mod logging;
 pub mod mcp;
 pub mod monitor;
@@ -36,6 +37,7 @@ pub mod powgate;
 pub mod presync;
 pub mod reorg_guard;
 pub mod rpc;
+pub mod sha256;
 pub mod snapshot;
 pub mod store;
 

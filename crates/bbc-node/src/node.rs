@@ -855,6 +855,27 @@ impl Node {
         }
     }
 
+    /// `(tip height, catching up)` without holding the chain and net locks together.
+    pub fn sync_progress(&self) -> (u64, bool) {
+        let (tip, header_tip, missing) = {
+            let c = lock(&self.chain);
+            (
+                c.tip_height(),
+                c.header_tip_height(),
+                c.missing_bodies(1, &|_| false).first().copied(),
+            )
+        };
+        let catching = if header_tip <= tip.saturating_add(CATCH_UP_SLACK) {
+            false
+        } else {
+            match missing {
+                Some(id) => !lock(&self.net).body_misses.contains_key(&id),
+                None => true,
+            }
+        };
+        (tip, catching)
+    }
+
     /// PB2-01: forget a header nobody serves the body of (see
     /// [`crate::chain::ChainManager::drop_unavailable`]); announces a new tip if the honest
     /// chain connected as a result.
