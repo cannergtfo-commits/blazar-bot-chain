@@ -8,10 +8,22 @@ Mainnet facts (unchanged by this work): chain id `3149922305`, genesis
 `738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd`, 30 s
 blocks, 120 recommended confirmations.
 
-## Fork policy
+## Parked: waiting for a future hard fork
 
-Mainnet is live. Every consensus-changing feature in this track is gated
-behind `ChainParams::agent_fork_height`:
+**Owner decision (2026-12-28): no hard fork.** The consensus features on
+this branch (`GRANT_EXT` / `ContractEntry` / session max fee,
+`Action::Sponsored`, `Action::Batch`, `Action::DelayUntil`, and
+`agent_fork_height` plumbing) are **parked**. They must not ship on
+mainnet or testnet. They wait for a future hard fork that the owner
+schedules. Do not merge this branch.
+
+RPC-only work (unsigned plan simulation, `bbc.abi` metadata, SSE filters)
+ships separately and does not change consensus.
+
+## Fork policy (parked design)
+
+If a later hard fork is scheduled, every consensus-changing feature in
+this track stays gated behind `ChainParams::agent_fork_height`:
 
 | Network | Activation height | Notes |
 |---|---|---|
@@ -184,7 +196,10 @@ room. Feature 8 is a doc fix and lands with the audit.
 6. **`bbc.abi` as consensus.** Advisory metadata is enough for agents.
    Making a missing or invalid section a deploy failure would be a fork.
 
-## Status
+## Status (parked branch)
+
+Consensus items 1, 2, 3 and 7 are implemented here and **wait for a
+future hard fork**. Do not activate them.
 
 | # | Feature | Status |
 |---|---|---|
