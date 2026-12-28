@@ -15,6 +15,7 @@ quinn.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
 tokio.workspace = true
+socket2 = "0.6"
 
 [dev-dependencies]
 proptest.workspace = true

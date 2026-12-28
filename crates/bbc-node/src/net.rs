@@ -158,6 +158,8 @@ pub struct PeerInfo {
     pub close: Arc<Notify>,
     /// Peer's best height at handshake.
     pub best_height: u64,
+    /// Dialable listen address when Hello advertised a port (inbound source ports are ephemeral).
+    pub listen: Option<SocketAddr>,
 }
 
 /// Shared network state.
@@ -369,9 +371,15 @@ impl NetState {
 
     /// Record the outcome of a manual dial: `uptime` of the connection (`None`: dial or
     /// handshake failed, or the connection was refused right after the handshake).
-    fn manual_done(&mut self, addr: SocketAddr, id: Option<NodeId>, uptime: Option<Duration>) {
+    fn manual_done(
+        &mut self,
+        addr: SocketAddr,
+        id: Option<NodeId>,
+        uptime: Option<Duration>,
+        soft_refuse: bool,
+    ) {
         let r = self.next_jitter();
-        backoff_record(&mut self.manual, addr, id, uptime, r);
+        backoff_record(&mut self.manual, addr, id, uptime, r, soft_refuse);
     }
 
     /// May the dial loop pick the addrman address `a` now (its redial backoff elapsed)?
@@ -390,7 +398,13 @@ impl NetState {
     }
 
     /// Record how an automatic (addrman) dial ended; same arguments as `manual_done`.
-    fn redial_done(&mut self, addr: SocketAddr, id: Option<NodeId>, uptime: Option<Duration>) {
+    fn redial_done(
+        &mut self,
+        addr: SocketAddr,
+        id: Option<NodeId>,
+        uptime: Option<Duration>,
+        soft_refuse: bool,
+    ) {
         if uptime.is_some_and(|u| u >= MANUAL_STABLE) {
             self.redial.remove(&addr);
             return;
@@ -403,7 +417,7 @@ impl NetState {
             }
         }
         let r = self.next_jitter();
-        backoff_record(&mut self.redial, addr, id, uptime, r);
+        backoff_record(&mut self.redial, addr, id, uptime, r, soft_refuse);
     }
 
     /// Bar `ip` from evicting an inbound peer for [`EVICT_REJOIN`].
@@ -423,6 +437,13 @@ impl NetState {
     fn note_short_inbound(&mut self, ip: IpAddr, id: NodeId, now: Instant) {
         self.bar_eviction_id(id, now);
         self.strike_ip(ip, now);
+    }
+
+    /// True when this IP has opened several short inbound sessions inside the window.
+    fn reconnect_throttled(&self, ip: &IpAddr, now: Instant) -> bool {
+        self.short_inbound
+            .get(&ip_key(*ip))
+            .is_some_and(|(c, end)| *end > now && *c >= 4)
     }
 
     /// Count one strike (a short connection, a failed or refused handshake) against a
@@ -567,6 +588,7 @@ fn backoff_record(
     id: Option<NodeId>,
     uptime: Option<Duration>,
     r: u64,
+    soft_refuse: bool,
 ) {
     let now = Instant::now();
     let m = map.entry(addr).or_insert(ManualState {
@@ -581,6 +603,13 @@ fn backoff_record(
     if uptime.is_some_and(|u| u >= MANUAL_STABLE) {
         m.delay = MANUAL_BACKOFF_MIN;
         m.failures = 0;
+        m.next = now.checked_add(MANUAL_BACKOFF_MIN).unwrap_or(now);
+        return;
+    }
+    if soft_refuse {
+        // Duplicate / refused: retry at the minimum delay. Doubling here stretched a
+        // restart lockout from ~60 s to minutes (NYC seed, 2026-12-27).
+        m.delay = MANUAL_BACKOFF_MIN;
         m.next = now.checked_add(MANUAL_BACKOFF_MIN).unwrap_or(now);
         return;
     }
@@ -864,7 +893,10 @@ async fn accept_loop(node: Arc<Node>, ep: quinn::Endpoint) {
         let validated = inc.remote_address_validated();
         let (admit, retry, guard) = {
             let mut n = lock(&node.net);
-            let admit = if n.bans.ip_banned(&ip, now) || n.ip_cooling(&ip, now) {
+            let admit = if n.bans.ip_banned(&ip, now)
+                || n.ip_cooling(&ip, now)
+                || n.reconnect_throttled(&ip, now)
+            {
                 Admit::No
             } else {
                 admit_inbound(&node, &n, &ip)
@@ -1021,7 +1053,11 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
             if ticks.is_multiple_of(120) {
                 n.bans.expire(Instant::now());
             }
-            let connected: HashSet<SocketAddr> = n.peers.values().map(|p| p.addr).collect();
+            let connected: HashSet<SocketAddr> = n
+                .peers
+                .values()
+                .flat_map(|p| std::iter::once(p.addr).chain(p.listen))
+                .collect();
             let now = Instant::now();
             let mut t: Vec<(SocketAddr, bool)> = node
                 .cfg
@@ -1041,8 +1077,10 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
             let isolated = n
                 .isolated_since
                 .is_some_and(|t| now.duration_since(t) >= ISOLATED_SEED_DIAL);
+            let self_port = node.cfg.p2p_bind.port();
             let dialable = |n: &NetState, a: &SocketAddr| {
-                !connected.contains(a)
+                !(a.ip().is_loopback() && self_port != 0 && a.port() == self_port)
+                    && !connected.contains(a)
                     && !n.dialing.contains(a)
                     && n.auto_dial_ok(a, &node.cfg.connect, now)
                     && n.redial_due(a, now)
@@ -1095,7 +1133,7 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                         let mut n = lock(&node.net);
                         n.dialing.remove(&addr);
                         if manual {
-                            n.manual_done(addr, None, None);
+                            n.manual_done(addr, None, None, false);
                         }
                         return;
                     }
@@ -1116,17 +1154,17 @@ async fn dial_loop(node: Arc<Node>, ep: quinn::Endpoint) {
                     if !manual && n.is_seed(&addr) {
                         // One failed dial (a network blip, a full seed) must not make the
                         // node forget its seed for good: keep it and back off instead.
-                        n.redial_done(addr, None, None);
+                        n.redial_done(addr, None, None, false);
                     } else {
                         n.addrman.mark_bad(&addr);
                     }
                 } else if !manual {
                     // A connection that ended quickly (evicted, refused, dropped) is
                     // redialled with backoff, not every tick.
-                    n.redial_done(addr, outcome.node_id, outcome.uptime);
+                    n.redial_done(addr, outcome.node_id, outcome.uptime, outcome.soft_refuse);
                 }
                 if manual {
-                    n.manual_done(addr, outcome.node_id, outcome.uptime);
+                    n.manual_done(addr, outcome.node_id, outcome.uptime, outcome.soft_refuse);
                     if let Some(m) = n.manual_state(&addr)
                         && m.failures > 1
                     {
@@ -1161,6 +1199,9 @@ pub struct Outcome {
     pub node_id: Option<NodeId>,
     /// How long it was an admitted peer (`None`: handshake failed or refused).
     pub uptime: Option<Duration>,
+    /// Refused after handshake (`duplicate` / banned / cooling). Retry soon, do not
+    /// double the backoff: a restart used to look like this until the stale session died.
+    pub soft_refuse: bool,
 }
 
 async fn run_connection(
@@ -1204,9 +1245,27 @@ async fn run_connection(
     let key = {
         let mut n = lock(&node.net);
         let now = Instant::now();
-        let dup = n.peers.values().any(|p| p.node_id == node_id);
+        let dup_key = n
+            .peers
+            .iter()
+            .find(|(_, p)| p.node_id == node_id)
+            .map(|(k, _)| *k);
         let banned = n.bans.id_banned(&node_id, now);
         let cooling = n.id_cooling(&node_id, now);
+        // A restart re-handshakes with the same node id while the old QUIC session is
+        // still in the table (idle timeout 60 s). The new proof is the same key, so
+        // replace the stale session instead of refusing the reconnect as duplicate.
+        if let Some(old) = dup_key
+            && !banned
+            && !cooling
+            && node_id != node.identity.id()
+        {
+            if let Some(p) = n.peers.get(&old) {
+                p.close.notify_one();
+            }
+            n.peers.remove(&old);
+        }
+        let dup = n.peers.values().any(|p| p.node_id == node_id);
         if dup || banned || cooling || node_id == node.identity.id() {
             n.handshakes_refused = n.handshakes_refused.saturating_add(1);
             if role == Role::Listener {
@@ -1235,6 +1294,7 @@ async fn run_connection(
             return Outcome {
                 node_id: Some(node_id),
                 uptime: None,
+                soft_refuse: true,
             };
         }
         if role == Role::Listener && !evict_for_newcomer(&node, &mut n, &addr.ip(), &node_id) {
@@ -1247,6 +1307,7 @@ async fn run_connection(
             return Outcome {
                 node_id: Some(node_id),
                 uptime: None,
+                soft_refuse: true,
             };
         }
         let key = n.next_key;
@@ -1264,10 +1325,21 @@ async fn run_connection(
                 tx: tx.clone(),
                 close: close.clone(),
                 best_height: remote.best_height,
+                listen: (remote.listen_port != 0)
+                    .then(|| SocketAddr::new(addr.ip(), remote.listen_port)),
             },
         );
         if role == Role::Dialer {
             n.addrman.mark_good(&addr);
+        } else if remote.listen_port != 0 {
+            // The inbound source port is ephemeral. Hello.listen_port is the port the
+            // peer actually accepts on, so the node becomes a dialable gossip address.
+            let listen = SocketAddr::new(addr.ip(), remote.listen_port);
+            let self_port = node.cfg.p2p_bind.port();
+            if !(listen.ip().is_loopback() && self_port != 0 && listen.port() == self_port) {
+                n.addrman.add_seed(listen);
+                n.addrman.mark_good(&listen);
+            }
         }
         if let Some(suppressed) = crate::logging::PEER_BUDGET.allow() {
             info!(
@@ -1393,6 +1465,7 @@ async fn run_connection(
     Outcome {
         node_id: Some(node_id),
         uptime: Some(since.elapsed()),
+        soft_refuse: false,
     }
 }
 
@@ -2509,6 +2582,7 @@ mod bar_list_tests {
                 tx,
                 close: Arc::new(Notify::new()),
                 best_height: 0,
+                listen: None,
             },
         );
     }

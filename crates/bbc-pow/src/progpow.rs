@@ -857,12 +857,35 @@ impl EpochCache {
     /// entries are not evicted to make room for other epochs. The node calls this when
     /// its tip's epoch changes (T8).
     pub fn pin_tip_window(&self, tip_epoch: u32) {
-        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        g.pinned = vec![
+        self.pin_epochs(&[
             tip_epoch.saturating_sub(1),
             tip_epoch,
             tip_epoch.saturating_add(1),
-        ];
+        ]);
+    }
+
+    /// Pin only the epochs a node needs at `height`: the current epoch, the previous
+    /// one in the first `margin` blocks (reorgs), and the next one in the last `margin`
+    /// blocks (the coming boundary). Mid-epoch this is one ~48 MiB cache, not three.
+    pub fn pin_for_height(&self, height: u64, epoch_length: u64, margin: u64) {
+        let epoch_length = epoch_length.max(1);
+        let tip_epoch =
+            u32::try_from(height.checked_div(epoch_length).unwrap_or(0)).unwrap_or(u32::MAX);
+        let pos = height.checked_rem(epoch_length).unwrap_or(0);
+        let mut epochs = vec![tip_epoch];
+        if pos < margin {
+            epochs.push(tip_epoch.saturating_sub(1));
+        }
+        if pos.saturating_add(margin) >= epoch_length {
+            epochs.push(tip_epoch.saturating_add(1));
+        }
+        self.pin_epochs(&epochs);
+    }
+
+    fn pin_epochs(&self, epochs: &[u32]) {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        g.pinned = epochs.to_vec();
+        g.pinned.sort_unstable();
         g.pinned.dedup();
     }
 
@@ -941,6 +964,11 @@ fn global_cache() -> &'static EpochCache {
 /// Pin the tip window in the process-wide cache (see [`EpochCache::pin_tip_window`]).
 pub fn pin_tip_epoch(tip_epoch: u32) {
     global_cache().pin_tip_window(tip_epoch);
+}
+
+/// Pin the epoch caches needed at `height` (see [`EpochCache::pin_for_height`]).
+pub fn pin_tip_height(height: u64, epoch_length: u64) {
+    global_cache().pin_for_height(height, epoch_length, 128);
 }
 
 /// Epochs held by the process-wide cache (LRU order, most recent last).

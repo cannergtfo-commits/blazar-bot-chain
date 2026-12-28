@@ -402,12 +402,11 @@ async fn pb3_04_damaged_marker_is_reported_as_unrecognised() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Coverage the 20510c0 test change gave up: the restart PoW skip is still scoped by
-/// height. A bad-PoW side header at or below the snapshot height whose body file IS on
-/// disk is not "bodiless", so it is not ignored and enters the header tree unverified
-/// (local-disk trust, LOW as before; `recovery_full_pow` refuses it).
+/// B3-5: restart PoW skip is ancestry-scoped. A bodied bad-PoW side header at or below
+/// the snapshot height is refused unless `recovery_full_pow` is off and the id is on
+/// the snapshot's own chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finding_pow_skip_still_height_scoped_for_bodied_side_records() {
+async fn pow_skip_is_ancestry_scoped_for_bodied_side_records() {
     let dir = test_dir("skip");
     let g = unix_now() - SP * 210;
     let a = Node::new(cfg(0x49, g, Some(dir.clone()))).unwrap();
@@ -445,8 +444,8 @@ async fn finding_pow_skip_still_height_scoped_for_bodied_side_records() {
     c.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
-        skipped,
-        "FINDING (unchanged): bodied bad-PoW side record below the snapshot enters the index"
+        !skipped,
+        "bodied bad-PoW side record below the snapshot must not enter the index"
     );
 }
 

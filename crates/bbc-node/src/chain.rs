@@ -303,6 +303,8 @@ pub struct ChainManager {
     recovering: bool,
     /// Re-verify PoW of every stored header at start-up (no snapshot trust).
     recovery_full_pow: bool,
+    /// Snapshot ancestry: PoW may be skipped only for these ids (B3-5 / N5).
+    recovery_skip_pow: BTreeSet<Hash32>,
     /// Last tip / sync progress log line and blocks connected since (rate limit).
     progress_log: (Option<Instant>, u64),
     /// Mempool (wtxid-keyed).
@@ -426,6 +428,7 @@ impl ChainManager {
             txs: HashMap::new(),
             recovering: false,
             recovery_full_pow: false,
+            recovery_skip_pow: BTreeSet::new(),
             progress_log: (None, 0),
             mempool,
             rejects,
@@ -1673,7 +1676,30 @@ impl ChainManager {
             }
             self.progress_log = (Some(now), 0);
         }
-        tracing::debug!(height, tip = %tip.to_hex(), connected = n, "tip updated");
+        // Rate-limit the debug line: during IBD it used to fire once per connected
+        // block and flood journald (NYC seed, 2026-12-27).
+        if due || caught_up {
+            tracing::debug!(height, tip = %tip.to_hex(), connected = n, "tip updated");
+        }
+    }
+
+    /// Ids on the snapshot block's `prev_id` chain, including the snapshot itself.
+    fn snapshot_ancestors(&self, snap: Hash32) -> BTreeSet<Hash32> {
+        let mut out = BTreeSet::new();
+        let mut cur = snap;
+        for _ in 0..10_000_000 {
+            if !out.insert(cur) {
+                break;
+            }
+            let Some(h) = self.store.get_header(&cur) else {
+                break;
+            };
+            if h.height == 0 {
+                break;
+            }
+            cur = h.prev_id;
+        }
+        out
     }
 
     // ------------------------------------------------------------------ reorg guard
@@ -2348,7 +2374,13 @@ impl ChainManager {
         {
             return false;
         }
-        if h.height > trusted || self.recovery_full_pow {
+        // B3-5: skip PoW only for ancestors of the verified snapshot, not for every
+        // header at or below that height (a side branch is not covered by the snapshot).
+        let skip_pow = !self.recovery_full_pow
+            && trusted > 0
+            && h.height <= trusted
+            && self.recovery_skip_pow.contains(&id);
+        if !skip_pow {
             if self.pow.verify(&h).is_err() {
                 return false;
             }
@@ -2593,6 +2625,10 @@ impl ChainManager {
         let (ids, start) = loop {
             let loaded = self.next_snapshot(&mut cands, tip_hint, &mut rep);
             let trusted = loaded.as_ref().map_or(0, |l| l.meta.height);
+            self.recovery_skip_pow = loaded
+                .as_ref()
+                .map(|l| self.snapshot_ancestors(l.meta.block_id))
+                .unwrap_or_default();
             if self.reset_to_genesis().is_err() {
                 return rep;
             }

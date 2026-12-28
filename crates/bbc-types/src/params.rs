@@ -408,6 +408,15 @@ impl ChainParams {
         if self.vault_warmup_blocks == 0 || self.vault_unbonding_blocks == 0 {
             return Err(BadParams("vault delays must be > 0"));
         }
+        if self.target_block_time_secs == 0
+            || self.asert_half_life_secs == 0
+            || self.mtp_window == 0
+            || self.pow_limit.is_zero()
+        {
+            return Err(BadParams(
+                "block time, ASERT half-life, MTP window and pow_limit must be > 0",
+            ));
+        }
         Ok(())
     }
 

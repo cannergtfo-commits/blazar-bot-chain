@@ -51,12 +51,16 @@ rpc_trust_loopback = true    # false: no caller on rpc_bind is ever local (behin
 # rpc_proxy_client_header = "x-forwarded-for"  # rate-limit key (right-most); set "x-real-ip" for X-Real-IP-only proxies
 rpc_allow_writes = true      # needed for bbc_sendRawTransaction / bbc_submitWork
 connect = ["203.0.113.7:18645"]   # manual peers (always dialled, not counted)
-seeds = []                   # addrman seeds (added to the built-in ones)
+seeds = []                   # extra addrman seeds, added to the built-in ones
+                             # example: seeds = ["203.0.113.8:18645", "198.51.100.9:18645"]
+                             # DNS names are resolved at start if you list host:port after
+                             # resolving them yourself; the node stores SocketAddr only.
 default_seeds = true         # mainnet: built-in seeds 64.23.185.55:18645,
                              # 146.190.24.206:18645 and 192.241.250.20:18645
                              # (set false on the seed itself or a private network)
 checkpoint = [1000, "<block id hex>"]   # overrides the release checkpoint (node::RELEASE_CHECKPOINTS)
 min_chain_work = "0x..."     # release-pinned; below it the node is in IBD (presync)
+                             # beta.3 ships mainnet checkpoint height 22338 and min_chain_work
 genesis_timestamp = 0          # 0 = the network's pinned genesis; non-zero: private devnet (regtest/testnet only)
 genesis_alloc = [["rbbc1...", "1000000000000000000000"]]   # regtest only (rbbc1 = regtest HRP)
 recovery_full_pow = false   # true: re-verify the PoW of every stored header at start-up

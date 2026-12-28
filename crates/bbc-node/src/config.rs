@@ -106,7 +106,7 @@ impl Default for Limits {
             offwindow_builds_per_peer_per_hour: 1.0,
             offwindow_builds_global_per_hour: 6.0,
             mempool_txs: 50_000,
-            mempool_bytes: 300 * 1024 * 1024,
+            mempool_bytes: 64 * 1024 * 1024,
             mempool_per_sender: 64,
             reject_cache: 50_000,
             max_bans: 10_000,

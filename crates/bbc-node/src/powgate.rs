@@ -34,6 +34,12 @@ pub trait EpochOracle: Send + Sync {
     fn is_cached(&self, epoch: u32) -> bool;
     /// Pin the tip window `[tip-1, tip+1]` (called on every tip-epoch change).
     fn pin_tip(&self, tip_epoch: u32);
+    /// Pin caches for this tip height. Default: epoch of `height`.
+    fn pin_height(&self, height: u64) {
+        if let Some(e) = self.epoch_of(height) {
+            self.pin_tip(e);
+        }
+    }
 }
 
 /// The real ProgPoW cache (process-wide, `bbc_pow::progpow`).
@@ -48,6 +54,10 @@ impl EpochOracle for ProgPowEpochs {
     }
     fn pin_tip(&self, tip_epoch: u32) {
         bbc_pow::progpow::pin_tip_epoch(tip_epoch);
+        prebuild_pinned(self.0);
+    }
+    fn pin_height(&self, height: u64) {
+        bbc_pow::progpow::pin_tip_height(height, self.0.params.epoch_length);
         prebuild_pinned(self.0);
     }
 }
@@ -217,7 +227,11 @@ impl PowGate {
         let mut p = lock(&self.pinned);
         if *p != Some(e) {
             *p = Some(e);
-            self.oracle.pin_tip(e);
+            self.oracle.pin_height(tip_height);
+        } else {
+            // Same epoch: still refresh the height window so the neighbour epoch is
+            // pinned as the tip approaches a boundary.
+            self.oracle.pin_height(tip_height);
         }
     }
 
@@ -486,12 +500,13 @@ mod tests {
         let g = PowGate::new(f.clone(), 1.0, 1.0);
         g.on_tip(5);
         g.on_tip(9);
-        assert_eq!(f.pins.load(Ordering::Relaxed), 1);
+        // Same epoch still refreshes the height window (neighbour pin near a boundary).
+        assert_eq!(f.pins.load(Ordering::Relaxed), 2);
         g.on_tip(10);
         assert_eq!(g.pinned_epoch(), Some(1));
         g.on_tip(8); // reorg back into epoch 0
         assert_eq!(g.pinned_epoch(), Some(0));
-        assert_eq!(f.pins.load(Ordering::Relaxed), 3);
+        assert_eq!(f.pins.load(Ordering::Relaxed), 4);
     }
 
     /// R-FE-M1b op. 3: pinning the tip window prebuilds tip and tip+1 in the background.
