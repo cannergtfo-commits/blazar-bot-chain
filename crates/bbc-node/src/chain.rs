@@ -2202,11 +2202,36 @@ impl ChainManager {
 
     /// Dry-run `tx` on the active state (never mutates).
     pub fn simulate(&mut self, tx: &SignedTx) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        self.simulate_mode(tx, false)
+    }
+
+    /// Dry-run an unsigned body (never mutates, never admitted).
+    pub fn simulate_unsigned(
+        &mut self,
+        body: &bbc_types::TxBody,
+    ) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        let tx = bbc_runtime::unsigned_signed_tx(body.clone());
+        self.simulate_mode(&tx, true)
+    }
+
+    fn simulate_mode(
+        &mut self,
+        tx: &SignedTx,
+        unsigned: bool,
+    ) -> (BlockEnv, Result<Receipt, TxError>, u128) {
         let env = self.sim_env();
-        let needed = bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0);
+        let needed = if unsigned {
+            bbc_runtime::storage_deposit_needed_unsigned(&mut self.state, &env, tx).unwrap_or(0)
+        } else {
+            bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0)
+        };
         let mut j = Journaled::new(&mut self.state);
         let mark = j.checkpoint();
-        let r = apply_tx(&mut j, &env, tx);
+        let r = if unsigned {
+            bbc_runtime::apply_tx_unsigned(&mut j, &env, tx)
+        } else {
+            apply_tx(&mut j, &env, tx)
+        };
         j.rollback(mark);
         (env, r, needed)
     }

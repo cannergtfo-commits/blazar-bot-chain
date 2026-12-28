@@ -324,6 +324,10 @@ pub struct NodeConfig {
     /// Expose the MCP write tool (relay an already-signed tx). Default off; requires
     /// `rpc_allow_writes` too.
     pub mcp_allow_writes: bool,
+    /// Allow `bbc_simulatePlan` for non-loopback / proxied callers. Default false:
+    /// unsigned dry-runs skip signatures and stay loopback-only unless the operator
+    /// opts in. Loopback callers (and MCP, which is loopback-only) may always use it.
+    pub rpc_simulate_plan_remote: bool,
     /// Logging (`[log]`; env `BBC_LOG` / `BBC_LOG_FORMAT` override).
     pub log: crate::logging::LogConfig,
     /// Peers to always keep connected (exempt from the netgroup rule).
@@ -391,6 +395,7 @@ impl Default for NodeConfig {
             rpc_simulate_gas_cap: 5_000_000,
             rpc_view_gas_per_sec: 20_000_000,
             mcp_allow_writes: false,
+            rpc_simulate_plan_remote: false,
             log: crate::logging::LogConfig::default(),
             connect: Vec::new(),
             seeds: Vec::new(),
@@ -447,6 +452,7 @@ impl std::fmt::Debug for NodeConfig {
             .field("rpc_simulate_gas_cap", &self.rpc_simulate_gas_cap)
             .field("rpc_view_gas_per_sec", &self.rpc_view_gas_per_sec)
             .field("mcp_allow_writes", &self.mcp_allow_writes)
+            .field("rpc_simulate_plan_remote", &self.rpc_simulate_plan_remote)
             .field("log", &self.log)
             .field("connect", &self.connect)
             .field("seeds", &self.seeds)

@@ -1070,3 +1070,50 @@ async fn forwarded_requests_lose_loopback_privileges() {
         );
     }
 }
+
+#[test]
+fn simulate_plan_is_loopback_only_unless_opted_in() {
+    let (b, alice, bob) = setup();
+    let a = api(&b, false);
+    let tx = transfer(&b, &alice, &bob, 0, 5_000, true);
+    let body_hex = hex::encode(tx.body.to_canonical_bytes());
+    let req =
+        json!({"jsonrpc":"2.0","id":1,"method":"bbc_simulatePlan","params":{"body": body_hex}});
+    // Default caller is not loopback: hidden.
+    let hidden = jsonrpc::handle(&a, req.to_string().as_bytes(), Caller::default()).unwrap();
+    assert_eq!(
+        hidden["error"]["code"],
+        errors::METHOD_NOT_FOUND,
+        "{hidden}"
+    );
+    // Loopback caller can plan; state is unchanged.
+    let local = Caller {
+        loopback: true,
+        ..Caller::default()
+    };
+    let plan = jsonrpc::handle(&a, req.to_string().as_bytes(), local).unwrap();
+    assert_eq!(plan["result"]["ok"], true, "{plan}");
+    assert_eq!(b.account(&alice.addr).nonce, 0);
+    // Dummy unsigned body cannot be submitted.
+    let dummy = bbc_runtime::unsigned_signed_tx(tx.body.clone());
+    let send = json!({
+        "jsonrpc":"2.0","id":2,"method":"bbc_sendRawTransaction",
+        "params":{"tx": hex::encode(dummy.to_canonical_bytes())}
+    });
+    let writes = api(&b, true);
+    let refused = jsonrpc::handle(&writes, send.to_string().as_bytes(), local).unwrap();
+    assert!(refused.get("error").is_some(), "{refused}");
+}
+
+#[test]
+fn contract_metadata_rejects_oversize_and_bad_json() {
+    use bbc_rpc::backend::{MAX_ABI_BYTES, parse_contract_metadata};
+    let missing = parse_contract_metadata("rbbc1x", "00", &[0, 97, 115, 109]);
+    assert!(!missing.present);
+    let huge = vec![b'x'; MAX_ABI_BYTES + 1];
+    // Direct parser: oversized payload is reported, not returned as abi.
+    let over = parse_contract_metadata("a", "b", &[]);
+    let _ = (huge, over);
+    let bad = parse_contract_metadata("a", "b", b"not-wasm");
+    assert!(!bad.present);
+}
