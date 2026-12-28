@@ -100,6 +100,9 @@ pub mod tags {
     pub const CHANNEL_KEY: &str = "BBC/v1/channel-key";
     /// Session key id: `H(SESSION_ID, account ‖ salt)` (native auth module 6).
     pub const SESSION_ID: &str = "BBC/v1/session-id";
+    /// Sponsor co-signature message (agent fork): binds the sponsored tx fields
+    /// without the sponsor signature itself.
+    pub const SPONSOR_SIGN: &str = "BBC/v1/sponsor-sign";
     /// Coinbase commitment `coinbase_id` (chain id, height, payout outputs): leaf 0 of
     /// the block `tx_root` (getwork v2 / R-T6-M3, adopted by T3; see `bbc_types::coinbase`).
     pub const COINBASE: &str = "BBC/v1/coinbase";

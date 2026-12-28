@@ -179,6 +179,26 @@ pub struct ChainParams {
     /// Holder-vault unbonding delay in blocks (same on every network). Must equal
     /// `bbc_consensus::vault::UNBONDING_BLOCKS`.
     pub vault_unbonding_blocks: u64,
+    /// Agent-features hard fork (batch, sponsored fees, delay-until, session GRANT_EXT).
+    /// `None` = never activate. Mainnet and testnet stay `None` until the owner
+    /// schedules a height. See docs/AGENT-ROADMAP.md.
+    pub agent_fork_height: Option<u64>,
+}
+
+impl ChainParams {
+    /// Whether the agent-features fork is active at `height`.
+    pub fn agent_fork_active(&self, height: u64) -> bool {
+        self.agent_fork_height.is_some_and(|h| height >= h)
+    }
+}
+
+/// Agent-features fork lookup from a chain id (execution paths that only have
+/// [`crate`] chain id + height). Unknown ids fail closed (fork off).
+pub fn agent_fork_active_for_chain(chain_id: u32, height: u64) -> bool {
+    match chain_id {
+        REGTEST_CHAIN_ID => height >= 1,
+        _ => false,
+    }
 }
 
 /// [`ChainParams::vault_warmup_blocks`] for every shipped network: 2,880 (~1 day).
@@ -389,6 +409,8 @@ impl ChainParams {
             pool_release_blocks: POOL_RELEASE_BLOCKS,
             vault_warmup_blocks: VAULT_WARMUP_BLOCKS,
             vault_unbonding_blocks: VAULT_UNBONDING_BLOCKS,
+            // Mainnet and testnet: unset until the owner schedules a fork.
+            agent_fork_height: None,
         }
     }
 
@@ -441,6 +463,7 @@ impl ChainParams {
         );
         p.coinbase_maturity = 10;
         p.slow_start_blocks = 0;
+        p.agent_fork_height = Some(1);
         p
     }
 }
@@ -556,6 +579,17 @@ mod tests {
         t2.chain_id = m.chain_id;
         t2.pow_limit = m.pow_limit;
         assert_eq!(t2, m);
+        assert_eq!(m.agent_fork_height, None);
+        assert_eq!(t.agent_fork_height, None);
+        assert_eq!(r.agent_fork_height, Some(1));
+        assert!(!m.agent_fork_active(u64::MAX));
+        assert!(!t.agent_fork_active(u64::MAX));
+        assert!(!r.agent_fork_active(0));
+        assert!(r.agent_fork_active(1));
+        assert!(!agent_fork_active_for_chain(MAINNET_CHAIN_ID, u64::MAX));
+        assert!(!agent_fork_active_for_chain(TESTNET_CHAIN_ID, u64::MAX));
+        assert!(agent_fork_active_for_chain(REGTEST_CHAIN_ID, 1));
+        assert!(!agent_fork_active_for_chain(REGTEST_CHAIN_ID, 0));
         // Pinned genesis times differ per network.
         let ts = MAINNET_GENESIS_TIMESTAMP.unwrap();
         assert!(ts != TESTNET_GENESIS_TIMESTAMP && ts != REGTEST_GENESIS_TIMESTAMP);

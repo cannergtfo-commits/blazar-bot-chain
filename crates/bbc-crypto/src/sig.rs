@@ -80,6 +80,9 @@ pub mod contexts {
     /// Distinct from [`TX`], so a session signature can never authorize as the account
     /// key and vice versa.
     pub const SESSION_TX: &[u8] = b"BBC/v1/session-tx";
+    /// Fee-payer co-signature on a sponsored transaction (agent fork). Distinct from
+    /// [`TX`] so a sponsor signature cannot authorize as the sender.
+    pub const SPONSOR_TX: &[u8] = b"BBC/v1/sponsor-tx";
 }
 
 /// Verify `sig` over `msg` with public key `pk` under `scheme` and FIPS 204 context `ctx`.

@@ -31,5 +31,12 @@ Layouts:
     key_epoch + 1, new_key)`, context `BBC/v1/key-rotation`, at most 16 KiB);
   * tag 2 Deploy: `code ‖ init_args ‖ salt [32]`;
   * tag 3 Call: `contract [32] ‖ value u128 ‖ entry ‖ args`;
-  * tag 4 Native: `module u32 ‖ method u32 ‖ args`.
+  * tag 4 Native: `module u32 ‖ method u32 ‖ args`;
+  * tag 5 Batch (agent fork): `n u8 ‖ n × Action` (`n` in 1..=8; each inner is a leaf);
+  * tag 6 Sponsored (agent fork): `fee_payer [32] ‖ max_sponsor_fee u128 ‖
+    sponsor_scheme u8 ‖ option(sponsor_pk) ‖ sponsor_sig ‖ inner Action`;
+  * tag 7 DelayUntil (agent fork): `valid_after u64 ‖ inner Action`.
 * **Witness:** `scheme u8 ‖ option(pk bytes) ‖ signature bytes`.
+
+Tags 5–7 decode on every network but are invalid until `agent_fork_height`.
+Mainnet and testnet leave that height unset. See docs/AGENT-ROADMAP.md.
