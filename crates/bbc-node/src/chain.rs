@@ -487,15 +487,28 @@ impl ChainManager {
         let swept = self.storage_swept;
         let from = if swept { pack_upto } else { 1 };
         if pack_upto >= 1 {
-            for h in from..=pack_upto {
-                if let Some(id) = self.active_at(h)
+            if swept {
+                if let Some(id) = self.active_at(pack_upto)
                     && let Err(e) = self.store.pack_block(&id)
                 {
                     tracing::warn!(
                         target: "bbc_node::store",
-                        height = h,
+                        height = pack_upto,
                         error = %e,
                         "could not pack finalized block"
+                    );
+                }
+            } else {
+                let ids: Vec<Hash32> = (from..=pack_upto)
+                    .filter_map(|h| self.active_at(h))
+                    .collect();
+                if let Err(e) = self.store.pack_blocks(&ids) {
+                    tracing::warn!(
+                        target: "bbc_node::store",
+                        from,
+                        to = pack_upto,
+                        error = %e,
+                        "could not pack finalized blocks"
                     );
                 }
             }

@@ -7,10 +7,15 @@
 //! removed. Reads look at the loose file first, then the pack index.
 //!
 //! Crash safety:
-//! * a record is appended, then the pack is fsynced, then the index is replaced
-//!   atomically (temp file, fsync, rename, directory fsync);
+//! * during normal runtime, a record is appended and the pack is fsynced before the
+//!   loose file is removed; the index is flushed lazily every `INDEX_FLUSH_EVERY`
+//!   appends (or immediately when a pruned id is unpruned) instead of rewriting the
+//!   whole index on every block;
+//! * during batched migration / compaction, records are appended through a
+//!   `PackWriter`, the pack is fsynced once per batch (and on rotation) before any
+//!   loose files in that batch are removed, and the index is written once at the end;
 //! * on open, a torn pack tail is truncated and any complete record missing from the
-//!   index is adopted (crash after the append, before the index rename);
+//!   index is adopted (crash after the append/fsync, before the index rename);
 //! * leftover `.tmp` files are deleted; pack files not named by the index are removed
 //!   after a compaction swap.
 
@@ -45,6 +50,10 @@ const PACK_ROTATE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PACKS: u32 = 1_000_000;
 /// Max index records (bounds a corrupt length).
 const MAX_INDEX_RECORDS: usize = 50_000_000;
+/// Normal-runtime index flush cadence (blocks packed between full index rewrites).
+/// Crash-safe: `open()` scans packs and adopts any complete record appended after the
+/// last index write.
+const INDEX_FLUSH_EVERY: usize = 256;
 
 /// I/O error mapper used by the pack layer.
 fn io(e: std::io::Error) -> StoreError {
@@ -77,6 +86,8 @@ pub struct PackState {
     pub events: BTreeMap<Hash32, Loc>,
     /// Ids forgotten by prune. Scan must not revive them (B3-7).
     pub pruned: BTreeSet<Hash32>,
+    /// Number of packed records appended since the last `persist_index`.
+    pub dirty_since_index: usize,
 }
 
 impl PackState {
@@ -312,8 +323,18 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn persist_index(root: &Path, st: &PackState) -> Result<(), StoreError> {
-    atomic_write(&index_path(root), &encode_index(st))
+fn persist_index(root: &Path, st: &mut PackState) -> Result<(), StoreError> {
+    atomic_write(&index_path(root), &encode_index(st))?;
+    st.dirty_since_index = 0;
+    Ok(())
+}
+
+/// Persist the index if any records were appended since the last flush.
+pub fn flush_index(root: &Path, st: &mut PackState) -> Result<(), StoreError> {
+    if st.dirty_since_index > 0 {
+        persist_index(root, st)?;
+    }
+    Ok(())
 }
 
 fn parse_pack_name(name: &str) -> Option<u32> {
@@ -403,7 +424,7 @@ pub fn open(root: &Path) -> Result<PackState, StoreError> {
         st.active = None;
         st.active_len = 0;
     }
-    persist_index(root, &st)?;
+    persist_index(root, &mut st)?;
     Ok(st)
 }
 
@@ -423,8 +444,42 @@ fn ensure_active(root: &Path, st: &mut PackState, need: u64) -> Result<u32, Stor
         .ok_or_else(|| StoreError::Io("no active pack".into()))
 }
 
-/// Append `payload` as `kind`/`id` and return its location. Does not update the index.
-fn append_record(
+/// Open handle to the active packfile for batched appends (migration, compaction).
+/// Does not fsync on every record; callers must call [`Self::sync`] before removing
+/// loose source files.
+pub struct PackWriter {
+    pack: u32,
+    file: File,
+}
+
+impl PackWriter {
+    fn open_for(root: &Path, pack: u32) -> Result<Self, StoreError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(pack_path(root, pack))
+            .map_err(io)?;
+        Ok(Self { pack, file })
+    }
+
+    /// Fsync the currently open packfile.
+    pub fn sync(&mut self) -> Result<(), StoreError> {
+        self.file.sync_all().map_err(io)
+    }
+}
+
+/// Fsync the writer's active packfile if one is open.
+pub fn sync_writer(writer: &mut Option<PackWriter>) -> Result<(), StoreError> {
+    if let Some(w) = writer.as_mut() {
+        w.sync()?;
+    }
+    Ok(())
+}
+
+/// Append `payload` through `writer` without per-record fsync (fsyncs the old pack
+/// before rotating to a new one).
+fn append_record_batched(
+    writer: &mut Option<PackWriter>,
     root: &Path,
     st: &mut PackState,
     kind: u8,
@@ -433,19 +488,38 @@ fn append_record(
 ) -> Result<Loc, StoreError> {
     let rec = encode_record(kind, id, payload)?;
     let need = u64::try_from(rec.len()).unwrap_or(u64::MAX);
+    let prev = st.active;
     let pack = ensure_active(root, st, need)?;
-    let path = pack_path(root, pack);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(io)?;
+    if prev != Some(pack) {
+        sync_writer(writer)?;
+        *writer = None;
+    }
+    let reopen = writer.as_ref().is_none_or(|w| w.pack != pack);
+    if reopen {
+        *writer = Some(PackWriter::open_for(root, pack)?);
+    }
     let offset = st.active_len;
-    f.write_all(&rec).map_err(io)?;
-    f.sync_all().map_err(io)?;
+    if let Some(w) = writer.as_mut() {
+        w.file.write_all(&rec).map_err(io)?;
+    }
     st.active_len = st.active_len.saturating_add(need);
     let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
     Ok(Loc { pack, offset, len })
+}
+
+/// Append `payload` as `kind`/`id` and fsync the packfile. Does not update the index.
+#[cfg(test)]
+fn append_record(
+    root: &Path,
+    st: &mut PackState,
+    kind: u8,
+    id: &Hash32,
+    payload: &[u8],
+) -> Result<Loc, StoreError> {
+    let mut writer = None;
+    let loc = append_record_batched(&mut writer, root, st, kind, id, payload)?;
+    sync_writer(&mut writer)?;
+    Ok(loc)
 }
 
 /// Read a packed payload.
@@ -455,7 +529,52 @@ pub fn read_payload(root: &Path, loc: Loc, kind: u8) -> Option<Vec<u8>> {
     (k == kind && u32::try_from(payload.len()).ok() == Some(loc.len)).then_some(payload)
 }
 
-/// Pack one block body (and optional events). Idempotent. Writes the index once.
+/// Outcome of [`pack_one_unsynced`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackOutcome {
+    /// Whether any new record was appended.
+    pub appended: bool,
+    /// Whether `id` was removed from `st.pruned` (requires an index flush before
+    /// relying on restart scan).
+    pub unpruned: bool,
+}
+
+/// Append one block body (and optional events) into `writer` without fsyncing or
+/// rewriting the index. Caller must call [`sync_writer`] before deleting loose files,
+/// and [`flush_index`] when the batch finishes.
+pub fn pack_one_unsynced(
+    writer: &mut Option<PackWriter>,
+    root: &Path,
+    st: &mut PackState,
+    id: &Hash32,
+    block: Option<&[u8]>,
+    events: Option<&[u8]>,
+) -> Result<PackOutcome, StoreError> {
+    let unpruned = st.pruned.remove(id);
+    let mut appended = false;
+    if let Some(b) = block
+        && !st.blocks.contains_key(id)
+    {
+        let loc = append_record_batched(writer, root, st, KIND_BLOCK, id, b)?;
+        st.blocks.insert(*id, loc);
+        appended = true;
+    }
+    if let Some(ev) = events
+        && !st.events.contains_key(id)
+    {
+        let loc = append_record_batched(writer, root, st, KIND_EVENTS, id, ev)?;
+        st.events.insert(*id, loc);
+        appended = true;
+    }
+    if appended || unpruned {
+        st.dirty_since_index = st.dirty_since_index.saturating_add(1);
+    }
+    Ok(PackOutcome { appended, unpruned })
+}
+
+/// Pack one block body (and optional events). Idempotent. Fsyncs the packfile, and
+/// persists the index lazily every `INDEX_FLUSH_EVERY` blocks (or immediately if a
+/// previously pruned id is re-packed).
 pub fn pack_one(
     root: &Path,
     st: &mut PackState,
@@ -463,20 +582,10 @@ pub fn pack_one(
     block: &[u8],
     events: Option<&[u8]>,
 ) -> Result<(), StoreError> {
-    let mut dirty = st.pruned.remove(id);
-    if !st.blocks.contains_key(id) {
-        let loc = append_record(root, st, KIND_BLOCK, id, block)?;
-        st.blocks.insert(*id, loc);
-        dirty = true;
-    }
-    if let Some(ev) = events
-        && !st.events.contains_key(id)
-    {
-        let loc = append_record(root, st, KIND_EVENTS, id, ev)?;
-        st.events.insert(*id, loc);
-        dirty = true;
-    }
-    if dirty {
+    let mut writer = None;
+    let out = pack_one_unsynced(&mut writer, root, st, id, Some(block), events)?;
+    sync_writer(&mut writer)?;
+    if out.unpruned || st.dirty_since_index >= INDEX_FLUSH_EVERY {
         persist_index(root, st)?;
     }
     Ok(())
@@ -512,21 +621,25 @@ pub fn compact(root: &Path, st: &mut PackState) -> Result<(), StoreError> {
         next_pack: st.next_pack,
         ..PackState::default()
     };
+    let mut writer = None;
     for (id, loc) in live_blocks {
         let Some(payload) = read_payload(root, loc, KIND_BLOCK) else {
             continue;
         };
-        let new_loc = append_record(root, &mut next, KIND_BLOCK, &id, &payload)?;
+        let new_loc =
+            append_record_batched(&mut writer, root, &mut next, KIND_BLOCK, &id, &payload)?;
         next.blocks.insert(id, new_loc);
     }
     for (id, loc) in live_events {
         let Some(payload) = read_payload(root, loc, KIND_EVENTS) else {
             continue;
         };
-        let new_loc = append_record(root, &mut next, KIND_EVENTS, &id, &payload)?;
+        let new_loc =
+            append_record_batched(&mut writer, root, &mut next, KIND_EVENTS, &id, &payload)?;
         next.events.insert(id, new_loc);
     }
-    persist_index(root, &next)?;
+    sync_writer(&mut writer)?;
+    persist_index(root, &mut next)?;
     let keep: BTreeSet<u32> = next
         .blocks
         .values()
@@ -683,6 +796,123 @@ mod tests {
             read_payload(&dir, loc, KIND_BLOCK).as_deref(),
             Some(&b"payload7"[..])
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_runtime_index_recovers_after_crash_without_flush() {
+        let dir = tmp("lazy");
+        let mut st = open(&dir).unwrap();
+        for n in 1u8..=10 {
+            pack_one(
+                &dir,
+                &mut st,
+                &id(n),
+                format!("blk-{n}").as_bytes(),
+                Some(format!("evt-{n}").as_bytes()),
+            )
+            .unwrap();
+        }
+        // Index was NOT rewritten for 10 blocks (< INDEX_FLUSH_EVERY).
+        assert_eq!(st.dirty_since_index, 10);
+        // Simulate crash before any index flush.
+        drop(st);
+        let st = open(&dir).unwrap();
+        assert_eq!(st.dirty_since_index, 0);
+        for n in 1u8..=10 {
+            let loc = *st.blocks.get(&id(n)).expect("block adopted on open");
+            assert_eq!(
+                read_payload(&dir, loc, KIND_BLOCK).as_deref(),
+                Some(format!("blk-{n}").as_bytes())
+            );
+            let eloc = *st.events.get(&id(n)).expect("events adopted on open");
+            assert_eq!(
+                read_payload(&dir, eloc, KIND_EVENTS).as_deref(),
+                Some(format!("evt-{n}").as_bytes())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_migration_crash_mid_way_recovers_and_finishes() {
+        let dir = tmp("batch-crash");
+        let mut st = open(&dir).unwrap();
+        let mut writer = None;
+        // Chunk 1 (1..=10): appended, synced, NO index written yet.
+        for n in 1u8..=10 {
+            pack_one_unsynced(
+                &mut writer,
+                &dir,
+                &mut st,
+                &id(n),
+                Some(format!("block-{n}").as_bytes()),
+                Some(format!("event-{n}").as_bytes()),
+            )
+            .unwrap();
+        }
+        sync_writer(&mut writer).unwrap();
+        // Chunk 2 (11..=15): appended, followed by a torn record tail, crash before sync/index.
+        for n in 11u8..=15 {
+            pack_one_unsynced(
+                &mut writer,
+                &dir,
+                &mut st,
+                &id(n),
+                Some(format!("block-{n}").as_bytes()),
+                None,
+            )
+            .unwrap();
+        }
+        {
+            let n = st.active.unwrap();
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(pack_path(&dir, n))
+                .unwrap();
+            f.write_all(b"BBCPACK1\x01partial-torn-record").unwrap();
+            f.sync_all().unwrap();
+        }
+        drop(writer);
+        drop(st);
+
+        // Reopen after crash: torn tail truncated, complete records adopted.
+        let mut st = open(&dir).unwrap();
+        for n in 1u8..=15 {
+            assert!(st.has_block(&id(n)), "block {n} recovered");
+        }
+        // Resume migration across all 1..=25: already-packed ids are no-ops, 16..=25 are appended.
+        let mut writer = None;
+        for n in 1u8..=25 {
+            pack_one_unsynced(
+                &mut writer,
+                &dir,
+                &mut st,
+                &id(n),
+                Some(format!("block-{n}").as_bytes()),
+                Some(format!("event-{n}").as_bytes()),
+            )
+            .unwrap();
+        }
+        sync_writer(&mut writer).unwrap();
+        flush_index(&dir, &mut st).unwrap();
+        drop(writer);
+        drop(st);
+
+        // Final reopen: all 25 blocks + events present and readable.
+        let st = open(&dir).unwrap();
+        for n in 1u8..=25 {
+            let loc = *st.blocks.get(&id(n)).unwrap();
+            assert_eq!(
+                read_payload(&dir, loc, KIND_BLOCK).as_deref(),
+                Some(format!("block-{n}").as_bytes())
+            );
+            let eloc = *st.events.get(&id(n)).unwrap();
+            assert_eq!(
+                read_payload(&dir, eloc, KIND_EVENTS).as_deref(),
+                Some(format!("event-{n}").as_bytes())
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

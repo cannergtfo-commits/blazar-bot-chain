@@ -104,6 +104,16 @@ pub trait ChainStore: Send + Sync {
         let _ = id;
         Ok(())
     }
+    /// Pack a slice of finalized block ids in batches, logging progress for large
+    /// migrations. Default calls [`Self::pack_block`] on each id.
+    fn pack_blocks(&self, ids: &[Hash32]) -> Result<u64, StoreError> {
+        let mut packed = 0u64;
+        for id in ids {
+            self.pack_block(id)?;
+            packed = packed.saturating_add(1);
+        }
+        Ok(packed)
+    }
     /// Drop the body and events of `id` (pruned). Headers stay in the header log.
     /// Default: [`Self::remove_block`].
     fn prune_body(&self, id: &Hash32) -> Result<(), StoreError> {
@@ -662,6 +672,13 @@ impl ChainStore for FileStore {
     }
 
     fn pack_block(&self, id: &Hash32) -> Result<(), StoreError> {
+        let blk_path = self.block_path(id);
+        let evt_path = self.events_path(id);
+        let has_loose_blk = blk_path.exists();
+        let has_loose_evt = evt_path.exists();
+        if !has_loose_blk && !has_loose_evt {
+            return Ok(());
+        }
         let _g = lock(&self.write);
         let Some(block) = self.get_block(id) else {
             return Ok(());
@@ -672,10 +689,107 @@ impl ChainStore for FileStore {
             let mut st = lock(&self.packs);
             crate::pack::pack_one(&self.dir, &mut st, id, &bytes, events.as_deref())?;
         }
-        // Loose files are removed only after the pack and index are durable.
-        let _ = std::fs::remove_file(self.block_path(id));
-        let _ = std::fs::remove_file(self.events_path(id));
+        // Loose files are removed only after the packfile is fsynced.
+        let _ = std::fs::remove_file(blk_path);
+        let _ = std::fs::remove_file(evt_path);
         Ok(())
+    }
+
+    fn pack_blocks(&self, ids: &[Hash32]) -> Result<u64, StoreError> {
+        const CHUNK_BLOCKS: usize = 1_000;
+        let pending: Vec<Hash32> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.block_path(id).exists() || self.events_path(id).exists())
+            .collect();
+        let total = pending.len();
+        if total == 0 {
+            return Ok(0);
+        }
+        if total == 1
+            && let Some(only) = pending.first()
+        {
+            self.pack_block(only)?;
+            return Ok(1);
+        }
+
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "bbc_node::store",
+            total,
+            "packing finalized loose blocks into packfiles"
+        );
+        let _g = lock(&self.write);
+        let mut st = lock(&self.packs);
+        let mut writer: Option<crate::pack::PackWriter> = None;
+        let mut done = 0usize;
+
+        for chunk in pending.chunks(CHUNK_BLOCKS) {
+            let mut to_remove: Vec<Hash32> = Vec::with_capacity(chunk.len());
+            let mut need_index_flush = false;
+            for id in chunk {
+                let blk_bytes = if st.has_block(id) {
+                    None
+                } else {
+                    read_capped(&self.block_path(id), MAX_BLOCK_BYTES)
+                        .and_then(|raw| Self::decode_block_bytes(id, &raw))
+                        .map(|b| b.to_canonical_bytes())
+                };
+                let evt_bytes = if st.events.contains_key(id) {
+                    None
+                } else {
+                    read_capped(&self.events_path(id), crate::events::MAX_FILE_BYTES)
+                };
+                if blk_bytes.is_none() && !st.has_block(id) && evt_bytes.is_none() {
+                    continue;
+                }
+                let out = crate::pack::pack_one_unsynced(
+                    &mut writer,
+                    &self.dir,
+                    &mut st,
+                    id,
+                    blk_bytes.as_deref(),
+                    evt_bytes.as_deref(),
+                )?;
+                if out.unpruned {
+                    need_index_flush = true;
+                }
+                to_remove.push(*id);
+            }
+            // Fsync the packfile once for the entire chunk before removing loose files.
+            crate::pack::sync_writer(&mut writer)?;
+            if need_index_flush {
+                crate::pack::flush_index(&self.dir, &mut st)?;
+            }
+            for id in &to_remove {
+                let _ = std::fs::remove_file(self.block_path(id));
+                let _ = std::fs::remove_file(self.events_path(id));
+            }
+            done = done.saturating_add(chunk.len());
+            let pct = done.saturating_mul(100).checked_div(total).unwrap_or(100);
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            tracing::info!(
+                target: "bbc_node::store",
+                packed = done,
+                total,
+                pct,
+                elapsed_ms,
+                "block packing progress"
+            );
+        }
+
+        // Write the pack index once at the end of the migration.
+        crate::pack::flush_index(&self.dir, &mut st)?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: "bbc_node::store",
+            packed = done,
+            active_pack = st.active,
+            active_len = st.active_len,
+            elapsed_ms,
+            "block packing complete"
+        );
+        Ok(u64::try_from(done).unwrap_or(u64::MAX))
     }
 
     fn prune_body(&self, id: &Hash32) -> Result<(), StoreError> {
@@ -811,6 +925,68 @@ mod tests {
         .unwrap();
         let fs = FileStore::open(&dir).unwrap();
         assert_eq!(fs.get_block(&b.id()), Some(b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_store_batch_pack_and_crash_recovery() {
+        let dir = std::env::temp_dir().join(format!("bbc-store-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fs = FileStore::open(&dir).unwrap();
+        let blocks: Vec<Block> = (1u8..=25).map(block).collect();
+        let ids: Vec<Hash32> = blocks.iter().map(Block::id).collect();
+        for (i, b) in blocks.iter().enumerate() {
+            fs.put_block(b).unwrap();
+            fs.put_events(&b.id(), format!("ev-{i}").as_bytes())
+                .unwrap();
+        }
+        // Pack first 10 via pack_blocks, then simulate a mid-migration crash: append
+        // blocks 11..=15 without index flush + torn bytes, leaving loose files 11..=25.
+        assert_eq!(fs.pack_blocks(&ids[..10]).unwrap(), 10);
+        for b in &blocks[..10] {
+            assert!(!fs.block_path(&b.id()).exists());
+            assert!(!fs.events_path(&b.id()).exists());
+        }
+        {
+            let mut st = lock(&fs.packs);
+            let mut writer = None;
+            for b in &blocks[10..15] {
+                crate::pack::pack_one_unsynced(
+                    &mut writer,
+                    &fs.dir,
+                    &mut st,
+                    &b.id(),
+                    Some(&b.to_canonical_bytes()),
+                    None,
+                )
+                .unwrap();
+            }
+            crate::pack::sync_writer(&mut writer).unwrap();
+            let active = st.active.unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(fs.dir.join("packs").join(format!("pack-{active:06}.dat")))
+                .unwrap();
+            f.write_all(b"torn-tail-after-crash").unwrap();
+            f.sync_all().unwrap();
+        }
+        drop(fs);
+
+        // Reopen and finish migrating all 25 ids.
+        let fs = FileStore::open(&dir).unwrap();
+        let remaining = fs.pack_blocks(&ids).unwrap();
+        assert_eq!(remaining, 15);
+        for (i, b) in blocks.iter().enumerate() {
+            assert!(!fs.block_path(&b.id()).exists());
+            assert!(!fs.events_path(&b.id()).exists());
+            assert_eq!(fs.get_block(&b.id()), Some(b.clone()));
+            assert_eq!(
+                fs.get_events(&b.id()).as_deref(),
+                Some(format!("ev-{i}").as_bytes())
+            );
+        }
+        // Second call is an instant no-op.
+        assert_eq!(fs.pack_blocks(&ids).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

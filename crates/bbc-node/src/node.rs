@@ -497,7 +497,7 @@ impl Node {
             let t = std::time::Instant::now();
             let rep = c.recover(&node.gate, unix_now());
             let took = t.elapsed();
-            crate::logging::recovery(&rep, took);
+            crate::logging::recovery(&rep, took, node.cfg.data_dir.is_none());
             if let (false, Some(dir)) = (marked, &node.cfg.data_dir) {
                 // A pre-F6 dir that linked to our genesis (checked above), or this chain
                 // under older rules (replayed above): adopt it under the current rules.
