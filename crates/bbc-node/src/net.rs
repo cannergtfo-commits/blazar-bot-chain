@@ -67,6 +67,10 @@ pub const PARK_MAX: Duration = Duration::from_secs(300);
 pub const BODY_MISS_DROP: u32 = 3;
 /// Bound on the PB2-01 bookkeeping maps (cleared when exceeded; they only speed up drops).
 const MAX_BODY_TRACK: usize = 8_192;
+/// How long a block-request credit stays valid for a late reply.
+const ASKED_BLOCK_GRACE: Duration = Duration::from_secs(2 * 60 * 60);
+/// Memory bound on per-peer block-request credits.
+const ASKED_BLOCK_HARD_CAP: usize = 100_000;
 /// A peer over its message / byte budget is read more slowly (QUIC flow control pushes
 /// back on the sender); after this long continuously over budget it is disconnected,
 /// without a ban.
@@ -1619,7 +1623,7 @@ struct PeerLoop {
     known_set: HashSet<Hash32>,
     /// Bodies this peer was asked for recently (bounded). A body that arrives after its
     /// request timed out and moved elsewhere is still solicited, so it is not scored.
-    asked_blocks: VecDeque<Hash32>,
+    asked_blocks: VecDeque<(Hash32, Instant)>,
     /// Txs this peer was asked for recently (bounded). A reply after `tx_request_secs`
     /// is still solicited, so a slow honest peer is not scored `Unrequested`.
     asked_txs: VecDeque<Hash32>,
@@ -1705,7 +1709,7 @@ impl PeerLoop {
                     .blocks_in_flight
                     .get(&id)
                     .is_some_and(|(p, _, _)| *p == self.key)
-                    || self.asked_blocks.contains(&id)
+                    || self.asked_blocks.iter().any(|(asked, _)| asked == &id)
             }
             Message::Tx(t) => {
                 let w = t.wtxid();
@@ -1867,9 +1871,26 @@ impl PeerLoop {
         }
     }
 
+    /// Drop block-request credits only after ASKED_BLOCK_GRACE, never because a later
+    /// hedge or pipelined request filled a small count cap. A late honest reply keeps
+    /// its credit. A hard cap bounds memory if a peer is asked for a huge number of
+    /// bodies and never answers.
+    fn trim_asked_blocks(&mut self, now: Instant) {
+        while self
+            .asked_blocks
+            .front()
+            .is_some_and(|(_, asked_at)| now.duration_since(*asked_at) > ASKED_BLOCK_GRACE)
+        {
+            self.asked_blocks.pop_front();
+        }
+        while self.asked_blocks.len() > ASKED_BLOCK_HARD_CAP {
+            self.asked_blocks.pop_front();
+        }
+    }
+
     /// Use one credit for a delivered body (PB4-03). `false` when there was none.
     fn take_credit(&mut self, id: &Hash32) -> bool {
-        match self.asked_blocks.iter().position(|x| x == id) {
+        match self.asked_blocks.iter().position(|(asked, _)| asked == id) {
             Some(i) => {
                 self.asked_blocks.remove(i);
                 true
@@ -1968,13 +1989,11 @@ impl PeerLoop {
                 n.max_blocks_in_flight = inflight;
             }
         }
+        let now = Instant::now();
         for id in &ids {
-            self.asked_blocks.push_back(*id);
+            self.asked_blocks.push_back((*id, now));
         }
-        let keep = self.inflight_cap().saturating_mul(8);
-        while self.asked_blocks.len() > keep {
-            self.asked_blocks.pop_front();
-        }
+        self.trim_asked_blocks(now);
         send(&self.tx, Message::GetBlocks(ids));
         // Pipeline: fill the rest of the IBD window without waiting for the next tick.
         if (self.node.catching_up() || self.node.in_ibd()) && want >= MAX_BLOCKS_PER_REQUEST {
@@ -2035,13 +2054,11 @@ impl PeerLoop {
         if ids.is_empty() {
             return;
         }
+        let now = Instant::now();
         for id in &ids {
-            self.asked_blocks.push_back(*id);
+            self.asked_blocks.push_back((*id, now));
         }
-        let keep = self.inflight_cap().saturating_mul(8);
-        while self.asked_blocks.len() > keep {
-            self.asked_blocks.pop_front();
-        }
+        self.trim_asked_blocks(now);
         send(&self.tx, Message::GetBlocks(ids));
     }
 
@@ -2861,7 +2878,7 @@ mod bar_list_tests {
             })
             .collect();
         for id in &ids {
-            peer.asked_blocks.push_back(*id);
+            peer.asked_blocks.push_back((*id, Instant::now()));
         }
 
         // Put one stalled body in flight on another peer so `hedge_blocks` actually runs.
@@ -2880,5 +2897,60 @@ mod bar_list_tests {
             peer.take_credit(&ids[0]),
             "earliest pipelined IBD block credit was evicted by hedge_blocks (would trigger Unrequested ban)"
         );
+    }
+
+    /// More than the old 512-credit cap of recent pipelined requests must survive a
+    /// hedge. Before the grace-period trim, the oldest credit was evicted and a late
+    /// honest reply was scored Unrequested.
+    #[test]
+    fn ibd_late_reply_credit_survives_beyond_old_cap() {
+        let cfg = crate::config::NodeConfig {
+            min_chain_work: Some("100000".to_string()),
+            ..Default::default()
+        };
+        let node = crate::node::Node::new(cfg).unwrap();
+        assert!(node.in_ibd(), "node must be in IBD for this test");
+
+        let (tx, _rx) = mpsc::channel(16);
+        let addr: SocketAddr = "127.0.0.1:18645".parse().unwrap();
+        let mut peer = PeerLoop::new(&node, 1, addr, tx, Hash32([1u8; 32]), true);
+
+        let now = Instant::now();
+        let ids: Vec<Hash32> = (0u32..700)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&i.to_le_bytes());
+                Hash32(h)
+            })
+            .collect();
+        for id in &ids {
+            peer.asked_blocks.push_back((*id, now));
+        }
+
+        let stalled_at = now
+            .checked_sub(HEDGE_AFTER + Duration::from_secs(1))
+            .unwrap();
+        let hedge_id = Hash32([0xFFu8; 32]);
+        lock(&node.net)
+            .blocks_in_flight
+            .insert(hedge_id, (2, stalled_at, now + Duration::from_secs(30)));
+
+        peer.hedge_blocks(now);
+
+        assert!(
+            peer.take_credit(&ids[0]),
+            "late honest reply credit was evicted by the count cap"
+        );
+    }
+
+    /// A block this peer was never asked for is still not credited.
+    #[test]
+    fn unsolicited_block_has_no_request_credit() {
+        let node = crate::node::Node::new(crate::config::NodeConfig::default()).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let addr: SocketAddr = "127.0.0.1:18645".parse().unwrap();
+        let mut peer = PeerLoop::new(&node, 1, addr, tx, Hash32([1u8; 32]), true);
+        let id = Hash32([0xABu8; 32]);
+        assert!(!peer.take_credit(&id));
     }
 }
