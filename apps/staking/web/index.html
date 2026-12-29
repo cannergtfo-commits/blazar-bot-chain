@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Blazar Bot Chain (BBC) — Staking &amp; Creator Rewards</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #121826;
+      --border: #1f2a40;
+      --text: #e6ecf5;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #0e1420;
+    }
+    .brand h1 { margin: 0; font-size: 1.2rem; }
+    .badge {
+      display: inline-block;
+      font-size: 0.72rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      margin-left: 6px;
+      vertical-align: middle;
+    }
+    .badge.ok { border-color: #166534; color: #86efac; background: #052e16; }
+    .badge.qk { border-color: #0369a1; color: #7dd3fc; background: #082f49; }
+    main { max-width: 1100px; margin: 24px auto; padding: 0 20px 60px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 20px; }
+    .tab {
+      background: var(--card);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 8px 16px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .tab.active { color: var(--text); border-color: var(--accent); background: #142238; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 18px;
+    }
+    .card h2, .card h3 { margin-top: 0; font-size: 1.05rem; }
+    .stat-label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; word-break: break-all; }
+    button {
+      background: var(--accent);
+      color: #04101c;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; }
+    input, select {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0b111d;
+      color: var(--text);
+      margin-top: 4px;
+    }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 10px; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
+    pre {
+      background: #070b12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+    }
+    .notice {
+      font-size: 0.83rem;
+      color: var(--muted);
+      border-left: 3px solid var(--accent);
+      padding-left: 12px;
+      margin: 10px 0;
+    }
+    .status-bar { margin-top: 10px; font-size: 0.85rem; }
+    .hidden { display: none; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 18px 24px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Blazar Bot Chain (BBC) Staking &amp; Creator Rewards</h1>
+      <span class="badge">Beta · AI security-reviewed, not independently audited</span>
+      <span id="netBadge" class="badge">loading...</span>
+    </div>
+    <div>
+      <span id="walletAddr" class="mono" style="margin-right:10px;color:var(--muted)">Not connected</span>
+      <button id="connectBtn">Connect Blazar Wallet</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="grid">
+      <div class="card">
+        <div class="stat-label">Chain Tip Height</div>
+        <div class="stat-val" id="tipHeight">—</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Total Effective BBC Staked</div>
+        <div class="stat-val" id="totalStaked">—</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">Active Stakers</div>
+        <div class="stat-val" id="stakerCount">—</div>
+      </div>
+      <div class="card">
+        <div class="stat-label">BBC Staker Fee Pool (Campaign #0)</div>
+        <div class="stat-val" id="feePool">—</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="staker">Staker Dashboard</button>
+      <button class="tab" data-tab="campaigns">Active Reward Campaigns</button>
+      <button class="tab" data-tab="creator">Open a Creator Campaign</button>
+    </div>
+
+    <!-- STAKER TAB -->
+    <section id="tab-staker">
+      <div class="card">
+        <h2>Your Stake Position &amp; Native Fee Rewards</h2>
+        <div class="form-grid" style="align-items:end;margin-bottom:12px;">
+          <label>
+            Inspect any BBC address (or connect Blazar Wallet above)
+            <input id="lookupAddr" placeholder="bbc1q... or 64-hex address" />
+          </label>
+          <div>
+            <button id="lookupBtn" class="secondary">Load Position</button>
+          </div>
+        </div>
+        <div class="grid" id="posCards">
+          <div class="card" style="margin:0"><div class="stat-label">Effective Stake</div><div class="stat-val" id="myEff">0 BBC</div></div>
+          <div class="card" style="margin:0"><div class="stat-label">Warming Up</div><div class="stat-val" id="myWarm">0 BBC</div></div>
+          <div class="card" style="margin:0"><div class="stat-label">Unbonding</div><div class="stat-val" id="myUnbond">0 BBC</div></div>
+          <div class="card" style="margin:0"><div class="stat-label">Native Vault Fee Rewards</div><div class="stat-val" id="myFees">0 BBC</div></div>
+        </div>
+        <div class="notice">
+          Native holder staking uses Module 5 (minimum 0.01 BBC, warm-up 2,880 blocks on mainnet, unbonding 20,160 blocks).
+          Half of every block's base fee flows to the staking vault. Staking does not guarantee any rate of return.
+        </div>
+        <div class="form-grid" style="margin-top:12px;">
+          <label>
+            Amount (BBC) for Stake / Unstake
+            <input id="stakeAmountBbc" value="10" />
+          </label>
+          <div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;padding-bottom:10px;">
+            <button onclick="nativeVaultAction('stake')">Stake BBC</button>
+            <button class="secondary" onclick="nativeVaultAction('unstake')">Unstake</button>
+            <button class="secondary" onclick="nativeVaultAction('withdraw')">Withdraw Matured</button>
+            <button class="secondary" onclick="nativeVaultAction('claim')">Claim Vault Fees</button>
+          </div>
+        </div>
+        <div id="vaultStatus" class="status-bar"></div>
+      </div>
+
+      <div class="card">
+        <h2>Your Streaming Campaign Rewards</h2>
+        <p class="notice">
+          Creator campaigns stream linearly per block over each published epoch. Claim anytime via Blazar Wallet
+          (<span class="mono">window.blazar</span>) and inspect the public Merkle snapshot for independent verification.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Campaign</th>
+              <th>Epoch</th>
+              <th>Epoch Share</th>
+              <th>Claimable Now</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="myRewardsBody">
+            <tr><td colspan="5" style="color:var(--muted)">Connect Blazar Wallet or load an address to view claimable rewards.</td></tr>
+          </tbody>
+        </table>
+        <div id="claimStatus" class="status-bar"></div>
+      </div>
+    </section>
+
+    <!-- CAMPAIGNS TAB -->
+    <section id="tab-campaigns" class="hidden">
+      <div class="card">
+        <h2>Games &amp; Creators Rewarding BBC Stakers</h2>
+        <p class="notice">
+          Any game developer or AI agent can permissionlessly open a reward campaign in any non-freezable BBC Module-1 asset
+          (such as QK) or native BBC. Campaign opening fees go 100% to Campaign #0 (BBC Staker Fee Pool).
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Game / Campaign</th>
+              <th>Asset</th>
+              <th>Mode</th>
+              <th>Total Funded</th>
+              <th>Daily Stream</th>
+              <th>Window (Blocks)</th>
+            </tr>
+          </thead>
+          <tbody id="campaignsBody">
+            <tr><td colspan="7" style="color:var(--muted)">Loading campaigns...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- CREATOR TAB -->
+    <section id="tab-creator" class="hidden">
+      <div class="card">
+        <h2>Open a Permissionless Creator Reward Campaign</h2>
+        <p class="notice">
+          Opening a campaign locks your reward deposit (pulled via Module-1 <span class="mono">APPROVE</span> + <span class="mono">TRANSFER_FROM</span>,
+          or native BBC value), pays the configured BBC opening fee into Campaign #0 (100% to stakers), and locks any configured
+          refundable BBC bond until <span class="mono">end_height</span>.
+        </p>
+        <div class="form-grid">
+          <label>
+            Game / Project Name (1–64 ASCII chars)
+            <input id="cName" value="Kitty Bastion" />
+          </label>
+          <label>
+            Game URL (optional, <= 128 chars)
+            <input id="cUrl" value="https://kitty.blazarforce.net" />
+          </label>
+          <label>
+            Asset Symbol (1–12 chars)
+            <input id="cSym" value="QK" />
+          </label>
+          <label>
+            Asset ID (64 hex; all zeros for native BBC)
+            <input id="cAsset" value="4382b24a92d2b295d1799f6c1aae4dc1a0e39b8e25468cc643ec1ef9a24dd298" />
+          </label>
+          <label>
+            Total Reward Deposit (whole tokens, 18 decimals)
+            <input id="cDeposit" value="30000000" />
+          </label>
+          <label>
+            Duration (blocks; 2,880 = ~1 day)
+            <input id="cDuration" value="86400" />
+          </label>
+          <label>
+            Weighting Mode
+            <select id="cMode">
+              <option value="0">0 — StakeProRata (weighted by staked BBC)</option>
+              <option value="1">1 — FeeCashback (weighted by BBC tx fees paid, capped <= 1.0x)</option>
+            </select>
+          </label>
+          <label>
+            Fee Cashback Cap (bps, 1–10000; 0 for StakeProRata)
+            <input id="cRebateBps" value="0" />
+          </label>
+          <label>
+            Minimum Stake to Qualify (whole BBC; >0 required for FeeCashback)
+            <input id="cMinStake" value="0" />
+          </label>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;">
+          <button onclick="buildAndSubmitCampaign(true)">Sign &amp; Open with Blazar Wallet</button>
+          <button class="secondary" onclick="buildAndSubmitCampaign(false)">Build Args &amp; CLI Command Only</button>
+        </div>
+        <div id="creatorStatus" class="status-bar"></div>
+        <pre id="creatorOutput" class="hidden"></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    Blazar Bot Chain (BBC) · Beta · AI security-reviewed, not independently audited ·
+    No profit, price, or yield promises. Reward campaigns stream fixed token budgets funded by creators.
+  </footer>
+
+  <script>
+    const ONE = 10n ** 18n;
+    const QK_ID = "4382b24a92d2b295d1799f6c1aae4dc1a0e39b8e25468cc643ec1ef9a24dd298";
+    const ZERO_ID = "0".repeat(64);
+    let state = { overview: null, address: null };
+
+    function fmtUnits(baseStr, maxFrac = 4) {
+      const v = BigInt(baseStr || "0");
+      const whole = v / ONE;
+      const frac = v % ONE;
+      if (frac === 0n || maxFrac === 0) return whole.toLocaleString("en-US");
+      const f = frac.toString().padStart(18, "0").slice(0, maxFrac).replace(/0+$/, "");
+      return f ? whole.toLocaleString("en-US") + "." + f : whole.toLocaleString("en-US");
+    }
+
+    function parseWholeToBase(str) {
+      const s = String(str || "0").trim();
+      if (!/^\d+(\.\d+)?$/.test(s)) throw new Error("Invalid decimal amount: " + s);
+      const [w, f = ""] = s.split(".");
+      const frac = (f + "0".repeat(18)).slice(0, 18);
+      return (BigInt(w) * ONE + BigInt(frac)).toString();
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    // Tabs
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const target = btn.dataset.tab;
+        ["staker", "campaigns", "creator"].forEach((id) => {
+          document.getElementById("tab-" + id).classList.toggle("hidden", id !== target);
+        });
+      });
+    });
+
+    async function loadOverview() {
+      const res = await fetch("/api/overview");
+      const data = await res.json();
+      state.overview = data;
+      document.getElementById("netBadge").textContent = data.chain?.network || "unknown";
+      document.getElementById("tipHeight").textContent = (data.chain?.best_height ?? 0).toLocaleString("en-US");
+      document.getElementById("totalStaked").textContent = fmtUnits(data.total_effective_stake) + " BBC";
+      document.getElementById("stakerCount").textContent = String(data.staker_count ?? 0);
+      document.getElementById("feePool").textContent = fmtUnits(data.config?.bbc_fee_pool || "0") + " BBC";
+
+      const tbody = document.getElementById("campaignsBody");
+      const camps = data.campaigns || [];
+      if (!camps.length) {
+        tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted)">No campaigns deployed yet.</td></tr>';
+      } else {
+        tbody.innerHTML = camps.map((c) => {
+          const badge = c.is_verified_qk
+            ? '<span class="badge qk">Verified QK</span>'
+            : c.is_native_bbc
+            ? '<span class="badge ok">Native BBC</span>'
+            : '<span class="badge">Module-1 Asset</span>';
+          const urlLink = c.game_url
+            ? '<br><a href="' + esc(c.game_url) + '" target="_blank" rel="noopener">' + esc(c.game_url) + '</a>'
+            : "";
+          return "<tr>" +
+            "<td class='mono'>#" + c.id + "</td>" +
+            "<td><strong>" + esc(c.game_name) + "</strong>" + urlLink + "</td>" +
+            "<td>" + esc(c.symbol) + " " + badge + "<br><span class='mono' style='color:var(--muted)'>" + esc(c.asset_id.slice(0, 10)) + "…</span></td>" +
+            "<td>" + esc(c.mode_name) + (c.mode === 1 ? "<br><span class='mono'>cap " + (c.max_rebate_bps / 100) + "%</span>" : "") + "</td>" +
+            "<td>" + fmtUnits(c.total_funded) + " " + esc(c.symbol) + "</td>" +
+            "<td>" + (c.id === 0 ? "Fee-funded" : fmtUnits(c.daily_rate_base) + " " + esc(c.symbol) + "/day") + "</td>" +
+            "<td class='mono'>" + (c.id === 0 ? "Ongoing" : c.start_height + " → " + c.end_height) + "</td>" +
+            "</tr>";
+        }).join("");
+      }
+    }
+
+    async function loadStaker(addr) {
+      if (!addr) return;
+      document.getElementById("lookupAddr").value = addr;
+      const res = await fetch("/api/staker/" + encodeURIComponent(addr));
+      const data = await res.json();
+      const pos = data.position;
+      document.getElementById("myEff").textContent = fmtUnits(pos?.effective || "0") + " BBC";
+      document.getElementById("myWarm").textContent =
+        fmtUnits(pos?.warming || "0") + " BBC" + (pos?.warm_at ? " (at #" + pos.warm_at + ")" : "");
+      document.getElementById("myUnbond").textContent =
+        fmtUnits(pos?.unbonding || "0") + " BBC" + (pos?.unbond_at ? " (at #" + pos.unbond_at + ")" : "");
+      document.getElementById("myFees").textContent = fmtUnits(pos?.claimable || "0") + " BBC";
+
+      const tbody = document.getElementById("myRewardsBody");
+      const rows = data.rewards || [];
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">No published epoch rewards found for this address yet.</td></tr>';
+      } else {
+        tbody.innerHTML = rows.map((r) => {
+          const canClaim = BigInt(r.claimable_now) > 0n;
+          return "<tr>" +
+            "<td><strong>" + esc(r.game_name) + "</strong> (#" + r.campaign_id + ")</td>" +
+            "<td class='mono'>Epoch #" + r.epoch_id + " (" + r.epoch_start + "→" + r.epoch_end + ")</td>" +
+            "<td>" + fmtUnits(r.share_total) + " " + esc(r.symbol) + "</td>" +
+            "<td><strong>" + fmtUnits(r.claimable_now) + " " + esc(r.symbol) + "</strong></td>" +
+            "<td>" +
+              "<button " + (canClaim ? "" : "disabled") + " onclick=\"claimEpoch('" + esc(r.claim_args_hex) + "', " + r.campaign_id + ", " + r.epoch_id + ")\">Claim</button> " +
+              "<a href='" + esc(r.snapshot_url) + "' target='_blank' class='mono' style='margin-left:8px'>Verify JSON</a>" +
+            "</td>" +
+          "</tr>";
+        }).join("");
+      }
+    }
+
+    async function connectWallet() {
+      if (!window.blazar) {
+        alert("Blazar Wallet extension (window.blazar) not detected. Install Blazar Wallet (odmedleojamhcpddlkibobjdjcfpgagc) or inspect any address manually.");
+        return;
+      }
+      const res = await window.blazar.connect();
+      const addr = typeof res === "string" ? res : (res?.address || (await window.blazar.getAccount())?.address);
+      state.address = addr;
+      document.getElementById("walletAddr").textContent = addr ? addr.slice(0, 14) + "…" + addr.slice(-8) : "Connected";
+      if (addr) await loadStaker(addr);
+    }
+
+    async function claimEpoch(argsHex, cid, eid) {
+      const statusEl = document.getElementById("claimStatus");
+      if (!window.blazar) {
+        statusEl.textContent = "Blazar Wallet not detected. Use CLI: node sdk/cli.mjs claim-args --campaign " + cid + " --epoch " + eid;
+        return;
+      }
+      try {
+        statusEl.textContent = "Requesting signature in Blazar Wallet...";
+        const txRes = await window.blazar.signAndSendTransaction({
+          type: "contractCall",
+          contract: state.overview.contract,
+          entry: "claim",
+          argsHex,
+          valueBase: "0",
+          maxStorageDeposit: "100000000000000000", // 0.1 BBC refundable ceiling
+          gasLimit: 1200000,
+        });
+        statusEl.textContent = "Claim submitted! txid: " + (txRes?.txid || JSON.stringify(txRes));
+      } catch (e) {
+        statusEl.textContent = "Claim error: " + (e.message || e);
+      }
+    }
+
+    async function nativeVaultAction(action) {
+      const statusEl = document.getElementById("vaultStatus");
+      const amountBase = parseWholeToBase(document.getElementById("stakeAmountBbc").value || "0");
+      const methodMap = { stake: 0, unstake: 1, withdraw: 2, claim: 3 };
+      const method = methodMap[action];
+      if (window.blazar && Array.isArray(window.blazar.capabilities) && window.blazar.capabilities.includes("nativeCall")) {
+        try {
+          const r = await window.blazar.signAndSendTransaction({
+            type: "nativeCall",
+            module: 5,
+            method,
+            argsBase: action === "stake" || action === "unstake" ? amountBase : "",
+          });
+          statusEl.textContent = "Submitted Module 5 " + action + ": " + JSON.stringify(r);
+          return;
+        } catch (e) {
+          statusEl.textContent = "Wallet error: " + (e.message || e);
+          return;
+        }
+      }
+      statusEl.innerHTML =
+        "Blazar Wallet v0.1.2/v0.1.3 does not yet expose Module-5 <span class='mono'>nativeCall</span> in <span class='mono'>window.blazar</span>. " +
+        "Sign this Module-5 action with <span class='mono'>bbc-sdk</span> / Desktop Wallet: " +
+        "<span class='mono'>module=5 method=" + method + " (" + action.toUpperCase() + ")" +
+        (method <= 1 ? " amount_base=" + amountBase : "") + "</span>";
+    }
+
+    async function buildAndSubmitCampaign(submitWithWallet) {
+      const outEl = document.getElementById("creatorOutput");
+      const statusEl = document.getElementById("creatorStatus");
+      try {
+        const assetIdHex = document.getElementById("cAsset").value.trim().replace(/^0x/i, "").toLowerCase();
+        const deposit = parseWholeToBase(document.getElementById("cDeposit").value);
+        const durationBlocks = Number(document.getElementById("cDuration").value);
+        const mode = Number(document.getElementById("cMode").value);
+        const maxRebateBps = Number(document.getElementById("cRebateBps").value || 0);
+        const minStakeUnits = parseWholeToBase(document.getElementById("cMinStake").value || "0");
+        const gameName = document.getElementById("cName").value.trim();
+        const gameUrl = document.getElementById("cUrl").value.trim();
+        const symbol = document.getElementById("cSym").value.trim();
+
+        const rpcRes = await fetch("/api/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "staking_buildOpenCampaignArgs",
+            params: { assetIdHex, deposit, startHeight: 0, durationBlocks, mode, maxRebateBps, minStakeUnits, gameName, gameUrl, symbol },
+          }),
+        }).then((r) => r.json());
+        if (rpcRes.error) throw new Error(rpcRes.error.message);
+
+        const cfg = state.overview?.config || { open_fee_bbc: "0", min_bond_bbc: "0" };
+        const feePlusBond = BigInt(cfg.open_fee_bbc) + BigInt(cfg.min_bond_bbc);
+        const valueBase = (assetIdHex === ZERO_ID ? BigInt(deposit) + feePlusBond : feePlusBond).toString();
+        const payload = {
+          step1_module1_approve: assetIdHex === ZERO_ID ? null : {
+            module: 1,
+            method: 5,
+            note: "Approve rewards contract as spender before calling open_campaign",
+            asset_id: assetIdHex,
+            spender: state.overview?.contract,
+            amount_base: deposit,
+          },
+          step2_open_campaign: {
+            type: "contractCall",
+            contract: state.overview?.contract,
+            entry: "open_campaign",
+            argsHex: rpcRes.result.args_hex,
+            valueBase,
+            maxStorageDeposit: "200000000000000000",
+            gasLimit: 1500000,
+          },
+        };
+        outEl.textContent = JSON.stringify(payload, null, 2);
+        outEl.classList.remove("hidden");
+
+        if (submitWithWallet) {
+          if (!window.blazar) throw new Error("Blazar Wallet (window.blazar) not detected.");
+          statusEl.textContent = "Requesting signature for open_campaign in Blazar Wallet...";
+          const txRes = await window.blazar.signAndSendTransaction(payload.step2_open_campaign);
+          statusEl.textContent = "Campaign opened! txid: " + (txRes?.txid || JSON.stringify(txRes));
+        } else {
+          statusEl.textContent = "Built open_campaign payload below.";
+        }
+      } catch (e) {
+        statusEl.textContent = "Error: " + (e.message || e);
+      }
+    }
+
+    document.getElementById("connectBtn").addEventListener("click", connectWallet);
+    document.getElementById("lookupBtn").addEventListener("click", () => {
+      loadStaker(document.getElementById("lookupAddr").value.trim());
+    });
+    loadOverview().catch((e) => {
+      document.getElementById("netBadge").textContent = "RPC offline";
+      console.error(e);
+    });
+  </script>
+</body>
+</html>

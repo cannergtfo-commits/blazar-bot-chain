@@ -155,6 +155,40 @@ pub struct MinerShareInfo {
     pub full_blocks: u64,
 }
 
+/// One holder-staking position (`bbc_getStakePositions`). Amounts are base-unit decimal strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StakePositionInfo {
+    /// Staker address (bech32m).
+    pub address: String,
+    /// The same address as 64 lowercase hex characters.
+    pub address_hex: String,
+    /// Earning stake (warmed up).
+    pub effective: String,
+    /// Stake still warming up.
+    pub warming: String,
+    /// Height at which warming stake becomes effective.
+    pub warm_at: u64,
+    /// Stake in its unbonding delay.
+    pub unbonding: String,
+    /// Height from which unbonding stake can be withdrawn.
+    pub unbond_at: u64,
+    /// Native fee rewards claimable now.
+    pub claimable: String,
+}
+
+/// One cursor-paged slice of holder-staking positions (`bbc_getStakePositions`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StakePositionsPage {
+    /// Chain tip height at which this page was read.
+    pub height: u64,
+    /// Total effective vault stake across all stakers (base units).
+    pub total_effective: String,
+    /// Positions in ascending raw-address order.
+    pub items: Vec<StakePositionInfo>,
+    /// Opaque cursor (64-hex address) to pass as `cursor` for the next page, or `null`.
+    pub next_cursor: Option<String>,
+}
+
 /// One staker's share of effective stake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct StakerShareInfo {
@@ -1098,6 +1132,14 @@ pub trait StateBackend: Send + Sync + 'static {
     /// Fee-market / concentration monitor over the last `window` blocks (R-FM-M1;
     /// `None`: not available on this backend).
     fn economics_monitor(&self, _window: u64) -> Option<EconomicsMonitorInfo> {
+        None
+    }
+    /// Cursor-paged holder-staking positions (`bbc_getStakePositions`).
+    fn stake_positions(
+        &self,
+        _cursor: Option<&Address>,
+        _limit: usize,
+    ) -> Option<StakePositionsPage> {
         None
     }
     /// Operator: invalidate a block (operator listener only; see `ApiConfig`).

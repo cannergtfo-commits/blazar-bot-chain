@@ -249,6 +249,55 @@ pub fn positions(s: &bbc_state::MemoryState) -> Vec<(Address, Position)> {
         .collect()
 }
 
+/// One cursor-paged slice of holder-staking positions in ascending address order
+/// (read-only RPC helper; not consensus). `after`, when present, is exclusive.
+/// Returns `(items, next_cursor)` where `next_cursor` is the last address in `items`
+/// iff at least one more position follows.
+pub fn positions_page(
+    s: &bbc_state::MemoryState,
+    after: Option<&Address>,
+    limit: usize,
+) -> (Vec<(Address, Position)>, Option<Address>) {
+    if limit == 0 {
+        return (Vec::new(), None);
+    }
+    let vault = vault_address();
+    let start = match after {
+        Some(a) => pos_key(a),
+        None => POS_PREFIX.to_vec(),
+    };
+    let mut items = Vec::with_capacity(limit);
+    let mut has_more = false;
+    for (k, v) in s
+        .storage_from(&vault, &start)
+        .take_while(|(k, _)| k.starts_with(POS_PREFIX))
+    {
+        if after.is_some() && k == start.as_slice() {
+            continue;
+        }
+        let Some(raw) = k.get(POS_PREFIX.len()..) else {
+            continue;
+        };
+        let Ok(a) = <[u8; 32]>::try_from(raw) else {
+            continue;
+        };
+        let Some(pos) = Position::decode(v) else {
+            continue;
+        };
+        if items.len() == limit {
+            has_more = true;
+            break;
+        }
+        items.push((Address(a), pos));
+    }
+    let next_cursor = if has_more {
+        items.last().map(|(a, _)| *a)
+    } else {
+        None
+    };
+    (items, next_cursor)
+}
+
 fn queue_key(height: u64) -> Vec<u8> {
     let mut k = QUEUE_PREFIX.to_vec();
     k.extend_from_slice(&height.to_be_bytes());
@@ -468,4 +517,45 @@ pub fn on_block<S: StateWrite>(s: &mut S, inflow: u128, height: u64) -> Result<(
     st.height = height;
     save_state(s, &st);
     Ok(())
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn positions_page_cursor_and_bounds() {
+        let mut s = bbc_state::MemoryState::default();
+        let a1 = Address([0x01; 32]);
+        let a2 = Address([0x02; 32]);
+        let a3 = Address([0x03; 32]);
+        for a in [a3, a1, a2] {
+            save_position(
+                &mut s,
+                &a,
+                &Position {
+                    effective: 100,
+                    ..Position::default()
+                },
+            );
+        }
+        let (p1, c1) = positions_page(&s, None, 2);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p1[0].0, a1);
+        assert_eq!(p1[1].0, a2);
+        assert_eq!(c1, Some(a2));
+
+        let (p2, c2) = positions_page(&s, c1.as_ref(), 2);
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].0, a3);
+        assert_eq!(c2, None);
+
+        let (p3, c3) = positions_page(&s, None, 3);
+        assert_eq!(p3.len(), 3);
+        assert_eq!(c3, None);
+
+        let (p0, c0) = positions_page(&s, None, 0);
+        assert!(p0.is_empty());
+        assert_eq!(c0, None);
+    }
 }

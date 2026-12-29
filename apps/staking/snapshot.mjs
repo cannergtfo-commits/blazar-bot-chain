@@ -1,0 +1,248 @@
+#!/usr/bin/env node
+// Verifiable epoch snapshotter & independent auditor for bbc-staking-rewards.
+// Supports both StakeProRata (mode 0) and FeeCashback (mode 1: min_stake + <= 1.0x rebate cap).
+//
+// Usage:
+//   BBC_RPC=http://127.0.0.1:8645/rpc REWARDS=bbc1q... node snapshot.mjs build <campaign_id> <epoch_start> <epoch_end> [out_file]
+//   node snapshot.mjs verify <snapshot.json>
+
+import fs from "node:fs";
+import path from "node:path";
+import { BbcRpc } from "./rpc.mjs";
+import {
+  MODE_FEE_CASHBACK,
+  buildMerkleTree,
+  decodeCampaign,
+  encodePublishEpoch,
+  encodeU64Arg,
+  sha3_256,
+  verifyMerkleProof,
+} from "./codec.mjs";
+
+export function computeEpochBudget(campaign, epochStart, epochEnd) {
+  const totalFunded = BigInt(campaign.total_funded);
+  const accounted = BigInt(campaign.accounted_budget);
+  const remBudget = totalFunded - accounted;
+  if (BigInt(campaign.end_height) === 18446744073709551615n) {
+    return remBudget; // Campaign 0 (BBC Fee Pool)
+  }
+  const remBlocks = BigInt(campaign.end_height) - BigInt(campaign.published_until);
+  const epBlocks = BigInt(epochEnd) - BigInt(epochStart);
+  if (remBlocks <= 0n || epBlocks <= 0n) return 0n;
+  return (remBudget * epBlocks) / remBlocks;
+}
+
+export function allocateProRata(positions, budget, minStakeUnits = 0n) {
+  const eligible = positions
+    .map((p) => ({ ...p, eff: BigInt(p.effective) }))
+    .filter((p) => p.eff > 0n && p.eff >= minStakeUnits);
+  const totalWeight = eligible.reduce((acc, p) => acc + p.eff, 0n);
+  if (totalWeight === 0n || budget === 0n) {
+    return { entries: [], totalAllocated: 0n, totalWeight: 0n };
+  }
+  let totalAllocated = 0n;
+  const entries = [];
+  for (const p of eligible) {
+    const share = (budget * p.eff) / totalWeight;
+    if (share > 0n) {
+      totalAllocated += share;
+      entries.push({
+        address: p.address,
+        address_hex: p.address_hex,
+        weight: p.eff,
+        share,
+      });
+    }
+  }
+  return { entries, totalAllocated, totalWeight };
+}
+
+// FeeCashback: weight qualifying stakers (effective >= minStakeUnits) by BBC fees paid in
+// [epochStart, epochEnd], capping each address at fees_paid * maxRebateBps / 10_000 (<= 1.0x)
+// so self-dealing can never come out ahead.
+export function allocateFeeCashback(positions, feeByAddrHex, budget, minStakeUnits, maxRebateBps) {
+  const eligible = positions
+    .map((p) => ({
+      ...p,
+      eff: BigInt(p.effective),
+      fees: BigInt(feeByAddrHex.get(p.address_hex) || 0n),
+    }))
+    .filter((p) => p.eff >= minStakeUnits && p.fees > 0n);
+
+  const totalFees = eligible.reduce((acc, p) => acc + p.fees, 0n);
+  if (totalFees === 0n || budget === 0n) {
+    return { entries: [], totalAllocated: 0n, totalFees: 0n };
+  }
+  let totalAllocated = 0n;
+  const entries = [];
+  for (const p of eligible) {
+    const proRata = (budget * p.fees) / totalFees;
+    const cap = (p.fees * BigInt(maxRebateBps)) / 10000n;
+    const share = proRata < cap ? proRata : cap;
+    if (share > 0n) {
+      totalAllocated += share;
+      entries.push({
+        address: p.address,
+        address_hex: p.address_hex,
+        weight: p.fees,
+        fees_paid: p.fees.toString(),
+        rebate_cap: cap.toString(),
+        share,
+      });
+    }
+  }
+  return { entries, totalAllocated, totalFees };
+}
+
+export function verifySnapshotDocument(doc) {
+  const canonical = JSON.stringify(doc.payload);
+  const recomputedHash = sha3_256(Buffer.from(canonical, "utf8")).toString("hex");
+  if (recomputedHash !== doc.snapshot_hash) {
+    throw new Error(`snapshot_hash mismatch: expected ${doc.snapshot_hash}, got ${recomputedHash}`);
+  }
+  const { campaign_id, epoch_id, leaves, merkle_root, total_allocated, epoch_budget } = doc.payload;
+  let sum = 0n;
+  for (const l of leaves) {
+    sum += BigInt(l.share);
+    const ok = verifyMerkleProof(
+      campaign_id,
+      epoch_id,
+      l.address_hex,
+      l.share,
+      l.proof,
+      merkle_root
+    );
+    if (!ok) throw new Error(`Invalid Merkle proof for ${l.address_hex}`);
+  }
+  if (sum.toString() !== total_allocated) {
+    throw new Error(`Sum mismatch: leaves sum ${sum}, declared ${total_allocated}`);
+  }
+  if (sum > BigInt(epoch_budget)) {
+    throw new Error(`Over-allocation: ${sum} > budget ${epoch_budget}`);
+  }
+  return { ok: true, leaves: leaves.length, total_allocated: sum.toString(), merkle_root };
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === "verify") {
+    const file = rest[0];
+    if (!file) throw new Error("Usage: snapshot.mjs verify <snapshot.json>");
+    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    const res = verifySnapshotDocument(doc);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "build") {
+    const [cidStr, startStr, endStr, outFile] = rest;
+    if (!cidStr || !startStr || !endStr) {
+      throw new Error("Usage: snapshot.mjs build <campaign_id> <epoch_start> <epoch_end> [out_file]");
+    }
+    const rpcUrl = process.env.BBC_RPC || "http://127.0.0.1:8645/rpc";
+    const contract = process.env.REWARDS;
+    if (!contract) throw new Error("REWARDS contract address env var is required");
+
+    const rpc = new BbcRpc(rpcUrl, { throttleMs: Number(process.env.RPC_THROTTLE_MS || 0) });
+    const cid = Number(cidStr);
+    const epochStart = Number(startStr);
+    const epochEnd = Number(endStr);
+
+    const campHex = await rpc.contractCall(contract, "get_campaign", encodeU64Arg(cid));
+    const camp = decodeCampaign(campHex);
+    const epochId = camp.epoch_count;
+    const budget = computeEpochBudget(camp, epochStart, epochEnd);
+    const snap = await rpc.getAllStakePositions();
+
+    let alloc;
+    if (camp.mode === MODE_FEE_CASHBACK) {
+      // Optional fee tally from blocks [epochStart, min(epochEnd, snap.height)]
+      const feeMap = new Map();
+      const maxH = Math.min(epochEnd, snap.height);
+      for (let h = epochStart; h <= maxH; h++) {
+        const blk = await rpc.getBlock(h);
+        for (const txid of blk.txs || []) {
+          const rcpt = await rpc.getReceipt(txid);
+          if (rcpt && rcpt.fee_paid && rcpt.sender_hex) {
+            const prev = feeMap.get(rcpt.sender_hex) || 0n;
+            feeMap.set(rcpt.sender_hex, prev + BigInt(rcpt.fee_paid));
+          }
+        }
+      }
+      alloc = allocateFeeCashback(
+        snap.items,
+        feeMap,
+        budget,
+        BigInt(camp.min_stake_units),
+        camp.max_rebate_bps
+      );
+    } else {
+      alloc = allocateProRata(snap.items, budget, BigInt(camp.min_stake_units));
+    }
+
+    const tree = buildMerkleTree(cid, epochId, alloc.entries);
+    const payload = {
+      version: 1,
+      contract,
+      campaign_id: cid,
+      epoch_id: epochId,
+      mode: camp.mode_name,
+      epoch_start: epochStart,
+      epoch_end: epochEnd,
+      snapshot_height: snap.height,
+      total_effective_stake: snap.total_effective,
+      epoch_budget: budget.toString(),
+      total_allocated: alloc.totalAllocated.toString(),
+      merkle_root: tree.root,
+      leaves: tree.leaves,
+    };
+    const snapshot_hash = sha3_256(Buffer.from(JSON.stringify(payload), "utf8")).toString("hex");
+    const doc = { snapshot_hash, payload };
+    verifySnapshotDocument(doc);
+
+    const publishArgsHex = encodePublishEpoch({
+      campaignId: cid,
+      epochStart,
+      epochEnd,
+      snapshotHeight: snap.height,
+      totalAllocated: alloc.totalAllocated,
+      merkleRootHex: tree.root,
+      snapshotHashHex: snapshot_hash,
+    });
+
+    const target =
+      outFile ||
+      path.join(path.dirname(new URL(import.meta.url).pathname), "snapshots", `campaign-${cid}-epoch-${epochId}.json`);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify(doc, null, 2));
+
+    console.log(
+      JSON.stringify(
+        {
+          saved: target,
+          campaign_id: cid,
+          epoch_id: epochId,
+          snapshot_height: snap.height,
+          epoch_budget: budget.toString(),
+          total_allocated: alloc.totalAllocated.toString(),
+          merkle_root: tree.root,
+          snapshot_hash,
+          publish_epoch_args_hex: publishArgsHex,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  console.error("Usage: snapshot.mjs <build|verify> ...");
+  process.exit(1);
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((e) => {
+    console.error(e.message || e);
+    process.exit(1);
+  });
+}

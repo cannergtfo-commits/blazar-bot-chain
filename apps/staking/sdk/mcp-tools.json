@@ -1,0 +1,150 @@
+{
+  "schema_version": "1.0",
+  "server_name": "bbc-staking-rewards",
+  "description": "Read-only queries and unsigned transaction builders for Blazar Bot Chain (BBC) permissionless staking reward campaigns. Signing always happens in the caller's own offline signer or Blazar Wallet.",
+  "jsonrpc_endpoint": "POST /api/rpc",
+  "tools": [
+    {
+      "name": "staking_list_campaigns",
+      "rpc_method": "staking_listCampaigns",
+      "read_only": true,
+      "description": "List all active and completed staking reward campaigns on BBC, including Campaign #0 (BBC Staker Fee Pool), asset IDs, daily stream rates, modes (StakeProRata / FeeCashback), and game metadata.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "staking_get_campaign",
+      "rpc_method": "staking_getCampaign",
+      "read_only": true,
+      "description": "Fetch detailed state, epochs, Merkle roots, and public snapshot URLs for a single campaign ID.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "campaign_id"
+        ],
+        "properties": {
+          "campaign_id": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "staking_get_staker",
+      "rpc_method": "staking_getStaker",
+      "read_only": true,
+      "description": "Fetch a staker's native vault position (effective, warming, unbonding, native fee claimable) and per-campaign streaming claimable rewards with ready-to-sign Merkle proofs.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "bbc1q... or 64-hex address"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "staking_build_open_campaign",
+      "rpc_method": "staking_buildOpenCampaignArgs",
+      "read_only": true,
+      "description": "Build canonical open_campaign hex arguments for any game-dev agent to fund a new reward campaign in a non-freezable BBC Module-1 asset or native BBC.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "assetIdHex",
+          "deposit",
+          "durationBlocks",
+          "gameName",
+          "symbol"
+        ],
+        "properties": {
+          "assetIdHex": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$"
+          },
+          "deposit": {
+            "type": "string",
+            "description": "Base units (u128 decimal string)"
+          },
+          "startHeight": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "durationBlocks": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "mode": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ],
+            "default": 0
+          },
+          "maxRebateBps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000,
+            "default": 0
+          },
+          "minStakeUnits": {
+            "type": "string",
+            "default": "0"
+          },
+          "gameName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "gameUrl": {
+            "type": "string",
+            "maxLength": 128,
+            "default": ""
+          },
+          "symbol": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 12
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "staking_build_top_up",
+      "rpc_method": "staking_buildTopUpArgs",
+      "read_only": true,
+      "description": "Build canonical top_up hex arguments to add more reward tokens to an existing campaign before its final epoch.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "campaignId",
+          "extraAmount"
+        ],
+        "properties": {
+          "campaignId": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "extraAmount": {
+            "type": "string",
+            "description": "Base units (u128 decimal string)"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}
