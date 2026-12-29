@@ -175,11 +175,11 @@ fn fixtures_validate_and_pin_code_hashes() {
         println!("{name} bytes={} code_hash={hash}", code.len());
         assert!(code.len() <= 192 * 1024, "{name} exceeds MAX_CODE_BYTES");
         let pinned = match *name {
-            "job_board" => "0f4170dfd6301d59bdc6d7d8e43d1a775db723ad46f3191e0764722c19f64d4e",
+            "job_board" => "2cea439fdad57031c4733f456cbcb85b5e523be4f778bbe2cdc6bd84dc4219f9",
             "reputation" => "fe1c8693dbeba9ad1ad941486b319b5ef51320f077ae2dcd55d631a33d84973b",
-            "pay_request" => "1cfc3e5a5781668ba971449e5def2aa7dadc79ceddd3486a9a8a1acf39873c19",
+            "pay_request" => "791a2db40277ca6a2177b0371caa2cee1fde5c10c1751564d5f467641c159867",
             "keeper" => "5a8c969c7271e54dd394cf4db500fbd7c7d20aaac9831a1c30d87a5e961ce820",
-            "policy_account" => "bdf69c7dd1b693ccdbc0cff7e82ab3fc7c656f8c6df03b43ba4f4f5892747c1a",
+            "policy_account" => "d9016530a75394afd50bf4569bab2341f535c04e0b2985ec7aa7c22d610c4961",
             "metadata" => "198fbf6ea919677d93d3a4ae65b5343b634302723ef4f23b5bc3b8b4fd413c6c",
             "mailbox" => "a004f536beabf494131acdd979707312fa017649ac235a3991052fb4bdbf8c89",
             "memory_store" => "46d3de550fcc3e425e00908b110a3c36f717394c4de3c6438d970e3fe614b4de",

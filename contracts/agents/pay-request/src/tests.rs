@@ -287,3 +287,67 @@ fn pr_3_init_rejects_zero_chain_id() {
     args.extend(GEN);
     assert_eq!(c.run(EVE, 0, &args, init), Err(Error::InvalidArgument));
 }
+
+#[test]
+fn r2_pr_1_rotation_request_before_first_bind_refused() {
+    // Abuse case: request a rotation to k2 before any key is bound, wait out the
+    // timelock, bind k1, then try to rotate to k2 immediately.
+    let mut c = Chain::new(C);
+    c.fund(PAYER, 1_000_000);
+    let mut init_args = CHAIN_ID.to_le_bytes().to_vec();
+    init_args.extend(GEN);
+    c.run(EVE, 0, &init_args, init).unwrap();
+    let k1 = kp();
+    let k2 = MlDsa65Keypair::from_seed(&[3; 32]);
+    let fp2 = key_fingerprint(&c, SCHEME_MLDSA65, &k2.public_key()).unwrap();
+    assert_eq!(
+        c.run(PAYER, 0, &fp2, request_bind_key),
+        Err(Error::InvalidState)
+    );
+    // Cancelling with a zero fingerprint is still allowed before the first bind.
+    c.run(PAYER, 0, &c::ZERO, request_bind_key).unwrap();
+    c.m.height += LOCK_BLOCKS;
+    c.run(PAYER, 0, k1.public_key().as_slice(), bind_key)
+        .unwrap();
+    assert_eq!(c.run(PAYER, 0, &PAYER, pending_key).unwrap(), vec![0u8; 40]);
+    // No matured request exists, so rotating right after the first bind fails.
+    assert_eq!(
+        c.run(PAYER, 0, k2.public_key().as_slice(), bind_key),
+        Err(Error::InvalidState)
+    );
+    // A rotation requested after the first bind still works, but only after LOCK_BLOCKS.
+    c.run(PAYER, 0, &fp2, request_bind_key).unwrap();
+    assert_eq!(
+        c.run(PAYER, 0, k2.public_key().as_slice(), bind_key),
+        Err(Error::InvalidState)
+    );
+    c.m.height += LOCK_BLOCKS;
+    c.run(PAYER, 0, k2.public_key().as_slice(), bind_key)
+        .unwrap();
+}
+
+#[test]
+fn r2_pr_1_first_bind_clears_preexisting_pending_rotation() {
+    // Defense in depth: even if a pending rotation were stored before the first bind
+    // (for example state written by an older build), the first bind removes it.
+    let mut c = Chain::new(C);
+    c.fund(PAYER, 1_000_000);
+    let mut init_args = CHAIN_ID.to_le_bytes().to_vec();
+    init_args.extend(GEN);
+    c.run(EVE, 0, &init_args, init).unwrap();
+    let k1 = kp();
+    let k2 = MlDsa65Keypair::from_seed(&[3; 32]);
+    let fp2 = key_fingerprint(&c, SCHEME_MLDSA65, &k2.public_key()).unwrap();
+    let mut rec = fp2.to_vec();
+    rec.extend(0u64.to_le_bytes()); // already matured
+    c.m.storage
+        .insert(pending_k_key(&PAYER).unwrap().to_vec(), rec);
+    assert_ne!(c.run(PAYER, 0, &PAYER, pending_key).unwrap(), vec![0u8; 40]);
+    c.run(PAYER, 0, k1.public_key().as_slice(), bind_key)
+        .unwrap();
+    assert_eq!(c.run(PAYER, 0, &PAYER, pending_key).unwrap(), vec![0u8; 40]);
+    assert_eq!(
+        c.run(PAYER, 0, k2.public_key().as_slice(), bind_key),
+        Err(Error::InvalidState)
+    );
+}

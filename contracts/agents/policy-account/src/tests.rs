@@ -248,3 +248,37 @@ fn pa_5_exec_forwards_return_data() {
     let out = c.run(AGENT, 0, &ex, exec).unwrap();
     assert_eq!(out, b"ok!");
 }
+
+#[test]
+fn r2_pa_1_single_zero_cap_blocks_zero_value_exec() {
+    let target: Addr = [0x99; 32];
+    for (per_tx, period_cap) in [(0u128, 250u128), (100u128, 0u128)] {
+        let mut c = setup();
+        c.callees.insert(target, echo_callee);
+        let mut s = AGENT.to_vec();
+        s.extend(per_tx.to_le_bytes());
+        s.extend(period_cap.to_le_bytes());
+        s.extend(10u64.to_le_bytes());
+        s.extend(500u64.to_le_bytes());
+        s.push(1);
+        c.run(OWNER, 0, &s, set_agent).unwrap();
+        let mut ex = target.to_vec();
+        ex.extend(0u128.to_le_bytes());
+        ex.push(4);
+        ex.extend(b"echo");
+        ex.extend(0u16.to_le_bytes());
+        assert_eq!(c.run(AGENT, 0, &ex, exec), Err(Error::Unauthorized));
+    }
+    // Control: both caps non-zero, zero-value exec to an allowed target succeeds.
+    let mut c = setup();
+    c.callees.insert(target, echo_callee);
+    let mut a = AGENT.to_vec();
+    a.extend(target);
+    c.run(OWNER, 0, &a, allow).unwrap();
+    let mut ex = target.to_vec();
+    ex.extend(0u128.to_le_bytes());
+    ex.push(4);
+    ex.extend(b"echo");
+    ex.extend(0u16.to_le_bytes());
+    c.run(AGENT, 0, &ex, exec).unwrap();
+}

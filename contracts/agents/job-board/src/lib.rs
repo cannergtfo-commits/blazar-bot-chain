@@ -16,12 +16,14 @@
 //! * `accept(id)`, `submit(id, deliverable[32])`, `approve(id)`, `auto_release(id)`,
 //! * `dispute(id)`, `resolve(id, worker_bps u16)` (arbiter; 0..=10_000),
 //! * `cancel(id)` (poster, Open only), `abandon(id)` (worker, Accepted, no submit),
-//! * `expire(id)` (Open past deadline, or Accepted past deadline with no submit),
+//! * `expire(id)` (Open past deadline, or Accepted past deadline with no submit:
+//!   refunds the poster; Disputed past `MAX_DISPUTE_BLOCKS`: pays the worker),
 //! * `get(id) -> record`, `next_nonce(poster) -> u64`.
 //!
 //! Threats:
 //! * T-JB-1 reentrancy on payout: CEI, record deleted before transfer; VM denies re-entry.
-//! * T-JB-2 poster steals after submit: auto-release after `review_blocks`; dispute freezes.
+//! * T-JB-2 poster steals after submit: auto-release after `review_blocks`; dispute freezes,
+//!   and a dispute the arbiter never resolves pays the worker after `MAX_DISPUTE_BLOCKS`.
 //! * T-JB-3 worker never delivers: poster reclaims after `deadline` if still Accepted.
 //! * T-JB-4 double pay / double cancel: terminal jobs are deleted; a second call is NotFound.
 //! * T-JB-5 freezable token locks escrow: INFO freeze flag refused at post.
@@ -54,7 +56,7 @@ pub const RELEASED: Topic = topic("JobReleased");
 pub const DISPUTED: Topic = topic("JobDisputed");
 /// `JobResolved(id ‖ worker_bps ‖ worker_bbc ‖ poster_bbc)`.
 pub const RESOLVED: Topic = topic("JobResolved");
-/// `JobCancelled(id ‖ reason u8)` reason: 1 cancel, 2 abandon, 3 expire, 4 dispute timeout.
+/// `JobCancelled(id ‖ reason u8)` reason: 1 cancel, 2 abandon, 3 expire.
 pub const CANCELLED: Topic = topic("JobCancelled");
 /// `JobRepFailed(id)`: emitted when the best-effort reputation callback fails.
 pub const REP_FAILED: Topic = topic("JobRepFailed");
@@ -72,7 +74,7 @@ pub const ST_DISPUTED: u8 = 3;
 pub const MAX_LIFE: u64 = 86_400;
 /// Longest review window in blocks (~7 days).
 pub const MAX_REVIEW: u64 = 20_160;
-/// Dispute timeout in blocks (~7 days) after which `expire` refunds the poster.
+/// Dispute timeout in blocks (~7 days) after which `expire` pays the worker in full.
 pub const MAX_DISPUTE_BLOCKS: u64 = MAX_REVIEW;
 /// Gas cap forwarded to the best-effort `reputation.record_job` callback.
 const REP_GAS: u64 = 500_000;
@@ -514,7 +516,8 @@ pub fn abandon(h: &mut impl Host) -> Result<()> {
     refund_poster(h, &id, &j, 2)
 }
 
-/// `expire(id)`: anyone after deadline if Open/Accepted, or after `MAX_DISPUTE_BLOCKS` if Disputed.
+/// `expire(id)`: anyone after deadline if Open/Accepted (refunds poster), or after
+/// `MAX_DISPUTE_BLOCKS` if Disputed (pays the worker, as `auto_release` does).
 pub fn expire(h: &mut impl Host) -> Result<()> {
     c::no_value(h)?;
     let id = read_id(h)?;
@@ -527,7 +530,9 @@ pub fn expire(h: &mut impl Host) -> Result<()> {
         if h.block_height() < end {
             return Err(Error::InvalidState);
         }
-        return refund_poster(h, &id, &j, 4);
+        // R2-JB-1: the poster picks the arbiter, so a silent arbiter must not let the
+        // poster reclaim a delivered bounty. Pay the worker in full, as auto_release does.
+        return pay_worker(h, &id, &j);
     }
     if h.block_height() < j.deadline {
         return Err(Error::InvalidState);

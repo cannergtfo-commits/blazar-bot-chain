@@ -9,7 +9,7 @@ Suite of WASM contracts for AI agents. See [docs/AGENT-CONTRACTS.md](../../docs/
 | `pay-request` | Prepaid credits + HTTP 402 vouchers |
 | `keeper` | Bounty-backed scheduled/conditional calls |
 | `policy-account` | Spending-policy smart account (complements module 6) |
-| `metadata` | Code hash → ABI / source / recipe |
+| `metadata` | (code hash, publisher) → ABI / source / recipe |
 | `mailbox` | Encrypted messages with deposit spam control |
 | `memory-store` | Append-only facts and attestations |
 | `multicall` | Atomic batch helper |
