@@ -29,18 +29,23 @@ Bounty payout:
 * Target succeeds: keeper receives 100% of the bounty. Job is deleted.
 * Target reverts: keeper receives `floor(bounty / 2)`, owner receives the rest.
   Job status becomes failed (`1`) and `execute` is refused until the owner
-  `reschedule`s with a new bounty. No second payout of the old bounty.
+  `reschedule`s with a new bounty (or `cancel`s the failed job to reclaim storage
+  deposit). No second payout of the old bounty.
+* Gas starvation / `OutOfGas`: `execute` requires `gas_left >= CALL_GAS + GAS_RESERVE`
+  and reverts the whole transaction if the target hits `OUT_OF_GAS` (0 payout to keeper).
 
 Events (topic = ASCII name, zero-padded to 32 bytes):
 
 * `Registered`: `id[32] ‖ owner[32] ‖ due u64 ‖ bounty u128`
-* `Executed`: `id[32] ‖ keeper[32] ‖ call_ok u8 ‖ keeper_paid u128 ‖ owner_paid u128`
-* `Failed`: `id[32] ‖ keeper[32] ‖ keeper_paid u128 ‖ owner_paid u128`
+* `Executed`: `id[32] ‖ keeper[32] ‖ call_ok u8 (1) ‖ keeper_paid u128 ‖ owner_paid u128 (0)` (emitted on target success)
+* `Failed`: `id[32] ‖ keeper[32] ‖ keeper_paid u128 ‖ owner_paid u128` (emitted on target revert)
 * `Rescheduled`: `id[32] ‖ due u64 ‖ bounty u128`
 * `Cancelled`: `id[32]`
 
-`list_due` only returns open jobs with `due <= height < expiry`. Keepers may
-also watch `Registered` via `bbc_getLogs`.
+`list_due` returns up to `MAX_OPEN` (64) indexed open jobs with `due <= height < expiry`.
+Expired slots are evicted on new registrations; registrations beyond 64 live jobs still
+succeed and are discoverable via `Registered` events with `bbc_getLogs`. Minimum bounty
+is `MIN_BOUNTY = 0.001 BBC`.
 
 ## NFT listing (native module 2)
 
@@ -99,11 +104,17 @@ Voucher v1 (230 bytes), also the signed message, FIPS 204 context
 
 `key_fingerprint = H("BBC/v1/contract-hash", scheme u8 ‖ pk)`.
 
-Flow: `deposit` → `bind_key(pk)` → sign voucher v1 → `settle`. After
-`bind_key` with a new key, vouchers carrying the previous fingerprint fail.
+Flow: `deposit` → `bind_key(pk)` (immediate on first bind) → sign voucher v1 → `settle`.
+Rotating an already-bound key requires `request_bind_key(fp[32])` followed by `bind_key(pk)`
+after `LOCK_BLOCKS` (20 blocks, ~10 min); vouchers carrying the previous fingerprint then fail.
+Withdrawing credit requires `request_withdraw(amount u128)` followed by `withdraw(amount u128)`
+after `LOCK_BLOCKS`. HTTP 402 servers accepting unconfirmed vouchers must check
+`pending_withdraw` / `pending_key` and require `expiry_height <= now + LOCK_BLOCKS`
+(or settle on chain before serving / use module-3 channels).
 
-Other entries: `withdraw(amount u128)`, `credit_of(who)`, `nonce_of(who)`,
-`fingerprint_of(who)`.
+Other entries: `request_bind_key(fp[32])`, `request_withdraw(amount u128)`,
+`withdraw(amount u128)`, `credit_of(who)`, `nonce_of(who)`,
+`fingerprint_of(who)`, `pending_withdraw(who)`, `pending_key(who)`.
 
 ## Other suite entries
 

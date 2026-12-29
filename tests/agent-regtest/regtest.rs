@@ -223,7 +223,7 @@ async fn job_board_and_mailbox_regtest() {
     let mailbox = bbc_runtime::contract_address(&alice.addr, &[8; 32], &mh);
     let mut pargs = Vec::new();
     pargs.extend(bob.addr.0);
-    pargs.push(4);
+    pargs.extend(4u16.to_le_bytes());
     pargs.extend([1u8; 4]);
     pargs.extend(3u16.to_le_bytes());
     pargs.extend(b"enc");
@@ -233,7 +233,7 @@ async fn job_board_and_mailbox_regtest() {
         4,
         Action::CallContract {
             contract: mailbox,
-            value: Amount(5),
+            value: Amount(1_000_000_000_000_000),
             entry: b"post".to_vec(),
             args: pargs,
         },

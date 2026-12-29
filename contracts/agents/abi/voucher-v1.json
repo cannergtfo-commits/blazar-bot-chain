@@ -21,6 +21,6 @@
     { "offset": 198, "field": "key_fingerprint", "type": "[32]" }
   ],
   "key_fingerprint": "H(\"BBC/v1/contract-hash\", scheme:u8 || pk)",
-  "rotation": "bind_key replaces the fingerprint; vouchers signed under the previous fingerprint are rejected",
+  "rotation": "first bind_key is immediate; rotating an existing key or withdrawing credit requires a 20-block timelock (request_bind_key/request_withdraw -> bind_key/withdraw). Vouchers under the previous fingerprint are rejected.",
   "toolkit_docs": "docs/VOUCHERS.md was not present in this workspace; this file is the contract layout"
 }
