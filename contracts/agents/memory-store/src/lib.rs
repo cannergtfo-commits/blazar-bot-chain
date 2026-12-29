@@ -10,7 +10,9 @@
 //! * `get(id) -> author[32] ‖ key[32] ‖ value_hash[32] ‖ height u64 ‖ attests u64`
 //! * `prune(id)`: anyone, once `height + TTL_BLOCKS <= now`. Deletes the fact
 //!   so the protocol refunds the recorded storage-deposit payer (the author, if
-//!   they paid the append). Attestation marker slots are left in place.
+//!   they paid the append).
+//! * `prune_attest(id[32] who[32])`: anyone, once the fact `id` has been pruned.
+//!   Deletes the attestation marker slot `T ‖ id ‖ who` so its storage deposit is refunded.
 //!
 //! Threats:
 //! * T-MS-1 zero key or value hash.
@@ -21,6 +23,9 @@
 //!   weigh attesters, not the raw count.
 //! * T-MS-5 overwrite: facts are append-only; ids include a nonce.
 //! * T-MS-6 prune before 90 days is refused; prune after TTL removes the fact.
+//!
+//! Visibility note (MS-2): all facts, keys, value hashes, and attester addresses
+//! are public on chain.
 //!
 //! Limits: keys and hashes are 32 bytes and must be non-zero. TTL is
 //! [`TTL_BLOCKS`] (90 days at 30 s/block). No admin.
@@ -38,6 +43,8 @@ pub const APPENDED: Topic = topic("Appended");
 pub const ATTESTED: Topic = topic("Attested");
 /// `Pruned(id ‖ author)`.
 pub const PRUNED: Topic = topic("Pruned");
+/// `AttestPruned(id ‖ who)`.
+pub const ATTEST_PRUNED: Topic = topic("AttestPruned");
 
 /// 90 days at 30 s per block.
 pub const TTL_BLOCKS: u64 = 259_200;
@@ -112,6 +119,9 @@ pub fn append(h: &mut impl Host) -> Result<()> {
     let nonce = get_u64(h, &nk)?;
     set_u64(h, &nk, nonce.checked_add(1).ok_or(Error::Overflow)?);
     let id = c::keyed_id(h, ID_TAG, &author, nonce)?;
+    if get_array::<FACT_LEN>(h, &fact_key(&id)?)?.is_some() {
+        return Err(Error::AlreadyExists);
+    }
     let fact = Fact {
         author,
         key,
@@ -159,6 +169,25 @@ pub fn prune(h: &mut impl Host) -> Result<()> {
     c::emit_parts::<64>(h, &PRUNED, &[&id, &fact.author])
 }
 
+/// `prune_attest(id, who)`: anyone once the fact has been pruned, to refund the attestation deposit.
+pub fn prune_attest(h: &mut impl Host) -> Result<()> {
+    c::no_value(h)?;
+    let (buf, n) = c::args::<64>(h)?;
+    let mut r = c::reader(&buf, n)?;
+    let id = r.addr()?;
+    let who = r.addr()?;
+    r.finish()?;
+    if get_array::<FACT_LEN>(h, &fact_key(&id)?)?.is_some() {
+        return Err(Error::InvalidState);
+    }
+    let ak = attest_key(&id, &who)?;
+    if get_array::<1>(h, &ak)?.is_none() {
+        return Err(Error::NotFound);
+    }
+    h.storage_remove(&ak);
+    c::emit_parts::<64>(h, &ATTEST_PRUNED, &[&id, &who])
+}
+
 /// `get(id)`.
 pub fn get(h: &mut impl Host) -> Result<()> {
     c::no_value(h)?;
@@ -171,7 +200,7 @@ pub fn get(h: &mut impl Host) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-bbc_contract_env::export!(append, attest, prune, get);
+bbc_contract_env::export!(append, attest, prune, prune_attest, get);
 
 #[cfg(test)]
 mod tests;
