@@ -61,8 +61,8 @@ pub const ST_FAILED: u8 = 1;
 /// Max open jobs in the on-chain index.
 pub const MAX_OPEN: u64 = 64;
 
-/// Minimum bounty (base units).
-pub const MIN_BOUNTY: u128 = 1;
+/// Minimum bounty (0.001 BBC in base units).
+pub const MIN_BOUNTY: u128 = 1_000_000_000_000_000;
 /// Max entry name.
 pub const MAX_ENTRY: usize = 64;
 /// Max call args stored.
@@ -71,6 +71,10 @@ pub const MAX_ARGS: usize = 1024;
 pub const MAX_LIFE: u64 = 86_400;
 /// Gas forwarded to the target / condition call.
 pub const CALL_GAS: u64 = 1_000_000;
+/// Extra gas required beyond `CALL_GAS` so the 63/64 rule delivers full `CALL_GAS` plus settlement.
+pub const GAS_RESERVE: u64 = 150_000;
+/// Stack buffer size for a stored job (`HEAD_LEN + 2*MAX_ENTRY + 2*MAX_ARGS = 2311 <= 2400`).
+const MAX_RECORD: usize = 2400;
 
 const ID_TAG: &[u8] = b"BBC/keeper/v1/id";
 /// Fixed header of a stored job, followed by entry/args/cond blobs.
@@ -166,15 +170,37 @@ fn open_count(h: &impl Host) -> Result<u64> {
 
 fn index_add(h: &mut impl Host, id: &[u8; 32]) -> Result<()> {
     let n = open_count(h)?;
-    if n >= MAX_OPEN {
-        return Err(Error::InvalidState);
+    if n < MAX_OPEN {
+        h.storage_write(&open_slot_key(n)?, id);
+        set_u64(
+            h,
+            open_count_key(),
+            n.checked_add(1).ok_or(Error::Overflow)?,
+        );
+        return Ok(());
     }
-    h.storage_write(&open_slot_key(n)?, id);
-    set_u64(
-        h,
-        open_count_key(),
-        n.checked_add(1).ok_or(Error::Overflow)?,
-    );
+    // Index is full: evict the first expired or non-open slot if any; otherwise
+    // succeed without indexing (keepers still discover the job via `Registered`).
+    let now = h.block_height();
+    let mut i = 0u64;
+    while i < n {
+        let sk = open_slot_key(i)?;
+        let stale = match bbc_contract_sdk::storage::get_array::<32>(h, &sk)? {
+            None => true,
+            Some(old_id) => match load_raw(h, &old_id) {
+                Ok((raw, rn)) => match raw.get(..rn).ok_or(Error::Decode).and_then(parse_job) {
+                    Ok((head, _)) => head.status != ST_OPEN || now >= head.expiry,
+                    Err(_) => true,
+                },
+                Err(_) => true,
+            },
+        };
+        if stale {
+            h.storage_write(&sk, id);
+            return Ok(());
+        }
+        i = i.checked_add(1).ok_or(Error::Overflow)?;
+    }
     Ok(())
 }
 
@@ -203,8 +229,8 @@ fn index_remove(h: &mut impl Host, id: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-fn load_raw(h: &impl Host, id: &[u8; 32]) -> Result<([u8; 2048], usize)> {
-    let mut buf = [0u8; 2048];
+fn load_raw(h: &impl Host, id: &[u8; 32]) -> Result<([u8; MAX_RECORD], usize)> {
+    let mut buf = [0u8; MAX_RECORD];
     let n = h
         .storage_read(&job_key(id)?, &mut buf)?
         .ok_or(Error::NotFound)?;
@@ -228,7 +254,7 @@ pub fn register(h: &mut impl Host) -> Result<()> {
     if bounty < MIN_BOUNTY {
         return Err(Error::InvalidArgument);
     }
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; MAX_RECORD];
     let n = h.input(&mut buf)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let target = r.addr()?;
@@ -274,7 +300,7 @@ pub fn register(h: &mut impl Host) -> Result<()> {
     let nonce = get_u64(h, &nk)?;
     set_u64(h, &nk, nonce.checked_add(1).ok_or(Error::Overflow)?);
     let id = c::keyed_id(h, ID_TAG, &owner, nonce)?;
-    let mut probe = [0u8; 2048];
+    let mut probe = [0u8; MAX_RECORD];
     match h.storage_read(&job_key(&id)?, &mut probe) {
         Ok(Some(_)) => return Err(Error::AlreadyExists),
         Ok(None) => {}
@@ -295,7 +321,7 @@ pub fn register(h: &mut impl Host) -> Result<()> {
         status: ST_OPEN,
     };
     index_add(h, &id)?;
-    let mut rec = [0u8; 2048];
+    let mut rec = [0u8; MAX_RECORD];
     let mut w = Writer::new(&mut rec);
     w.put(&head.encode()?)?;
     w.put(entry)?;
@@ -367,12 +393,31 @@ pub fn execute(h: &mut impl Host) -> Result<()> {
         }
     }
 
-    // Effects before interactions: leave the open index first so a second
-    // execute cannot pay twice even if a later transfer fails and rolls back.
+    // KP-2: require enough remaining gas so the keeper cannot starve the target.
+    let min_gas = CALL_GAS.checked_add(GAS_RESERVE).ok_or(Error::Overflow)?;
+    if h.gas_left() < min_gas {
+        return Err(Error::Insufficient);
+    }
+
+    // Effects before interactions (KP-4): remove from open index and mark ST_FAILED
+    // with bounty = 0 before the sub-call so the job can never execute or pay twice.
     index_remove(h, &id)?;
+    let mut failed = head;
+    failed.status = ST_FAILED;
+    failed.bounty = 0;
+    let mut rec = [0u8; MAX_RECORD];
+    let mut w = Writer::new(&mut rec);
+    w.put(&failed.encode()?)?;
+    let payload = slice.get(HEAD_LEN..).ok_or(Error::Decode)?;
+    w.put(payload)?;
+    h.storage_write(&job_key(&id)?, w.written());
+
     let keeper = h.caller();
     let call_ok = match h.call(&head.target, 0, entry, args, CALL_GAS) {
         Ok(()) => 1u8,
+        Err(Error::Host(s)) if s == bbc_contract_sdk::abi::status::OUT_OF_GAS => {
+            return Err(Error::Host(s));
+        }
         Err(_) => 0u8,
     };
     if call_ok == 1 {
@@ -395,16 +440,6 @@ pub fn execute(h: &mut impl Host) -> Result<()> {
             .bounty
             .checked_sub(keeper_paid)
             .ok_or(Error::Overflow)?;
-        let mut failed = head;
-        failed.status = ST_FAILED;
-        failed.bounty = 0;
-        // Keep payload; rewrite header only by rewriting the whole record.
-        let mut rec = [0u8; 2048];
-        let mut w = Writer::new(&mut rec);
-        w.put(&failed.encode()?)?;
-        let payload = slice.get(HEAD_LEN..).ok_or(Error::Decode)?;
-        w.put(payload)?;
-        h.storage_write(&job_key(&id)?, w.written());
         c::emit_parts::<96>(
             h,
             &FAILED,
@@ -425,7 +460,7 @@ pub fn execute(h: &mut impl Host) -> Result<()> {
     }
 }
 
-/// `cancel(id)`: owner, only before due.
+/// `cancel(id)`: owner, before due if open, or at any height if failed (reclaims storage deposit).
 pub fn cancel(h: &mut impl Host) -> Result<()> {
     c::no_value(h)?;
     let id = read_id(h)?;
@@ -434,10 +469,14 @@ pub fn cancel(h: &mut impl Host) -> Result<()> {
     if h.caller() != head.owner {
         return Err(Error::Unauthorized);
     }
-    if h.block_height() >= head.due {
-        return Err(Error::InvalidState);
+    if head.status == ST_FAILED {
+        h.storage_remove(&job_key(&id)?);
+        return c::emit_parts::<32>(h, &CANCELLED, &[&id]);
     }
     if head.status != ST_OPEN {
+        return Err(Error::InvalidState);
+    }
+    if h.block_height() >= head.due {
         return Err(Error::InvalidState);
     }
     index_remove(h, &id)?;
@@ -540,7 +579,7 @@ pub fn reschedule(h: &mut impl Host) -> Result<()> {
     head.expiry = expiry;
     head.bounty = bounty;
     head.status = ST_OPEN;
-    let mut rec = [0u8; 2048];
+    let mut rec = [0u8; MAX_RECORD];
     let mut w = Writer::new(&mut rec);
     w.put(&head.encode()?)?;
     w.put(slice.get(HEAD_LEN..).ok_or(Error::Decode)?)?;
