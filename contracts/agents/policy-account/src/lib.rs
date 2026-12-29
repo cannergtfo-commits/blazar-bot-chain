@@ -25,6 +25,7 @@
 //! * `pay(to[32] amount u128)` agent.
 //! * `exec(to[32] value u128 entry_len u8 entry args_len u16 args)` agent.
 //! * `owner_withdraw(amount u128)` owner, ignores agent caps.
+//! * `owner_withdraw_token(token[32] amount u128)` owner, withdraws module-1 tokens.
 //! * `agent_of(agent) -> record`.
 //!
 //! Threats:
@@ -40,13 +41,16 @@
 //! Limits: `period_blocks >= 1`; caps of 0 mean nothing is allowed (fail closed);
 //! `allow_any` is 0 or 1; max 1 allowlist slot per `(agent, target)` (no unbounded
 //! iteration). Adjacent windows can spend up to 2× `period_cap` across a boundary
-//! (same caveat as module 6). Owner can always withdraw the contract balance.
+//! (same caveat as module 6). Owner is immutable after `init` and can always
+//! withdraw native BBC or module-1 tokens. WARNING: never allowlist `multicall`
+//! or `keeper` in `policy_account`, because `exec` only checks the immediate
+//! `to` address and a batch helper can forward calls to non-allowlisted targets.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 use bbc_agent_common as c;
 use bbc_contract_sdk::codec::{Reader, Writer};
-use bbc_contract_sdk::storage::get_array;
+use bbc_contract_sdk::storage::{get_array, get_u64, set_u64};
 use bbc_contract_sdk::{Addr, Error, Host, Result, Topic, topic};
 
 /// `Deposited(who ‖ amount)`.
@@ -61,6 +65,8 @@ pub const PAID: Topic = topic("Paid");
 pub const EXECUTED: Topic = topic("Executed");
 /// `OwnerWithdraw(amount)`.
 pub const OWNER_WITHDRAW: Topic = topic("OwnerWithdraw");
+/// `OwnerWithdrawToken(token ‖ amount)`.
+pub const OWNER_WITHDRAW_TOKEN: Topic = topic("OwnerWithdrawToken");
 
 const K_OWNER: &[u8] = b"O";
 /// Agent policy record length.
@@ -120,8 +126,11 @@ fn owner(h: &impl Host) -> Result<Addr> {
 fn policy_key(a: &Addr) -> Result<[u8; 33]> {
     c::skey(b'A', &[a])
 }
-fn allow_key(agent: &Addr, target: &Addr) -> Result<[u8; 65]> {
-    c::skey(b'L', &[agent, target])
+fn epoch_key(agent: &Addr) -> Result<[u8; 33]> {
+    c::skey(b'E', &[agent])
+}
+fn allow_key(agent: &Addr, epoch: u64, target: &Addr) -> Result<[u8; 73]> {
+    c::skey(b'L', &[agent, &epoch.to_le_bytes(), target])
 }
 
 fn require_owner(h: &impl Host) -> Result<()> {
@@ -140,11 +149,16 @@ fn charge(h: &mut impl Host, agent: &Addr, amount: u128, target: &Addr) -> Resul
     if h.block_height() > p.expiry {
         return Err(Error::Unauthorized);
     }
+    // PA-1: caps of 0 fail closed for all actions, including value=0 exec.
+    if p.per_tx == 0 && p.period_cap == 0 {
+        return Err(Error::Unauthorized);
+    }
     if amount > p.per_tx {
         return Err(Error::Insufficient);
     }
     if p.allow_any == 0 {
-        match get_array::<1>(h, &allow_key(agent, target)?)? {
+        let epoch = get_u64(h, &epoch_key(agent)?)?;
+        match get_array::<1>(h, &allow_key(agent, epoch, target)?)? {
             Some([1]) => {}
             _ => return Err(Error::Unauthorized),
         }
@@ -207,14 +221,33 @@ pub fn set_agent(h: &mut impl Host) -> Result<()> {
     if period_blocks == 0 || allow_any > 1 {
         return Err(Error::InvalidArgument);
     }
+    let cur_window = h
+        .block_height()
+        .checked_div(period_blocks)
+        .ok_or(Error::Overflow)?;
+    let (spent, window) = match get_array::<POLICY_LEN>(h, &policy_key(&agent)?)? {
+        Some(raw) => {
+            let old = Policy::decode(&raw)?;
+            let old_cur = h
+                .block_height()
+                .checked_div(old.period_blocks)
+                .ok_or(Error::Overflow)?;
+            if old.window == old_cur {
+                (old.spent, cur_window)
+            } else {
+                (0, cur_window)
+            }
+        }
+        None => (0, cur_window),
+    };
     let p = Policy {
         per_tx,
         period_cap,
         period_blocks,
         expiry,
         allow_any,
-        spent: 0,
-        window: 0,
+        spent,
+        window,
     };
     h.storage_write(&policy_key(&agent)?, &p.encode()?);
     c::emit_parts::<32>(h, &AGENT_SET, &[&agent])
@@ -228,7 +261,11 @@ fn allow_flag(h: &mut impl Host, on: bool) -> Result<()> {
     let agent = r.addr()?;
     let target = r.addr()?;
     r.finish()?;
-    let k = allow_key(&agent, &target)?;
+    if on {
+        c::check_party(h, &target)?;
+    }
+    let epoch = get_u64(h, &epoch_key(&agent)?)?;
+    let k = allow_key(&agent, epoch, &target)?;
     if on {
         h.storage_write(&k, &[1]);
     } else {
@@ -255,6 +292,9 @@ pub fn revoke(h: &mut impl Host) -> Result<()> {
     let agent = r.addr()?;
     r.finish()?;
     h.storage_remove(&policy_key(&agent)?);
+    let ek = epoch_key(&agent)?;
+    let next_epoch = get_u64(h, &ek)?.checked_add(1).ok_or(Error::Overflow)?;
+    set_u64(h, &ek, next_epoch);
     c::emit_parts::<32>(h, &AGENT_REVOKED, &[&agent])
 }
 
@@ -296,7 +336,15 @@ pub fn exec(h: &mut impl Host) -> Result<()> {
     let agent = h.caller();
     charge(h, &agent, value, &to)?;
     c::emit_parts::<80>(h, &EXECUTED, &[&agent, &to, &value.to_le_bytes()])?;
-    h.call(&to, value, entry, args, 0)
+    h.call(&to, value, entry, args, 0)?;
+    let mut ret = [0u8; 2048];
+    if let Ok(rn) = h.return_data(&mut ret)
+        && rn > 0
+        && let Some(slice) = ret.get(..rn)
+    {
+        h.set_return(slice);
+    }
+    Ok(())
 }
 
 /// `owner_withdraw(amount)`.
@@ -313,6 +361,23 @@ pub fn owner_withdraw(h: &mut impl Host) -> Result<()> {
     let o = owner(h)?;
     c::emit_parts::<16>(h, &OWNER_WITHDRAW, &[&amount.to_le_bytes()])?;
     h.transfer(&o, amount)
+}
+
+/// `owner_withdraw_token(token[32], amount u128)`: recover module-1 tokens held by this account.
+pub fn owner_withdraw_token(h: &mut impl Host) -> Result<()> {
+    c::no_value(h)?;
+    require_owner(h)?;
+    let (buf, n) = c::args::<48>(h)?;
+    let mut r = c::reader(&buf, n)?;
+    let token = r.addr()?;
+    let amount = r.u128()?;
+    r.finish()?;
+    if token == c::ZERO || amount == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let o = owner(h)?;
+    c::emit_parts::<48>(h, &OWNER_WITHDRAW_TOKEN, &[&token, &amount.to_le_bytes()])?;
+    c::push_token(h, &token, &o, amount)
 }
 
 /// `agent_of(agent) -> policy`.
@@ -337,6 +402,7 @@ bbc_contract_env::export!(
     pay,
     exec,
     owner_withdraw,
+    owner_withdraw_token,
     agent_of
 );
 

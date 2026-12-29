@@ -96,6 +96,19 @@ fn deposit_redeem_withdraw() {
             .unwrap(),
     );
     assert_eq!(cred, 460);
+    // Immediate withdraw without timelock must fail (PR-1).
+    assert_eq!(
+        c.run(PAYER, 0, &460u128.to_le_bytes(), withdraw),
+        Err(Error::InvalidState)
+    );
+    c.run(PAYER, 0, &460u128.to_le_bytes(), request_withdraw)
+        .unwrap();
+    c.m.height += LOCK_BLOCKS - 1;
+    assert_eq!(
+        c.run(PAYER, 0, &460u128.to_le_bytes(), withdraw),
+        Err(Error::InvalidState)
+    );
+    c.m.height += 1;
     c.run(PAYER, 0, &460u128.to_le_bytes(), withdraw).unwrap();
     assert_eq!(c.bal(&C), 0);
 }
@@ -161,8 +174,12 @@ fn t_pr_5_overdraft() {
 fn t_pr_6_cannot_withdraw_others_credit() {
     let (mut c, _) = setup();
     assert_eq!(
-        c.run(EVE, 0, &10u128.to_le_bytes(), withdraw),
+        c.run(EVE, 0, &10u128.to_le_bytes(), request_withdraw),
         Err(Error::Insufficient)
+    );
+    assert_eq!(
+        c.run(EVE, 0, &10u128.to_le_bytes(), withdraw),
+        Err(Error::InvalidState)
     );
     assert_eq!(c.bal(&C), 500);
 }
@@ -182,6 +199,19 @@ fn t_pr_7_expired_voucher() {
 fn t_pr_8_rebind_invalidates_old_key() {
     let (mut c, k) = setup();
     let newk = MlDsa65Keypair::from_seed(&[3; 32]);
+    // Immediate rotation without timelock must fail (PR-1).
+    assert_eq!(
+        c.run(PAYER, 0, newk.public_key().as_slice(), bind_key),
+        Err(Error::InvalidState)
+    );
+    let new_fp = key_fingerprint(&c, SCHEME_MLDSA65, &newk.public_key()).unwrap();
+    c.run(PAYER, 0, &new_fp, request_bind_key).unwrap();
+    c.m.height += LOCK_BLOCKS - 1;
+    assert_eq!(
+        c.run(PAYER, 0, newk.public_key().as_slice(), bind_key),
+        Err(Error::InvalidState)
+    );
+    c.m.height += 1;
     c.run(PAYER, 0, newk.public_key().as_slice(), bind_key)
         .unwrap();
     let (msg, sig) = sign_voucher(&c, &k, PAYEE, 10, 0, 200);
@@ -237,4 +267,23 @@ mod prop {
             prop_assert_eq!(c.bal(&C), cred);
         }
     }
+}
+
+#[test]
+fn pr_2_voucher_exceeding_max_life_rejected() {
+    let (mut c, k) = setup();
+    let expiry = c.m.height + MAX_VOUCHER_LIFE + 1;
+    let (msg, sig) = sign_voucher(&c, &k, PAYEE, 10, 0, expiry);
+    assert_eq!(
+        c.run(PAYEE, 0, &redeem_args(&msg, &k, &sig), settle),
+        Err(Error::InvalidArgument)
+    );
+}
+
+#[test]
+fn pr_3_init_rejects_zero_chain_id() {
+    let mut c = Chain::new(C);
+    let mut args = 0u32.to_le_bytes().to_vec();
+    args.extend(GEN);
+    assert_eq!(c.run(EVE, 0, &args, init), Err(Error::InvalidArgument));
 }

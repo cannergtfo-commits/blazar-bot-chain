@@ -150,3 +150,101 @@ mod prop {
         }
     }
 }
+
+fn echo_callee(h: &mut Chain) -> bbc_contract_sdk::Result<()> {
+    h.set_return(b"ok!");
+    Ok(())
+}
+
+#[test]
+fn pa_1_zero_caps_block_zero_value_exec() {
+    let mut c = setup();
+    let target: Addr = [0x99; 32];
+    c.callees.insert(target, echo_callee);
+    let mut s = AGENT.to_vec();
+    s.extend(0u128.to_le_bytes());
+    s.extend(0u128.to_le_bytes());
+    s.extend(10u64.to_le_bytes());
+    s.extend(500u64.to_le_bytes());
+    s.push(1);
+    c.run(OWNER, 0, &s, set_agent).unwrap();
+    let mut ex = target.to_vec();
+    ex.extend(0u128.to_le_bytes());
+    ex.push(4);
+    ex.extend(b"echo");
+    ex.extend(0u16.to_le_bytes());
+    assert_eq!(c.run(AGENT, 0, &ex, exec), Err(Error::Unauthorized));
+}
+
+#[test]
+fn pa_2_revoke_clears_allowlist_and_set_agent_preserves_spent() {
+    let mut c = setup();
+    // Spend 100 in current window, then tighten period_cap to 120 mid-window.
+    c.run(AGENT, 0, &pay_args(TO, 100), pay).unwrap();
+    let mut s = AGENT.to_vec();
+    s.extend(100u128.to_le_bytes());
+    s.extend(120u128.to_le_bytes());
+    s.extend(10u64.to_le_bytes());
+    s.extend(500u64.to_le_bytes());
+    s.push(0);
+    c.run(OWNER, 0, &s, set_agent).unwrap();
+    // 30 more exceeds 120 because 100 spent was preserved.
+    assert_eq!(
+        c.run(AGENT, 0, &pay_args(TO, 30), pay),
+        Err(Error::Insufficient)
+    );
+    // 20 more succeeds (100 + 20 = 120).
+    c.run(AGENT, 0, &pay_args(TO, 20), pay).unwrap();
+
+    // Revoke and re-add with allow_any = 0: prior allowlist entry for TO must be gone.
+    c.run(OWNER, 0, &AGENT, revoke).unwrap();
+    c.run(OWNER, 0, &s, set_agent).unwrap();
+    assert_eq!(
+        c.run(AGENT, 0, &pay_args(TO, 10), pay),
+        Err(Error::Unauthorized)
+    );
+}
+
+#[test]
+fn pa_3_owner_withdraw_token_recovers_tokens() {
+    let mut c = setup();
+    let tok: [u8; 32] = [0x70; 32];
+    c.fund_tok(tok, C, 500);
+    let mut args = tok.to_vec();
+    args.extend(200u128.to_le_bytes());
+    assert_eq!(
+        c.run(AGENT, 0, &args, owner_withdraw_token),
+        Err(Error::Unauthorized)
+    );
+    c.run(OWNER, 0, &args, owner_withdraw_token).unwrap();
+    assert_eq!(c.tbal(&tok, &OWNER), 200);
+    assert_eq!(c.tbal(&tok, &C), 300);
+}
+
+#[test]
+fn pa_4_allow_rejects_zero_and_self_target() {
+    let mut c = setup();
+    let mut z = AGENT.to_vec();
+    z.extend(c::ZERO);
+    assert_eq!(c.run(OWNER, 0, &z, allow), Err(Error::InvalidArgument));
+    let mut s = AGENT.to_vec();
+    s.extend(C);
+    assert_eq!(c.run(OWNER, 0, &s, allow), Err(Error::InvalidArgument));
+}
+
+#[test]
+fn pa_5_exec_forwards_return_data() {
+    let mut c = setup();
+    let target: Addr = [0x99; 32];
+    c.callees.insert(target, echo_callee);
+    let mut a = AGENT.to_vec();
+    a.extend(target);
+    c.run(OWNER, 0, &a, allow).unwrap();
+    let mut ex = target.to_vec();
+    ex.extend(0u128.to_le_bytes());
+    ex.push(4);
+    ex.extend(b"echo");
+    ex.extend(0u16.to_le_bytes());
+    let out = c.run(AGENT, 0, &ex, exec).unwrap();
+    assert_eq!(out, b"ok!");
+}
