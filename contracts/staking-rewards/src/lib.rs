@@ -35,6 +35,12 @@
 //! - **Publisher liveness / honesty**: if `snapshot_publisher` goes offline or submits a
 //!   bad root, anyone can detect it by comparing against public `bbc_getStakePositions` data;
 //!   unallocated funds remain refundable to creators after `end_height`.
+//! - **Campaign 0 release rate (D-1)**: every Campaign 0 epoch ends at least
+//!   MIN_VEST_BLOCKS after publication. One epoch allocates at most the available pool times
+//!   its actual vesting length divided by FEE_POOL_REFERENCE_BLOCKS, and never more than half
+//!   of the available pool. Epochs do not overlap; the remainder carries to later epochs.
+//!   A bad publisher can still misdirect each epoch's bounded share, and the watchdog only
+//!   detects it (the contract has no pause).
 //! - **Status**: Beta · AI security-reviewed, not independently audited.
 //!
 //! # Error Codes (`bbc_contract_sdk::Error`)
@@ -87,6 +93,12 @@ pub const MAX_SYMBOL_LEN: usize = 12;
 /// Default cap on the length of one published epoch, in blocks (~1 day at 30 s blocks).
 /// Used when init args omit the optional trailing max_epoch_blocks:u64.
 pub const DEFAULT_MAX_EPOCH_BLOCKS: u64 = 2_880;
+/// Campaign 0 (BBC Staker Fee Pool): minimum blocks between publishing an epoch and its end
+/// (~1 hour at 30 s blocks; six runs of the documented 10-minute watchdog).
+pub const MIN_VEST_BLOCKS: u64 = 120;
+/// Campaign 0 reference window (~2 days at 30 s blocks). One epoch may allocate at most
+/// available pool x vesting blocks / FEE_POOL_REFERENCE_BLOCKS.
+pub const FEE_POOL_REFERENCE_BLOCKS: u64 = 5_760;
 /// Required https:// prefix for a non-empty game_url (blocks javascript: / data: links).
 pub const GAME_URL_PREFIX: &[u8] = b"https://";
 
@@ -450,7 +462,8 @@ fn validate_ascii_printable(bytes: &[u8], allow_spaces: bool) -> Result<()> {
 /// One-time deploy initializer.
 /// Args: `snapshot_publisher[32] open_fee_bbc:u128 min_bond_bbc:u128 min_duration_blocks:u64 min_deposit_units:u128` (88 bytes).
 /// Optional trailing arg: max_epoch_blocks:u64 (96 bytes total). When omitted,
-/// max_epoch_blocks = DEFAULT_MAX_EPOCH_BLOCKS (2,880). It must be in 1..=MAX_DURATION_BLOCKS.
+/// max_epoch_blocks = DEFAULT_MAX_EPOCH_BLOCKS (2,880). It must be in
+/// MIN_VEST_BLOCKS..=MAX_DURATION_BLOCKS so that Campaign 0 can always publish an epoch.
 pub fn init(h: &mut impl Host) -> Result<()> {
     no_value(h)?;
     let mut existing = [0u8; 1];
@@ -475,7 +488,7 @@ pub fn init(h: &mut impl Host) -> Result<()> {
     };
     r.finish()?;
 
-    if max_epoch_blocks == 0 || max_epoch_blocks > MAX_DURATION_BLOCKS {
+    if !(MIN_VEST_BLOCKS..=MAX_DURATION_BLOCKS).contains(&max_epoch_blocks) {
         return Err(Error::InvalidArgument);
     }
     if min_duration_blocks == 0 || min_duration_blocks > MAX_DURATION_BLOCKS {
@@ -803,8 +816,14 @@ pub fn publish_epoch(h: &mut impl Host) -> Result<()> {
         if epoch_start < camp.published_until {
             return Err(Error::InvalidArgument);
         }
+        // D-1: leave time after publication for a watchdog to compare the published root.
+        let earliest_end = now.checked_add(MIN_VEST_BLOCKS).ok_or(Error::Overflow)?;
+        if epoch_end < earliest_end {
+            return Err(Error::InvalidArgument);
+        }
         let available = sub(camp.total_funded, camp.accounted_budget)?;
-        if total_allocated > available {
+        let cap = fee_pool_epoch_cap(available, epoch_start, epoch_end, now, cfg.max_epoch_blocks)?;
+        if total_allocated > cap {
             return Err(Error::Insufficient);
         }
         total_allocated
@@ -863,6 +882,35 @@ pub fn publish_epoch(h: &mut impl Host) -> Result<()> {
     )?;
     h.set_return(&epoch_id.to_le_bytes());
     Ok(())
+}
+
+/// D-1: maximum Campaign 0 allocation for one epoch.
+/// available x min(actual vesting blocks, max_epoch_blocks) / FEE_POOL_REFERENCE_BLOCKS,
+/// capped at half of the available pool even if max_epoch_blocks is configured above the
+/// reference window. Only blocks from publication onward count, so a late publication of a
+/// window that began in the past cannot claim a larger share.
+pub fn fee_pool_epoch_cap(
+    available: u128,
+    epoch_start: u64,
+    epoch_end: u64,
+    now: u64,
+    max_epoch_blocks: u64,
+) -> Result<u128> {
+    let vest_start = epoch_start.max(now);
+    if epoch_end <= vest_start {
+        return Ok(0);
+    }
+    let vest_blocks = epoch_end
+        .checked_sub(vest_start)
+        .ok_or(Error::InvalidState)?
+        .min(max_epoch_blocks);
+    // At most half of the reference window counts, which caps one epoch at half the pool
+    // and guarantees the multiplication result fits in u128.
+    mul_div(
+        available,
+        u128::from(vest_blocks.min(FEE_POOL_REFERENCE_BLOCKS / 2)),
+        u128::from(FEE_POOL_REFERENCE_BLOCKS),
+    )
 }
 
 /// Claim vested rewards for the caller from a published epoch.
@@ -1386,20 +1434,29 @@ mod tests {
         c.run(CREATOR, 6 * (ONE / 10), &open_args, open_campaign)
             .unwrap();
 
-        // Publisher distributes the 0.1 BBC fee pool via Campaign 0 to STAKER1.
-        let fee_share = ONE / 10;
+        // Publisher distributes half of the 0.1 BBC fee pool via a full-day Campaign 0 epoch.
+        let fee_share = ONE / 20;
         let root = leaf_hash(&c, 0, 0, &STAKER1, fee_share).unwrap();
-        let pub_args = encode_publish(0, 100, 110, 100, fee_share, root, [0x55; 32]);
+        let end = 100 + DEFAULT_MAX_EPOCH_BLOCKS;
+        let pub_args = encode_publish(0, 100, end, 100, fee_share, root, [0x55; 32]);
         c.run(PUBLISHER, 0, &pub_args, publish_epoch).unwrap();
 
-        // Over-allocating Campaign 0 beyond collected fees fails.
-        let bad_pub = encode_publish(0, 110, 120, 100, 1, root, [0x56; 32]);
+        // Over-allocating Campaign 0 beyond the next epoch's share fails.
+        let bad_pub = encode_publish(
+            0,
+            end,
+            end + DEFAULT_MAX_EPOCH_BLOCKS,
+            100,
+            fee_share + 1,
+            root,
+            [0x56; 32],
+        );
         assert_eq!(
             c.run(PUBLISHER, 0, &bad_pub, publish_epoch),
             Err(Error::Insufficient)
         );
 
-        c.m.height = 110;
+        c.m.height = end;
         let before = c.bal(&STAKER1);
         c.run(STAKER1, 0, &encode_claim(0, 0, fee_share, &[]), claim)
             .unwrap();
@@ -1795,12 +1852,12 @@ mod tests {
 
         let mut c = Chain::new(CONTRACT);
         let mut args = encode_init(PUBLISHER, 0, 0, 10, 1000);
-        args.extend_from_slice(&50u64.to_le_bytes());
+        args.extend_from_slice(&150u64.to_le_bytes());
         c.run(CREATOR, 0, &args, init).unwrap();
         let cfg = Config::decode(&c.run(ATTACKER, 0, &[], get_config).unwrap()).unwrap();
-        assert_eq!(cfg.max_epoch_blocks, 50);
+        assert_eq!(cfg.max_epoch_blocks, 150);
 
-        for bad in [0u64, MAX_DURATION_BLOCKS + 1] {
+        for bad in [0u64, MIN_VEST_BLOCKS - 1, MAX_DURATION_BLOCKS + 1] {
             let mut c = Chain::new(CONTRACT);
             let mut args = encode_init(PUBLISHER, 0, 0, 10, 1000);
             args.extend_from_slice(&bad.to_le_bytes());
@@ -1846,7 +1903,8 @@ mod tests {
     fn m2_campaign_zero_cannot_be_drained_instantly() {
         let mut c = setup();
         open_qk(&mut c, "", 100, 20); // fee pool gets 0.1 BBC
-        let fee_share = ONE / 10;
+        let fee_share =
+            (ONE / 10) * u128::from(MIN_VEST_BLOCKS) / u128::from(FEE_POOL_REFERENCE_BLOCKS);
         let root = leaf_hash(&c, 0, 0, &ATTACKER, fee_share).unwrap();
         c.m.height = 1000;
         assert_eq!(
@@ -1870,7 +1928,7 @@ mod tests {
         c.run(
             PUBLISHER,
             0,
-            &encode_publish(0, 100, 1010, 100, fee_share, root, [1; 32]),
+            &encode_publish(0, 100, 1120, 100, fee_share, root, [1; 32]),
             publish_epoch,
         )
         .unwrap();
@@ -1880,7 +1938,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ep.start_height, 1000);
-        assert_eq!(ep.end_height, 1010);
+        assert_eq!(ep.end_height, 1120);
         let got = decode_u128_ret(
             &c.run(
                 ATTACKER,
@@ -1891,7 +1949,7 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(got, 0, "nothing vested in the publishing block");
-        c.m.height = 1005;
+        c.m.height = 1060;
         let got = decode_u128_ret(
             &c.run(
                 ATTACKER,
@@ -1955,6 +2013,172 @@ mod tests {
         c.run(CREATOR, 0, &tu, top_up).unwrap();
         c.m.height = 120;
         assert_eq!(c.run(CREATOR, 0, &tu, top_up), Err(Error::InvalidState));
+    }
+
+    // ----- Delta re-review fix D-1 -----
+
+    fn d1_fund(c: &mut Chain, amount: u128) {
+        let mut tu = 0u64.to_le_bytes().to_vec();
+        tu.extend_from_slice(&amount.to_le_bytes());
+        c.run(CREATOR, amount, &tu, top_up).unwrap();
+    }
+
+    fn d1_publish(c: &mut Chain, start: u64, end: u64, amount: u128) -> Result<Vec<u8>> {
+        let camp = load_campaign(c, 0).unwrap();
+        let root = if amount == 0 {
+            ZERO
+        } else {
+            leaf_hash(c, 0, camp.epoch_count, &ATTACKER, amount).unwrap()
+        };
+        let now = c.m.height;
+        c.run(
+            PUBLISHER,
+            0,
+            &encode_publish(0, start, end, now, amount, root, [9; 32]),
+            publish_epoch,
+        )
+    }
+
+    fn d1_claimable(c: &mut Chain, eid: u64, amount: u128) -> u128 {
+        decode_u128_ret(
+            &c.run(
+                ATTACKER,
+                0,
+                &encode_claimable(0, eid, ATTACKER, amount),
+                claimable,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn d1_campaign_zero_one_block_drain_is_impossible() {
+        let mut c = setup();
+        let pool = 100 * ONE;
+        d1_fund(&mut c, pool);
+        let now = c.m.height;
+        let before = load_campaign(&c, 0).unwrap();
+
+        // The reviewed drain: the whole pool, vesting in one block.
+        for end in [now + 1, now + MIN_VEST_BLOCKS - 1] {
+            for amount in [pool, 1, 0] {
+                assert_eq!(
+                    d1_publish(&mut c, now, end, amount),
+                    Err(Error::InvalidArgument)
+                );
+            }
+        }
+        // A longer window still cannot allocate the whole pool or one unit over the cap.
+        for len in [MIN_VEST_BLOCKS, 1_440, DEFAULT_MAX_EPOCH_BLOCKS] {
+            assert_eq!(
+                d1_publish(&mut c, now, now + len, pool),
+                Err(Error::Insufficient)
+            );
+            let cap = pool * u128::from(len) / u128::from(FEE_POOL_REFERENCE_BLOCKS);
+            assert_eq!(
+                d1_publish(&mut c, now, now + len, cap + 1),
+                Err(Error::Insufficient)
+            );
+        }
+        assert_eq!(
+            load_campaign(&c, 0).unwrap(),
+            before,
+            "failed calls change nothing"
+        );
+
+        // The maximum share of the shortest window is accepted and streams slowly.
+        let end = now + MIN_VEST_BLOCKS;
+        let cap = pool * u128::from(MIN_VEST_BLOCKS) / u128::from(FEE_POOL_REFERENCE_BLOCKS);
+        d1_publish(&mut c, now, end, cap).unwrap();
+        assert_eq!(d1_claimable(&mut c, 0, cap), 0);
+        c.m.height = now + 1;
+        let one_block = d1_claimable(&mut c, 0, cap);
+        assert_eq!(one_block, cap / u128::from(MIN_VEST_BLOCKS));
+        assert!(one_block <= pool / u128::from(FEE_POOL_REFERENCE_BLOCKS));
+        let claimed = c
+            .run(ATTACKER, 0, &encode_claim(0, 0, cap, &[]), claim)
+            .unwrap();
+        assert_eq!(decode_u128_ret(&claimed), one_block);
+        c.m.height = end - 1;
+        let at_mid = d1_claimable(&mut c, 0, cap);
+        assert!(at_mid < cap);
+        c.m.height = end;
+        // One block's share was already claimed.
+        assert_eq!(d1_claimable(&mut c, 0, cap), cap - one_block);
+        assert_eq!(load_campaign(&c, 0).unwrap().accounted_budget, cap);
+    }
+
+    #[test]
+    fn d1_campaign_zero_late_and_prepublished_epochs_stay_bounded() {
+        let mut c = setup();
+        let pool = 100 * ONE;
+        d1_fund(&mut c, pool);
+        let start = c.m.height;
+
+        // A late epoch declared over a full day, with only 120 blocks left, is limited by
+        // the 120 blocks that remain after publication.
+        let now = start + DEFAULT_MAX_EPOCH_BLOCKS - MIN_VEST_BLOCKS;
+        c.m.height = now;
+        let end = now + MIN_VEST_BLOCKS;
+        let late_cap = pool * u128::from(MIN_VEST_BLOCKS) / u128::from(FEE_POOL_REFERENCE_BLOCKS);
+        assert_eq!(
+            d1_publish(&mut c, start, end, late_cap + 1),
+            Err(Error::Insufficient)
+        );
+        assert_eq!(
+            d1_publish(&mut c, start, end - 1, 0),
+            Err(Error::InvalidArgument)
+        );
+        d1_publish(&mut c, start, end, late_cap).unwrap();
+
+        // Publishing many future epochs in the same block does not release them early.
+        let mut shares = vec![late_cap];
+        let mut next = end;
+        for _ in 0..5 {
+            let camp = load_campaign(&c, 0).unwrap();
+            let available = camp.total_funded - camp.accounted_budget;
+            let cap = available / 2;
+            assert_eq!(
+                d1_publish(&mut c, next, next + DEFAULT_MAX_EPOCH_BLOCKS, cap + 1),
+                Err(Error::Insufficient)
+            );
+            d1_publish(&mut c, next, next + DEFAULT_MAX_EPOCH_BLOCKS, cap).unwrap();
+            shares.push(cap);
+            next += DEFAULT_MAX_EPOCH_BLOCKS;
+        }
+        c.m.height = now + 1;
+        let mut total = 0;
+        for (i, share) in shares.iter().enumerate() {
+            total += d1_claimable(&mut c, i as u64, *share);
+            if i > 0 {
+                assert_eq!(d1_claimable(&mut c, i as u64, *share), 0);
+            }
+        }
+        assert!(total <= pool / u128::from(FEE_POOL_REFERENCE_BLOCKS));
+    }
+
+    #[test]
+    fn d1_campaign_zero_cap_holds_for_large_max_epoch_and_u128_max() {
+        let mut c = Chain::new(CONTRACT);
+        c.fund(CREATOR, 100 * ONE);
+        let mut args = encode_init(PUBLISHER, 0, 0, 10, 1000);
+        args.extend_from_slice(&50_000u64.to_le_bytes());
+        c.run(CREATOR, 0, &args, init).unwrap();
+        let pool = 100 * ONE;
+        d1_fund(&mut c, pool);
+        let now = c.m.height;
+        assert_eq!(
+            d1_publish(&mut c, now, now + 50_000, pool / 2 + 1),
+            Err(Error::Insufficient)
+        );
+        d1_publish(&mut c, now, now + 50_000, pool / 2).unwrap();
+
+        assert_eq!(
+            fee_pool_epoch_cap(u128::MAX, 0, u64::MAX, 0, u64::MAX).unwrap(),
+            u128::MAX / 2
+        );
+        assert_eq!(fee_pool_epoch_cap(1, 0, 2_880, 0, 2_880).unwrap(), 0);
+        assert_eq!(fee_pool_epoch_cap(100, 0, 10, 10, 2_880).unwrap(), 0);
     }
 
     proptest::proptest! {

@@ -88,7 +88,7 @@ export function encodeInit({
   // Optional trailing max_epoch_blocks:u64 (M-2). Omitted => contract default 2,880.
   if (maxEpochBlocks !== undefined && maxEpochBlocks !== null) {
     const m = BigInt(maxEpochBlocks);
-    if (m <= 0n) throw new Error("maxEpochBlocks must be > 0");
+    if (m < 120n) throw new Error("maxEpochBlocks must be >= 120");
     parts.push(u64LE(m));
   }
   return Buffer.concat(parts).toString("hex");

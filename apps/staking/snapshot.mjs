@@ -13,6 +13,7 @@ import {
   MODE_FEE_CASHBACK,
   buildMerkleTree,
   decodeCampaign,
+  decodeConfig,
   encodePublishEpoch,
   encodeU64Arg,
   addressToHex,
@@ -20,12 +21,24 @@ import {
   verifyMerkleProof,
 } from "./codec.mjs";
 
-export function computeEpochBudget(campaign, epochStart, epochEnd) {
+// D-1: must match contracts/staking-rewards/src/lib.rs.
+export const MIN_VEST_BLOCKS = 120;
+export const FEE_POOL_REFERENCE_BLOCKS = 5760;
+
+// publishHeight: estimated height at which the epoch will be published (Campaign 0 only).
+export function computeEpochBudget(campaign, epochStart, epochEnd, publishHeight = epochStart, maxEpochBlocks = 2880) {
   const totalFunded = BigInt(campaign.total_funded);
   const accounted = BigInt(campaign.accounted_budget);
   const remBudget = totalFunded - accounted;
   if (BigInt(campaign.end_height) === 18446744073709551615n) {
-    return remBudget; // Campaign 0 (BBC Fee Pool)
+    // Campaign 0 (BBC Fee Pool): time-proportional share, at most half of the available pool.
+    const start = BigInt(epochStart) > BigInt(publishHeight) ? BigInt(epochStart) : BigInt(publishHeight);
+    let vest = BigInt(epochEnd) - start;
+    if (vest <= 0n) return 0n;
+    if (vest > BigInt(maxEpochBlocks)) vest = BigInt(maxEpochBlocks);
+    const half = BigInt(FEE_POOL_REFERENCE_BLOCKS / 2);
+    if (vest > half) vest = half;
+    return (remBudget * vest) / BigInt(FEE_POOL_REFERENCE_BLOCKS);
   }
   const remBlocks = BigInt(campaign.end_height) - BigInt(campaign.published_until);
   const epBlocks = BigInt(epochEnd) - BigInt(epochStart);
@@ -205,8 +218,19 @@ async function main() {
     const campHex = await rpc.contractCall(contract, "get_campaign", encodeU64Arg(cid));
     const camp = decodeCampaign(campHex);
     const epochId = camp.epoch_count;
-    const budget = computeEpochBudget(camp, epochStart, epochEnd);
     const snap = await rpc.getAllStakePositions();
+    let budget;
+    if (cid === 0) {
+      // The earliest inclusion is the next block after the snapshot.
+      const publishHeight = snap.height + 1;
+      if (epochEnd < publishHeight + MIN_VEST_BLOCKS) {
+        throw new Error("Campaign 0 epoch_end must be at least " + MIN_VEST_BLOCKS + " blocks after publication");
+      }
+      const cfg = decodeConfig(await rpc.contractCall(contract, "get_config"));
+      budget = computeEpochBudget(camp, epochStart, epochEnd, publishHeight, cfg.max_epoch_blocks);
+    } else {
+      budget = computeEpochBudget(camp, epochStart, epochEnd);
+    }
 
     let alloc;
     if (camp.mode === MODE_FEE_CASHBACK) {

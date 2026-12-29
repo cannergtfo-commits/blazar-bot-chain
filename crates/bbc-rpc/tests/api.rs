@@ -351,6 +351,7 @@ fn contract_view_call_and_pagination() {
                 asset: hex::encode([i]),
                 amount: "1".into(),
                 symbol: "ITEM".into(),
+                decimals: None,
             },
         );
     }

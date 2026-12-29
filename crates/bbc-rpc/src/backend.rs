@@ -677,6 +677,9 @@ pub struct Holding {
     pub amount: String,
     /// Display symbol (untrusted).
     pub symbol: String,
+    /// Module 1 token decimals (fixed at creation). Omitted for NFTs/items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u8>,
 }
 
 /// A page of holdings.
