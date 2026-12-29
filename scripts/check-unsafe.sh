@@ -101,7 +101,6 @@ done
 VERSION_BUILD="crates/bbc-types/build.rs"
 VERSION_BUILD_SHA256="db1fa55ea553f2926379d260bcbf1c90951bf9e2bed027fba53d9ac97682e0a4"
 for toml in crates/*/Cargo.toml tests/agent-vm/Cargo.toml tests/agent-regtest/Cargo.toml; do
-  if [[ ! -f "$toml" && ( "$toml" == tests/agent-vm/Cargo.toml || "$toml" == tests/agent-regtest/Cargo.toml ) ]]; then continue; fi
   dir=$(dirname "$toml")
   if [[ "$dir" == "$FFI_CRATE" ]]; then
     want_rust=$( (sed 's/^unsafe_code="forbid"$/unsafe_code="allow"/' <<<"$ws_rust"; echo 'unsafe_op_in_unsafe_fn="deny"') | sort)
