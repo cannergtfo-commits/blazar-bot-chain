@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Blazar Bot Chain (BBC) — Staking &amp; Creator Rewards</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-row">
+        <h1>Blazar Bot Chain (BBC) Staking &amp; Creator Rewards</h1>
+        <span class="badge">Beta · AI security-reviewed, not independently audited</span>
+        <span id="netBadge" class="badge">Connecting…</span>
+      </div>
+    </div>
+    <div class="wallet-bar">
+      <div id="walletConnectedBox" class="wallet-pill hidden">
+        <span class="dot"></span>
+        <span id="walletAddr" class="mono"></span>
+        <span id="walletNetBadge" class="badge"></span>
+        <button id="disconnectBtn" class="ghost" type="button">Disconnect</button>
+      </div>
+      <button id="connectBtn" type="button">Connect Blazar Wallet</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Wallet missing / network mismatch / API error banners -->
+    <div id="walletMissingBanner" class="banner info hidden">
+      <div>
+        <strong>Blazar Wallet browser extension not detected.</strong>
+        Install the Blazar Wallet Chrome extension (<span class="mono">odmedleojamhcpddlkibobjdjcfpgagc</span>) to stake, unstake, claim rewards, or open campaigns directly from this site. You can still inspect any BBC address read-only below.
+      </div>
+      <button id="dismissWalletBanner" class="ghost" type="button">Dismiss</button>
+    </div>
+
+    <div id="netMismatchBanner" class="banner warn hidden">
+      <div id="netMismatchText"></div>
+    </div>
+
+    <div id="apiErrorBanner" class="banner err hidden">
+      <div id="apiErrorText"></div>
+      <button id="retryOverviewBtn" class="secondary" type="button">Retry</button>
+    </div>
+
+    <!-- Top stats -->
+    <div class="grid">
+      <div class="stat-card">
+        <div class="stat-label">Chain Tip Height</div>
+        <div class="stat-val" id="tipHeight"><span class="skeleton"></span></div>
+        <div class="stat-sub"><span class="dot pulse" class="dot-sm dot-gap"></span>30s target block time</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Total Effective BBC Staked</div>
+        <div class="stat-val" id="totalStaked"><span class="skeleton"></span></div>
+        <div class="stat-sub">Module 5 native staking vault</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Active Stakers</div>
+        <div class="stat-val" id="stakerCount"><span class="skeleton"></span></div>
+        <div class="stat-sub">Earning native fees &amp; creator rewards</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">BBC Staker Fee Pool (Campaign #0)</div>
+        <div class="stat-val" id="feePool"><span class="skeleton"></span></div>
+        <div class="stat-sub">100% of campaign opening fees</div>
+      </div>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="staker" role="tab">Staker Dashboard</button>
+      <button class="tab" data-tab="campaigns" role="tab">Active Reward Campaigns</button>
+      <button class="tab" data-tab="creator" role="tab">Open a Creator Campaign</button>
+    </div>
+
+    <!-- STAKER TAB -->
+    <section id="tab-staker">
+      <div class="card">
+        <div class="card-header">
+          <h2>Your Stake Position &amp; Native Vault</h2>
+          <span id="stakerLoadingBadge" class="badge hidden">Loading position…</span>
+        </div>
+
+        <div class="form-grid" class="form-grid form-grid-bottom">
+          <label class="mb-0">
+            Inspect any Blazar Bot Chain (BBC) address (or connect Blazar Wallet above)
+            <input id="lookupAddr" placeholder="bbc1q... or 64-hex address" autocomplete="off" />
+          </label>
+          <div class="action-row">
+            <button id="lookupBtn" class="secondary" type="button">Load Position</button>
+            <button id="refreshStakerBtn" class="ghost hidden" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div id="stakerErrorBox" class="banner err hidden">
+          <div id="stakerErrorText"></div>
+        </div>
+
+        <div class="grid-5" id="posCards">
+          <div class="stat-card">
+            <div class="stat-label">Wallet Balance</div>
+            <div class="stat-val" id="myBalance">—</div>
+            <div class="stat-sub">Available BBC</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Effective Stake</div>
+            <div class="stat-val" id="myEff">0 BBC</div>
+            <div class="stat-sub" id="mySharePct">0% of pool</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Warming Up</div>
+            <div class="stat-val" id="myWarm">0 BBC</div>
+            <div class="stat-sub" id="myWarmAt">2,880-block warm-up</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Unbonding</div>
+            <div class="stat-val" id="myUnbond">0 BBC</div>
+            <div class="stat-sub" id="myUnbondAt">20,160-block delay</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Native Vault Fees</div>
+            <div class="stat-val" id="myFees">0 BBC</div>
+            <div class="stat-sub">Claimable now</div>
+          </div>
+        </div>
+
+        <div class="notice">
+          Native holder staking uses Blazar Bot Chain (BBC) Module 5 (minimum 0.01 BBC, warm-up 2,880 blocks on mainnet, unbonding 20,160 blocks).
+          Half of every block's base fee flows to the staking vault. Staking does not guarantee any rate of return or profit.
+        </div>
+
+        <div class="form-grid" class="form-grid form-grid-top">
+          <label class="mb-0">
+            Amount (BBC) for Stake / Unstake
+            <div class="input-with-actions">
+              <input id="stakeAmountBbc" type="text" inputmode="decimal" value="10" placeholder="0.01" />
+              <button id="maxStakeBtn" class="chip" type="button" title="Fill available wallet balance minus 0.05 BBC fee buffer">Max Stake</button>
+              <button id="maxUnstakeBtn" class="chip" type="button" title="Fill full effective stake">Max Unstake</button>
+            </div>
+          </label>
+          <div class="action-row">
+            <button id="btnStake" type="button">Stake BBC</button>
+            <button id="btnUnstake" class="secondary" type="button">Unstake</button>
+            <button id="btnWithdraw" class="secondary" type="button">Withdraw Matured</button>
+            <button id="btnClaimVault" class="secondary" type="button">Claim Vault Fees</button>
+          </div>
+        </div>
+        <div id="vaultStatus" class="status-bar"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Your Streaming Campaign Rewards</h2>
+          <span id="liveStreamBadge" class="badge ok hidden"><span class="dot pulse" class="dot-sm"></span>Streaming live per block</span>
+        </div>
+        <p class="notice" class="mt-0">
+          Creator campaigns stream linearly per block over each published epoch. Claim anytime through the Blazar Wallet extension and inspect the public Merkle snapshot JSON for independent verification.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Campaign</th>
+                <th>Epoch Window</th>
+                <th>Epoch Share</th>
+                <th>Claimable Now (Live)</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="rewardsBody">
+              <tr><td colspan="5" class="empty-state">Connect Blazar Wallet or load a BBC address above to view streaming rewards.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div id="claimStatus" class="status-bar"></div>
+      </div>
+    </section>
+
+    <!-- CAMPAIGNS TAB -->
+    <section id="tab-campaigns" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2>Games &amp; Creators Rewarding BBC Stakers</h2>
+          <span id="campaignCountBadge" class="badge">0 campaigns</span>
+        </div>
+        <p class="notice" class="mt-0">
+          Any game developer or AI agent can permissionlessly open a reward campaign in any non-freezable Blazar Bot Chain (BBC) Module-1 asset (such as QK) or native BBC. Campaign opening fees go 100% to Campaign #0 (BBC Staker Fee Pool).
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Game / Campaign</th>
+                <th>Asset</th>
+                <th>Mode</th>
+                <th>Total Funded</th>
+                <th>Daily Stream</th>
+                <th>Window &amp; Progress</th>
+              </tr>
+            </thead>
+            <tbody id="campaignsBody">
+              <tr><td colspan="7" class="empty-state">Loading campaigns…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- CREATOR TAB -->
+    <section id="tab-creator" class="hidden">
+      <div class="card">
+        <h2>Open a Permissionless Creator Reward Campaign</h2>
+        <p class="notice" class="mt-0">
+          Opening a campaign locks your fixed reward budget on chain (via Module-1 APPROVE + TRANSFER_FROM for assets like QK, or native BBC value), pays the configured BBC opening fee into Campaign #0 (100% to stakers), and locks any configured refundable BBC bond until <span class="mono">end_height</span>.
+        </p>
+        <div class="form-grid">
+          <label>
+            Game / Project Name (1–64 ASCII chars)
+            <input id="cGameName" value="Kitty Bastion" maxlength="64" />
+          </label>
+          <label>
+            Game URL (optional, &le; 128 chars)
+            <input id="cGameUrl" value="https://kitty.blazarforce.net" maxlength="128" />
+          </label>
+          <label>
+            Asset Symbol (1–12 chars)
+            <input id="cSymbol" value="QK" maxlength="12" />
+          </label>
+          <label>
+            Asset ID (64 hex; all zeros for native BBC)
+            <input id="cAssetId" class="mono" value="4382b24a92d2b295d1799f6c1aae4dc1a0e39b8e25468cc643ec1ef9a24dd298" />
+          </label>
+          <label>
+            Total Reward Deposit (whole tokens, 18 decimals)
+            <input id="cDeposit" value="30000000" inputmode="numeric" />
+          </label>
+          <label>
+            Duration (blocks; 2,880 &approx; 1 day)
+            <input id="cDuration" value="86400" inputmode="numeric" />
+          </label>
+          <label>
+            Weighting Mode
+            <select id="cMode">
+              <option value="0">0 — StakeProRata (weighted by staked BBC)</option>
+              <option value="1">1 — FeeCashback (capped by BBC tx fees paid)</option>
+            </select>
+          </label>
+          <label>
+            Fee Cashback Cap (bps, 1–10000; 0 for StakeProRata)
+            <input id="cRebateBps" value="0" inputmode="numeric" />
+          </label>
+          <label>
+            Minimum Stake to Qualify (whole BBC; &gt;0 required for FeeCashback)
+            <input id="cMinStake" value="0" inputmode="numeric" />
+          </label>
+        </div>
+
+        <div class="preview-box" id="creatorPreview">
+          <div>
+            <div class="stat-label">Estimated Daily Stream</div>
+            <div class="stat-val" class="stat-val-sm" id="prevDaily">—</div>
+          </div>
+          <div>
+            <div class="stat-label">Duration</div>
+            <div class="stat-val" class="stat-val-sm" id="prevDays">—</div>
+          </div>
+          <div>
+            <div class="stat-label">Opening Fee (to Stakers)</div>
+            <div class="stat-val" class="stat-val-sm" id="prevFee">—</div>
+          </div>
+          <div>
+            <div class="stat-label">Refundable BBC Bond</div>
+            <div class="stat-val" class="stat-val-sm" id="prevBond">—</div>
+          </div>
+        </div>
+
+        <div class="action-row" class="mt-12">
+          <button id="approveAssetBtn" class="secondary" type="button">1. Approve Asset Allowance</button>
+          <button id="openCampaignBtn" type="button">2. Sign &amp; Open with Blazar Wallet</button>
+          <button id="buildArgsBtn" class="ghost" type="button">Build Args &amp; CLI Command Only</button>
+        </div>
+        <div id="creatorStatus" class="status-bar"></div>
+        <pre id="creatorOutput" class="hidden"></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <strong>Blazar Bot Chain (BBC)</strong> · Beta · AI security-reviewed, not independently audited.<br />
+    No profit, price, APY, or ROI promises. Reward campaigns stream fixed creator-funded budgets.
+    Built by the Blazar Bot Chain (BBC) team; third-party campaigns are funded and operated independently by their creators.
+  </footer>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

@@ -674,6 +674,24 @@ impl Api {
                     None => Err(RpcError::new(errors::UNAVAILABLE, "unavailable")),
                 }
             }
+            "bbc_getStakePositions" => {
+                let cursor = match p.get("cursor") {
+                    Some((_, v)) => Some(Address(parse_hash("cursor", v)?.0)),
+                    None => None,
+                };
+                let limit = match p.get("limit") {
+                    Some((_, v)) => parse_u64("limit", v)?,
+                    None => 50,
+                };
+                if !(1..=100).contains(&limit) {
+                    return Err(RpcError::param("limit", "must be 1..=100"));
+                }
+                let limit = usize::try_from(limit).unwrap_or(100);
+                match b.stake_positions(cursor.as_ref(), limit) {
+                    Some(page) => to_json(&page),
+                    None => Err(RpcError::new(errors::UNAVAILABLE, "unavailable")),
+                }
+            }
             "admin_invalidateBlock" | "admin_reconsiderBlock" => {
                 // Operator methods need the explicit opt-in even with an admin token.
                 if !self.cfg.operator_methods {
@@ -740,6 +758,51 @@ mod tests {
         assert_eq!(
             format_bbc(u128::MAX),
             "340282366920938463463.374607431768211455"
+        );
+    }
+
+    #[test]
+    fn stake_positions_rpc_paging_and_validation() {
+        let mock = std::sync::Arc::new(
+            crate::mock::MockBackend::new(bbc_types::ChainParams::regtest()).unwrap(),
+        );
+        let api = Api::new(mock, ApiConfig::default());
+        let caller = Caller {
+            loopback: true,
+            admin: false,
+            forwarded: false,
+        };
+
+        // Empty vault returns empty items and null next_cursor.
+        let r = api
+            .call("bbc_getStakePositions", &json!({}), caller)
+            .unwrap();
+        assert_eq!(r["items"].as_array().unwrap().len(), 0);
+        assert!(r["next_cursor"].is_null());
+        assert_eq!(r["total_effective"], "0");
+
+        // Limit bounds rejected.
+        assert!(
+            api.call("bbc_getStakePositions", &json!({"limit": 0}), caller)
+                .is_err()
+        );
+        assert!(
+            api.call("bbc_getStakePositions", &json!({"limit": 101}), caller)
+                .is_err()
+        );
+
+        // Malformed cursor rejected.
+        assert!(
+            api.call(
+                "bbc_getStakePositions",
+                &json!({"cursor": "not-hex"}),
+                caller
+            )
+            .is_err()
+        );
+        assert!(
+            api.call("bbc_getStakePositions", &json!({"cursor": "abcd"}), caller)
+                .is_err()
         );
     }
 }

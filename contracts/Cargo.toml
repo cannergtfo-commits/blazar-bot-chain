@@ -23,6 +23,7 @@ members = [
     "agents/mailbox",
     "agents/memory-store",
     "agents/multicall",
+    "staking-rewards",
 ]
 
 [workspace.package]

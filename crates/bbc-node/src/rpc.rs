@@ -705,6 +705,41 @@ impl StateBackend for NodeBackend {
         })
     }
 
+    fn stake_positions(
+        &self,
+        cursor: Option<&Address>,
+        limit: usize,
+    ) -> Option<bbc_rpc::backend::StakePositionsPage> {
+        let c = lock(&self.node.chain);
+        let vs = bbc_runtime::vault::load_state(c.state()).ok()?;
+        let acc = vs.acc.acc_per_share;
+        let network = c.params().network;
+        let height = c.tip_height();
+        let (rows, next) = bbc_runtime::vault::positions_page(c.state(), cursor, limit);
+        let items = rows
+            .into_iter()
+            .map(|(a, p)| {
+                let fresh = bbc_consensus::vault::pending(p.effective, acc, p.debt_scaled)?;
+                Some(bbc_rpc::backend::StakePositionInfo {
+                    address: a.encode(network),
+                    address_hex: Hash32(a.0).to_hex(),
+                    effective: p.effective.to_string(),
+                    warming: p.warming.to_string(),
+                    warm_at: p.warm_at,
+                    unbonding: p.unbonding.to_string(),
+                    unbond_at: p.unbond_at,
+                    claimable: p.owed.checked_add(fresh)?.to_string(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(bbc_rpc::backend::StakePositionsPage {
+            height,
+            total_effective: vs.acc.total_effective.to_string(),
+            items,
+            next_cursor: next.map(|a| Hash32(a.0).to_hex()),
+        })
+    }
+
     fn economics_monitor(&self, window: u64) -> Option<EconomicsMonitorInfo> {
         // Stakes and the window bounds from one snapshot; each block is then read under its
         // own short lock so a 1,000-block scan never stalls block processing (a reorg

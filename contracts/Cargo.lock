@@ -219,6 +219,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbc-staking-rewards"
+version = "0.0.1"
+dependencies = [
+ "bbc-agent-common",
+ "bbc-agent-testhost",
+ "bbc-contract-env",
+ "bbc-contract-sdk",
+ "proptest",
+]
+
+[[package]]
 name = "bech32"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

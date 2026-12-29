@@ -731,6 +731,41 @@ impl StateBackend for MockBackend {
     fn peers(&self) -> Vec<String> {
         Vec::new()
     }
+
+    fn stake_positions(
+        &self,
+        cursor: Option<&Address>,
+        limit: usize,
+    ) -> Option<crate::backend::StakePositionsPage> {
+        let g = self.lock();
+        let vs = bbc_runtime::vault::load_state(&g.state).ok()?;
+        let acc = vs.acc.acc_per_share;
+        let network = self.params.network;
+        let height = g.head.height;
+        let (rows, next) = bbc_runtime::vault::positions_page(&g.state, cursor, limit);
+        let items = rows
+            .into_iter()
+            .map(|(a, p)| {
+                let fresh = bbc_consensus::vault::pending(p.effective, acc, p.debt_scaled)?;
+                Some(crate::backend::StakePositionInfo {
+                    address: a.encode(network),
+                    address_hex: Hash32(a.0).to_hex(),
+                    effective: p.effective.to_string(),
+                    warming: p.warming.to_string(),
+                    warm_at: p.warm_at,
+                    unbonding: p.unbonding.to_string(),
+                    unbond_at: p.unbond_at,
+                    claimable: p.owed.checked_add(fresh)?.to_string(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(crate::backend::StakePositionsPage {
+            height,
+            total_effective: vs.acc.total_effective.to_string(),
+            items,
+            next_cursor: next.map(|a| Hash32(a.0).to_hex()),
+        })
+    }
 }
 
 /// Stable names for VM errors in API responses.

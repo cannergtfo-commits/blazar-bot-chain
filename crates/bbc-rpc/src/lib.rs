@@ -369,6 +369,27 @@ pub const METHODS: &[Method] = &[
         cost: 50,
     },
     Method {
+        name: "bbc_getStakePositions",
+        rest: "GET /v1/staking/positions",
+        kind: Kind::Read,
+        summary: "Cursor-paged holder-staking positions (effective, warming, unbonding, claimable fee rewards) in ascending address order, plus tip height and total effective stake.",
+        params: &[
+            p(
+                "cursor",
+                T::Str,
+                false,
+                "Exclusive 64-hex address cursor from the previous page's next_cursor.",
+            ),
+            p(
+                "limit",
+                T::U64,
+                false,
+                "Maximum positions per page (default 50, 1..=100).",
+            ),
+        ],
+        cost: 5,
+    },
+    Method {
         name: "admin_peers",
         rest: "GET /admin/peers",
         kind: Kind::Admin,
