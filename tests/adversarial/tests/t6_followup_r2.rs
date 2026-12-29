@@ -54,6 +54,15 @@ fn scratch(tag: &str) -> PathBuf {
             std::fs::copy(e.path().join("Cargo.toml"), dst.join("Cargo.toml")).unwrap();
         }
     }
+    // The two allowlisted agent test crates and the pinned version build script.
+    for t in ["tests/agent-vm", "tests/agent-regtest"] {
+        copy_dir(&r.join(t), &d.join(t));
+    }
+    std::fs::copy(
+        r.join("crates/bbc-types/build.rs"),
+        d.join("crates/bbc-types/build.rs"),
+    )
+    .unwrap();
     d
 }
 

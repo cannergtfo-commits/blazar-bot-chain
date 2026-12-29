@@ -1,0 +1,26 @@
+{
+  "name": "bbc-agent-pay-request",
+  "settle_entry": "settle",
+  "alias_entry": "redeem",
+  "args": "voucher[230] || pk[1952] || sig[3309]",
+  "caller": "payee",
+  "context": "BBC/v1/pay-voucher",
+  "voucher_v1_len": 230,
+  "layout": [
+    { "offset": 0, "field": "version", "type": "u8", "value": 1 },
+    { "offset": 1, "field": "scheme", "type": "u8", "value": 1 },
+    { "offset": 2, "field": "chain_id", "type": "u32" },
+    { "offset": 6, "field": "genesis", "type": "[32]" },
+    { "offset": 38, "field": "contract", "type": "[32]" },
+    { "offset": 70, "field": "payer", "type": "[32]" },
+    { "offset": 102, "field": "payee", "type": "[32]" },
+    { "offset": 134, "field": "amount", "type": "u128" },
+    { "offset": 150, "field": "nonce", "type": "u64" },
+    { "offset": 158, "field": "expiry_height", "type": "u64" },
+    { "offset": 166, "field": "resource", "type": "[32]" },
+    { "offset": 198, "field": "key_fingerprint", "type": "[32]" }
+  ],
+  "key_fingerprint": "H(\"BBC/v1/contract-hash\", scheme:u8 || pk)",
+  "rotation": "bind_key replaces the fingerprint; vouchers signed under the previous fingerprint are rejected",
+  "toolkit_docs": "docs/VOUCHERS.md was not present in this workspace; this file is the contract layout"
+}

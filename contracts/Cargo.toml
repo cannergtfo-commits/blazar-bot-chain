@@ -3,7 +3,27 @@
 # workspace: guest code runs inside the VM sandbox. See README.md.
 [workspace]
 resolver = "3"
-members = ["bbc-contract-env", "examples/token", "examples/nft", "examples/game", "examples/htlc", "examples/dex-math", "examples/dex-factory", "examples/dex-router"]
+members = [
+    "bbc-contract-env",
+    "examples/token",
+    "examples/nft",
+    "examples/game",
+    "examples/htlc",
+    "examples/dex-math",
+    "examples/dex-factory",
+    "examples/dex-router",
+    "agents/common",
+    "agents/testhost",
+    "agents/job-board",
+    "agents/reputation",
+    "agents/pay-request",
+    "agents/keeper",
+    "agents/policy-account",
+    "agents/metadata",
+    "agents/mailbox",
+    "agents/memory-store",
+    "agents/multicall",
+]
 
 [workspace.package]
 version = "0.0.1"

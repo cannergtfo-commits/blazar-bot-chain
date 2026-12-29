@@ -62,6 +62,15 @@ fn scratch(tag: &str) -> PathBuf {
             std::fs::copy(e.path().join("Cargo.toml"), dst.join("Cargo.toml")).unwrap();
         }
     }
+    // The two allowlisted agent test crates and the pinned version build script.
+    for t in ["tests/agent-vm", "tests/agent-regtest"] {
+        copy_dir(&r.join(t), &d.join(t));
+    }
+    std::fs::copy(
+        r.join("crates/bbc-types/build.rs"),
+        d.join("crates/bbc-types/build.rs"),
+    )
+    .unwrap();
     d
 }
 
@@ -307,8 +316,8 @@ fn check_unsafe_rejects_cargo_config_source_and_tool_overrides() {
     )));
 }
 
-/// R4-L1 (FIXED, flipped): `workspace.members` must be exactly `["crates/*"]` and
-/// `default-members` inside crates/ (check-unsafe.sh, tomllib); ci.sh additionally runs
+/// R4-L1 (FIXED, flipped): `workspace.members` must be exactly `["crates/*",
+/// "tests/agent-vm", "tests/agent-regtest"]` and `default-members` inside crates/ (check-unsafe.sh, tomllib); ci.sh additionally runs
 /// `scripts/check-build-inputs.py metadata` (cargo's own view of the members).
 #[test]
 fn check_unsafe_rejects_extra_workspace_members() {
@@ -323,18 +332,18 @@ fn check_unsafe_rejects_extra_workspace_members() {
     for (tag, from, to) in [
         (
             "extra-member",
-            "members = [\"crates/*\"]",
-            "members = [\"crates/*\", \"tools/evil\"]",
+            "members = [\"crates/*\", \"tests/agent-vm\", \"tests/agent-regtest\"]",
+            "members = [\"crates/*\", \"tests/agent-vm\", \"tests/agent-regtest\", \"tools/evil\"]",
         ),
         (
             "glob-member",
-            "members = [\"crates/*\"]",
-            "members = [\"crates/*\", \"tools/*\"]",
+            "members = [\"crates/*\", \"tests/agent-vm\", \"tests/agent-regtest\"]",
+            "members = [\"crates/*\", \"tests/agent-vm\", \"tests/agent-regtest\", \"tools/*\"]",
         ),
         (
             "default-member",
-            "members = [\"crates/*\"]",
-            "members = [\"crates/*\"]\ndefault-members = [\"tools/evil\"]",
+            "members = [\"crates/*\", \"tests/agent-vm\", \"tests/agent-regtest\"]",
+            "members = [\"crates/*\", \"tests/agent-vm\", \"tests/agent-regtest\"]\ndefault-members = [\"tools/evil\"]",
         ),
     ] {
         assert!(
@@ -342,6 +351,7 @@ fn check_unsafe_rejects_extra_workspace_members() {
                 evil(d);
                 let t = d.join("Cargo.toml");
                 let s = std::fs::read_to_string(&t).unwrap();
+                assert!(s.contains(from), "{tag}: mutation target missing");
                 std::fs::write(&t, s.replacen(from, to, 1)).unwrap();
             }),
             "{tag}: extra workspace member accepted"
@@ -350,7 +360,8 @@ fn check_unsafe_rejects_extra_workspace_members() {
 }
 
 /// The cross-check the script should perform, proven on the real tree: `cargo metadata`
-/// lists exactly the `crates/*` packages as members, every manifest is under `crates/`, every
+/// lists exactly the `crates/*` packages and the two allowlisted agent test crates as members,
+/// every
 /// path dependency resolves to one of them, and no dependency comes from git.
 #[test]
 fn cargo_metadata_agrees_with_the_crates_directory() {
@@ -386,7 +397,18 @@ fn cargo_metadata_agrees_with_the_crates_directory() {
                 .to_string()
         })
         .collect();
+    for t in ["tests/agent-vm", "tests/agent-regtest"] {
+        on_disk.push(
+            r.join(t)
+                .join("Cargo.toml")
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string(),
+        );
+    }
     on_disk.sort();
+
     let mut listed: Vec<String> = m["packages"]
         .as_array()
         .unwrap()
@@ -397,12 +419,8 @@ fn cargo_metadata_agrees_with_the_crates_directory() {
     assert_eq!(listed, on_disk, "workspace members differ from crates/*");
     let crates_dir = r.join("crates").display().to_string();
     for p in m["packages"].as_array().unwrap() {
-        assert!(
-            p["manifest_path"]
-                .as_str()
-                .unwrap()
-                .starts_with(&crates_dir)
-        );
+        let manifest = p["manifest_path"].as_str().unwrap();
+        assert!(manifest.starts_with(&crates_dir) || on_disk.iter().any(|x| x == manifest));
         for d in p["dependencies"].as_array().unwrap() {
             let src = d["source"].as_str().unwrap_or("");
             assert!(!src.starts_with("git+"), "git dependency {}", d["name"]);
@@ -413,6 +431,45 @@ fn cargo_metadata_agrees_with_the_crates_directory() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn check_unsafe_scans_allowlisted_agent_tests_and_pins_build_script() {
+    assert!(passes_after("allowlist-clean", |_| {}));
+    for t in ["tests/agent-vm", "tests/agent-regtest"] {
+        assert!(!passes_after("agent-build", |d| write(
+            &d.join(t).join("build.rs"),
+            "fn main() {}\n"
+        )));
+        assert!(!passes_after("agent-include", |d| write(
+            &d.join(t).join("probe.rs"),
+            "include!(\"../../tools/x.rs\");\n"
+        )));
+        assert!(!passes_after("agent-unsafe-lint", |d| write(
+            &d.join(t).join("probe.rs"),
+            "#![allow(unsafe_code)]\n"
+        )));
+        assert!(!passes_after("agent-lints", |d| {
+            let m = d.join(t).join("Cargo.toml");
+            let s = std::fs::read_to_string(&m).unwrap();
+            std::fs::write(m, s.replace("[lints]\nworkspace = true", "")).unwrap();
+        }));
+        #[cfg(unix)]
+        assert!(!passes_after("agent-symlink", |d| {
+            std::os::unix::fs::symlink("Cargo.toml", d.join(t).join("link.rs")).unwrap();
+        }));
+    }
+    // The allowed version script cannot be changed without reviewing and updating its pin.
+    assert!(!passes_after("version-build-changed", |d| append(
+        &d.join("crates/bbc-types/build.rs"),
+        "// changed\n"
+    )));
+    for extra in ["--cap-lints allow", "-A unsafe_code"] {
+        assert!(!passes_after("agent-flags", |d| append(
+            &d.join("scripts/build-agent-contracts.sh"),
+            &format!("export RUSTFLAGS=\"-C link-arg=--max-memory=4194304 {extra}\"\n")
+        )));
     }
 }
 

@@ -29,7 +29,13 @@ else
   target="${root}/contracts/target"
 fi
 export CARGO_TARGET_DIR="${target}"
-(cd contracts && cargo build --quiet --release --locked --target wasm32v1-none)
+# Build only the original example packages, so features enabled by other workspace
+# members (the agent test host enables the SDK mock) cannot change these fixtures.
+# Agent contracts are built separately by scripts/build-agent-contracts.sh.
+(cd contracts && cargo build --quiet --release --locked --target wasm32v1-none \
+  -p bbc-contract-env -p bbc-example-token -p bbc-example-nft -p bbc-example-game \
+  -p bbc-example-htlc -p bbc-example-dex-math -p bbc-example-dex-factory \
+  -p bbc-example-dex-router)
 stale=0
 for n in token nft game htlc dex_factory dex_router; do
   src="${target}/wasm32v1-none/release/bbc_example_${n}.wasm"

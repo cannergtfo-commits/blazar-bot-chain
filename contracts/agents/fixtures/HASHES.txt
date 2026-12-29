@@ -1,0 +1,12 @@
+# code_hash = H("BBC/v1/contract-code", wasm); sha256 is the file digest.
+# Rebuild with scripts/build-agent-contracts.sh
+
+job_board.wasm      33100  code_hash=20c9f2cd5e07e6e6c937a36c24bc20490bf7504a837db4e9f9d7ba34dfa9a05d
+reputation.wasm     18742  code_hash=20bbe1f43fb303d35767a9a0369f4381939d05d8339552d2b4541abf21c96203
+pay_request.wasm    21891  code_hash=9cf21610c0c4cb72074df4c66b9fe4fe6e7d74b3298729a9f3f6c93925797178
+keeper.wasm         27262  code_hash=e6375d580a88a179cd4a1163d0617634a5fc3995c901268555a59878ea06847c
+policy_account.wasm 21570  code_hash=f88a8d8383de7388059a939d403a3e4a335af72c4c75c837065a181bff7f6160
+metadata.wasm       11270  code_hash=7d0ea945160b071e3efe0dea2688219009d40bd8f4d8c38ed479e7c39e3469bd
+mailbox.wasm        15211  code_hash=2c2bf106c0f1c0f68fd830c12931d6e8ce2c5e72cffa99dc3c73a96a8d862c54
+memory_store.wasm   17164  code_hash=3cba2f7c4e5fae0830f802fb1317b027fd3553148603bca95b27097c734471f9
+multicall.wasm       8351  code_hash=71d6447ab52a2d9a9383ab11402769c94c95afb04721f23b42974a765e9fe24a

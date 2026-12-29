@@ -1,0 +1,20 @@
+[package]
+name = "bbc-agent-vm-tests"
+description = "VM-level tests of the agent contract wasm fixtures"
+version = "0.0.1"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[dependencies]
+bbc-vm.workspace = true
+bbc-types.workspace = true
+bbc-crypto.workspace = true
+bbc-contract-sdk.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "vm"
+path = "vm.rs"

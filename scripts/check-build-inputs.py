@@ -4,7 +4,8 @@
 
   check-build-inputs.py metadata
       `cargo metadata --offline --locked` (no --filter-platform): the workspace members
-      are exactly the crates/*/Cargo.toml packages; every target's src_path is inside its
+      are exactly the crates/*/Cargo.toml packages plus the two exact AGENT_TESTS paths;
+      every target's src_path is inside its
       package; every path dependency is a workspace member under crates/; no git+ source
       anywhere; and in the full resolve every package without a registry source is a
       workspace member (so no path crate can come in through [patch], a Cargo config or
@@ -33,6 +34,7 @@
 Exit status 0 = OK, 1 = policy failure, 2 = could not run.
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -41,6 +43,24 @@ import sys
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 CRATES = os.path.join(ROOT, "crates")
+# Only these two test crates may be workspace members outside crates/. Exact paths only.
+AGENT_TESTS = ("tests/agent-vm", "tests/agent-regtest")
+# The only build script (#8): embeds the source commit for --version. Pinned to the same
+# reviewed content as scripts/check-unsafe.sh.
+VERSION_BUILD = os.path.join(ROOT, "crates", "bbc-types", "build.rs")
+VERSION_BUILD_SHA256 = "db1fa55ea553f2926379d260bcbf1c90951bf9e2bed027fba53d9ac97682e0a4"
+# Binary wasm fixtures that only the two agent test crates may embed.
+AGENT_FIXTURES = (
+    "contracts/agents/fixtures/job_board.wasm",
+    "contracts/agents/fixtures/reputation.wasm",
+    "contracts/agents/fixtures/pay_request.wasm",
+    "contracts/agents/fixtures/keeper.wasm",
+    "contracts/agents/fixtures/policy_account.wasm",
+    "contracts/agents/fixtures/metadata.wasm",
+    "contracts/agents/fixtures/mailbox.wasm",
+    "contracts/agents/fixtures/memory_store.wasm",
+    "contracts/agents/fixtures/multicall.wasm",
+)
 # Files outside a crate that rustc may legitimately read for it (repo-relative).
 DEPINFO_SHARED = {"Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml"}
 # Data fixtures one crate's tests read from another crate (include_bytes!; binary wasm).
@@ -60,6 +80,16 @@ def inside(path, d):
     return os.path.commonpath([path, d]) == d
 
 
+def pinned_version_build(pdir, src):
+    expected_dir = os.path.join(ROOT, "crates", "bbc-types")
+    if pdir != expected_dir or os.path.normpath(src) != VERSION_BUILD:
+        return False
+    if os.path.islink(VERSION_BUILD) or not os.path.isfile(VERSION_BUILD):
+        return False
+    with open(VERSION_BUILD, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest() == VERSION_BUILD_SHA256
+
+
 def metadata(no_deps):
     args = ["cargo", "metadata", "--format-version", "1", "--offline", "--locked"]
     if no_deps:
@@ -77,6 +107,16 @@ def metadata(no_deps):
 
 
 def member_dirs():
+    members = crate_dirs()
+    # Minimal scratch workspaces used by the adversarial tests contain only crates/.
+    for t in AGENT_TESTS:
+        d = os.path.join(ROOT, t)
+        if os.path.isfile(os.path.join(d, "Cargo.toml")) and os.path.realpath(d) == d:
+            members.add(d)
+    return members
+
+
+def crate_dirs():
     return {
         os.path.realpath(os.path.join(CRATES, d))
         for d in os.listdir(CRATES)
@@ -89,6 +129,7 @@ def check_metadata():
     if os.path.realpath(m["workspace_root"]) != ROOT:
         fail(f"workspace root is {m['workspace_root']}, expected {ROOT}")
     want = member_dirs()
+    crate_members = crate_dirs()
     pkgs = {p["id"]: p for p in m["packages"]}
     got = {os.path.realpath(os.path.dirname(pkgs[i]["manifest_path"])) for i in m["workspace_members"]}
     for d in sorted(got - want):
@@ -101,10 +142,11 @@ def check_metadata():
             fail(f"default member outside crates/: {os.path.relpath(d, ROOT)}")
     for p in m["packages"]:
         pdir = os.path.realpath(os.path.dirname(p["manifest_path"]))
-        if not inside(pdir, CRATES):
+        allowed_test = pdir in {os.path.join(ROOT, t) for t in AGENT_TESTS}
+        if not inside(pdir, CRATES) and not allowed_test:
             fail(f"package {p['name']} manifest outside crates/: {p['manifest_path']}")
         for t in p["targets"]:
-            if "custom-build" in t["kind"]:
+            if "custom-build" in t["kind"] and not pinned_version_build(pdir, t["src_path"]):
                 fail(f"{p['name']}: build script {t['src_path']} (not allowed)")
             if not inside(os.path.realpath(t["src_path"]), pdir):
                 fail(f"{p['name']}: target {t['name']} src_path {t['src_path']} leaves the crate")
@@ -113,7 +155,7 @@ def check_metadata():
             if src.startswith("git+"):
                 fail(f"{p['name']}: git dependency {dep['name']} ({src})")
             if dep.get("path"):
-                if os.path.realpath(dep["path"]) not in want:
+                if os.path.realpath(dep["path"]) not in crate_members:
                     fail(f"{p['name']}: path dependency {dep['name']} -> {dep['path']} is not a crates/ member")
     # Full resolve: nothing without a registry source except our members (catches path
     # crates injected by [patch] / Cargo config / [replace] however spelled).
@@ -237,7 +279,10 @@ def evaluate_depinfo(root, tracked, roots, depfiles, shared):
                 continue
             good += 1
             for x, xp, raw in zip(resolved, plain, deps):
-                if not (inside(x, pdir) or x in shared):
+                agent_fixture = any(pdir == os.path.join(root, t) for t in AGENT_TESTS) and x in {
+                    os.path.join(root, f) for f in AGENT_FIXTURES
+                }
+                if not (inside(x, pdir) or x in shared or agent_fixture):
                     errs.append(f"{label}: rustc read {raw} outside {os.path.relpath(pdir, root)}")
                 elif x != xp:
                     errs.append(f"{label}: rustc read {raw} through a symlink (not allowed, PB2-05)")

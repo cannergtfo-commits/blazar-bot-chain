@@ -1,0 +1,41 @@
+{
+  "name": "bbc-agent-keeper",
+  "contract": "keeper",
+  "entries": {
+    "register": {
+      "payable": true,
+      "args": "target[32] due:u64 expiry:u64 entry_len:u8 entry args_len:u16 args cond_target[32] cond_entry_len:u8 cond_entry cond_args_len:u16 cond_args",
+      "returns": "id[32]"
+    },
+    "list_due": {
+      "payable": false,
+      "args": "limit:u8",
+      "returns": "n:u8 || n * id[32]",
+      "notes": "limit 0 means 16; only open jobs with due <= height < expiry"
+    },
+    "execute": {
+      "payable": false,
+      "args": "id[32]",
+      "payout": {
+        "success": "keeper receives 100% of bounty; job deleted",
+        "target_reverted": "keeper floor(bounty/2), owner remainder; job status=failed; not re-executable until owner reschedule"
+      }
+    },
+    "reschedule": {
+      "payable": true,
+      "args": "id[32] due:u64 expiry:u64",
+      "notes": "owner only; job must be failed; value is the new bounty"
+    },
+    "get": { "args": "id[32]", "returns": "stored record" },
+    "cancel": { "args": "id[32]", "notes": "owner, only while height < due" },
+    "expire": { "args": "id[32]", "notes": "anyone at/after expiry" }
+  },
+  "events": {
+    "Registered": "id[32] || owner[32] || due:u64 || bounty:u128",
+    "Executed": "id[32] || keeper[32] || call_ok:u8 || keeper_paid:u128 || owner_paid:u128",
+    "Failed": "id[32] || keeper[32] || keeper_paid:u128 || owner_paid:u128",
+    "Rescheduled": "id[32] || due:u64 || bounty:u128",
+    "Cancelled": "id[32]"
+  },
+  "status": { "open": 0, "failed": 1 }
+}

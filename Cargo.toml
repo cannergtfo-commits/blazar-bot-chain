@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "tests/agent-vm", "tests/agent-regtest"]
 # fuzz/ is a separate cargo-fuzz project (nightly only); see fuzz/README.md
 exclude = ["fuzz"]
 

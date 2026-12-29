@@ -12,7 +12,8 @@
 # * no `.rs` file of another crate may even mention `unsafe_code` (catches every attribute
 #   spelling: lists, spacing, multi-line, cfg_attr);
 # * no crate may have a build script (build.rs or `build =`): build scripts can compile or
-#   link arbitrary code outside the lint policy;
+#   link arbitrary code outside the lint policy. The only exception is the exact,
+#   SHA-256-pinned crates/bbc-types/build.rs, which embeds the source commit for --version;
 # * no `#[path = ...]` (in any attribute, including cfg_attr) and no `include!(...)`, nor
 #   the bare token `include` anywhere in code (outside comments and string literals), which
 #   also catches an alias such as `use core::include as inc;` (R2-L1b): they pull in
@@ -27,7 +28,8 @@
 # * no `.cargo/config` / `.cargo/config.toml` anywhere in the tree unless it parses with
 #   tomllib and has only the allowlisted top-level tables [term] and [net] (R4-M2: source
 #   replacement, [patch], rustc/linker/runner overrides, [env], [unstable], ... all fail);
-# * workspace members exactly ["crates/*"], default-members inside crates/ (R4-L1);
+# * workspace members exactly ["crates/*", "tests/agent-vm", "tests/agent-regtest"],
+#   default-members inside crates/ (R4-L1); both test crates get the same full scan;
 # * #[path] / include / attribute checks run on code with comments, strings and char
 #   literals blanked (R4-M1: a "//" or "/*" inside a literal no longer hides them), and an
 #   attribute built from macro fragments (`#[$...]`) fails (R4-M1: macro-forwarded path);
@@ -36,7 +38,7 @@
 # * no `.cargo/config(.toml)` with rustflags / rustc wrappers, no `rustflags` in any
 #   Cargo.toml, and no lint-lowering flags (`--cap-lints`, `-A`, `-W`, `--allow`,
 #   `--warn`) in CI scripts or workflows, and no RUSTFLAGS other than the contracts
-#   link-arg in scripts/build-contracts.sh;
+#   link-arg in scripts/build-contracts.sh and scripts/build-agent-contracts.sh;
 # * in the FFI crate, no attribute may lower undocumented_unsafe_blocks /
 #   unsafe_op_in_unsafe_fn (directly or via clippy::all / clippy::restriction / warnings),
 #   and every `unsafe {` / `unsafe impl` carries a SAFETY comment just above it.
@@ -89,7 +91,17 @@ ws_clippy=$(section Cargo.toml '[workspace.lints.clippy]')
 grep -qx 'unsafe_code="forbid"' <<<"$ws_rust" || bad 'workspace lints must set unsafe_code = "forbid"'
 [[ -d "$FFI_CRATE" ]] || bad "$FFI_CRATE missing"
 
-for toml in crates/*/Cargo.toml; do
+# The only workspace members outside crates/: exact paths, scanned with the same rules.
+for t in tests/agent-vm tests/agent-regtest; do
+  [[ -f "$t/Cargo.toml" ]] || bad "$t/Cargo.toml missing"
+done
+# crates/bbc-types/build.rs came from #8 (b3c894e). It only runs git rev-parse and sets
+# BBC_COMMIT for --version; it generates and compiles no code. Any change to its bytes fails
+# until this pin is reviewed and updated.
+VERSION_BUILD="crates/bbc-types/build.rs"
+VERSION_BUILD_SHA256="db1fa55ea553f2926379d260bcbf1c90951bf9e2bed027fba53d9ac97682e0a4"
+for toml in crates/*/Cargo.toml tests/agent-vm/Cargo.toml tests/agent-regtest/Cargo.toml; do
+  if [[ ! -f "$toml" && ( "$toml" == tests/agent-vm/Cargo.toml || "$toml" == tests/agent-regtest/Cargo.toml ) ]]; then continue; fi
   dir=$(dirname "$toml")
   if [[ "$dir" == "$FFI_CRATE" ]]; then
     want_rust=$( (sed 's/^unsafe_code="forbid"$/unsafe_code="allow"/' <<<"$ws_rust"; echo 'unsafe_op_in_unsafe_fn="deny"') | sort)
@@ -107,7 +119,14 @@ for toml in crates/*/Cargo.toml; do
     done < <(rs_files "$dir")
   fi
   # Build scripts.
-  [[ -e "$dir/build.rs" ]] && bad "$dir/build.rs: build scripts are not allowed"
+  if [[ -e "$dir/build.rs" || -L "$dir/build.rs" ]]; then
+    if [[ "$dir/build.rs" == "$VERSION_BUILD" && -f "$VERSION_BUILD" && ! -L "$VERSION_BUILD" ]]; then
+      [[ "$(sha256sum < "$VERSION_BUILD" | cut -d' ' -f1)" == "$VERSION_BUILD_SHA256" ]] \
+        || bad "$VERSION_BUILD: differs from the pinned source-commit build script"
+    else
+      bad "$dir/build.rs: build scripts are not allowed"
+    fi
+  fi
   awk '/^\[package\]/{on=1;next} /^\[/{on=0} on' "$toml" | grep -qE '^\s*build\s*=' && bad "$toml sets a build script"
   # Out-of-tree source.
   while IFS= read -r f; do
@@ -126,6 +145,12 @@ done
 # No symlinks among crate sources: `find` does not follow them, so a linked file or crate
 # directory would be compiled but never scanned.
 while IFS= read -r l; do bad "$l is a symlink (crate sources must be plain files)"; done < <(find crates -type l)
+[[ -L tests ]] && bad "tests is a symlink (crate sources must be plain files)"
+for t in tests/agent-vm tests/agent-regtest; do
+  if [[ -e "$t" || -L "$t" ]]; then
+    while IFS= read -r l; do bad "$l is a symlink (crate sources must be plain files)"; done < <(find "$t" -type l)
+  fi
+done
 
 # Manifest paths stay in the checked tree (R2-L1a). Parsed with a real TOML parser
 # (python3 tomllib), so quoted/dotted keys and multi-line strings cannot hide a path.
@@ -155,9 +180,12 @@ def walk(v, keys, out):
 with open("Cargo.toml", "rb") as f:
     rootm = tomllib.load(f)
 ws = rootm.get("workspace", {})
-# R4-L1: members are exactly crates/* (cargo metadata re-checks this in ci.sh).
-if ws.get("members") != ["crates/*"]:
-    fail(f"Cargo.toml: workspace.members must be exactly [\"crates/*\"], got {ws.get('members')!r}")
+# R4-L1: members are exactly crates/* plus two named test crates (cargo metadata re-checks
+# this in ci.sh). No other path or glob is accepted.
+AGENT_TESTS = ["tests/agent-vm", "tests/agent-regtest"]
+WANT_MEMBERS = ["crates/*"] + AGENT_TESTS
+if ws.get("members") != WANT_MEMBERS:
+    fail(f"Cargo.toml: workspace.members must be exactly {WANT_MEMBERS!r}, got {ws.get('members')!r}")
 for dm in ws.get("default-members", []) or []:
     if not isinstance(dm, str) or not os.path.realpath(dm).startswith(os.path.realpath("crates") + os.sep):
         fail(f"Cargo.toml: default-members entry {dm!r} is outside crates/")
@@ -172,7 +200,7 @@ try:
         fail(f"{ffi}/Cargo.toml: [lints] must be the workspace tables with only the pinned FFI exceptions")
 except Exception as e:
     fail(f"{ffi}/Cargo.toml: {e}")
-for toml in ["Cargo.toml"] + [os.path.join("crates", d, "Cargo.toml") for d in crates]:
+for toml in ["Cargo.toml"] + [os.path.join("crates", d, "Cargo.toml") for d in crates] + [os.path.join(t, "Cargo.toml") for t in AGENT_TESTS]:
     here = os.path.realpath(os.path.dirname(toml) or ".")
     try:
         with open(toml, "rb") as f:
@@ -261,6 +289,8 @@ while IFS= read -r s; do
   done <"$s"
   while IFS= read -r l; do
     [[ "$s" == ./scripts/build-contracts.sh && "$l" == 'export RUSTFLAGS="-C link-arg=--max-memory=4194304"' ]] && continue
+    # Agent contracts: the same single 4 MiB wasm memory maximum, exact file and exact line.
+    [[ "$s" == ./scripts/build-agent-contracts.sh && "$l" == 'export RUSTFLAGS="-C link-arg=--max-memory=4194304"' ]] && continue
     # Release builds (not CI): path remapping for reproducible binaries, + static CRT for
     # musl. Exact lines only; $remap itself is pinned to its exact text below.
     [[ "$s" == ./scripts/release.sh && "$l" == '  RUSTFLAGS="$remap -C target-feature=+crt-static" \' ]] && continue

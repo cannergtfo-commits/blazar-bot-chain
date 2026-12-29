@@ -41,6 +41,17 @@ mod ffi {
         pub safe fn return_data_read(ptr: i32);
         pub safe fn native(module: i32, method: i32, ap: i32, al: i32) -> i32;
         pub safe fn hash(p: i32, n: i32, out: i32);
+        pub safe fn verify_sig(
+            scheme: i32,
+            pk: i32,
+            pkl: i32,
+            msg: i32,
+            ml: i32,
+            ctx: i32,
+            cl: i32,
+            sig: i32,
+            sl: i32,
+        ) -> i32;
     }
 }
 
@@ -153,6 +164,19 @@ impl Host for WasmHost {
         let mut out = [0u8; 32];
         ffi::hash(p(data), l(data), pm(&mut out));
         out
+    }
+    fn verify_sig(&self, scheme: u8, pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+        ffi::verify_sig(
+            i32::from(scheme),
+            p(pk),
+            l(pk),
+            p(msg),
+            l(msg),
+            p(ctx),
+            l(ctx),
+            p(sig),
+            l(sig),
+        ) == 1
     }
 }
 

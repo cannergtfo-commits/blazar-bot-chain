@@ -1,0 +1,23 @@
+{
+  "name": "native-module-2-nft-listing",
+  "module": 2,
+  "on_chain_event": null,
+  "notes": "Native OFFER does not emit a contract event. Index offer records. Toolkit topic name for a synthesized listing event: NftListed.",
+  "synthesized_topic": "NftListed",
+  "offer_id": "H(\"BBC/v1/swap-offer-id\", maker || salt)",
+  "offer_record": "maker[32] || taker[32] || expires_at:u64 || give asset || want asset",
+  "asset": {
+    "1": "token[32] || amount:u128",
+    "2": "coll[32] || id:u64 || amount:u128",
+    "3": "amount:u128 BBC base units"
+  },
+  "price_layout": {
+    "nft_for_bbc": "give tag 2, want tag 3; price is want.amount (u128 LE) at the end of the want asset",
+    "anyone": "taker = 32 zero bytes"
+  },
+  "methods": {
+    "OFFER": 10,
+    "CANCEL_OFFER": 11,
+    "ACCEPT_OFFER": 12
+  }
+}
