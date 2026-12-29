@@ -68,20 +68,43 @@ export function readU128LE(buf, off) {
 
 // ---- Encoders ----
 
+export const DEFAULT_MAX_EPOCH_BLOCKS = 2880;
+
 export function encodeInit({
   snapshotPublisherHex,
   openFeeBbc,
   minBondBbc,
   minDurationBlocks,
   minDepositUnits,
+  maxEpochBlocks,
 }) {
-  return Buffer.concat([
+  const parts = [
     hexToBytes(snapshotPublisherHex, 32),
     u128LE(openFeeBbc),
     u128LE(minBondBbc),
     u64LE(minDurationBlocks),
     u128LE(minDepositUnits),
-  ]).toString("hex");
+  ];
+  // Optional trailing max_epoch_blocks:u64 (M-2). Omitted => contract default 2,880.
+  if (maxEpochBlocks !== undefined && maxEpochBlocks !== null) {
+    const m = BigInt(maxEpochBlocks);
+    if (m <= 0n) throw new Error("maxEpochBlocks must be > 0");
+    parts.push(u64LE(m));
+  }
+  return Buffer.concat(parts).toString("hex");
+}
+
+// H-2: only https:// URLs (or empty) may be stored as a campaign game_url.
+export function isSafeGameUrl(url) {
+  const s = String(url ?? "");
+  if (s === "") return true;
+  if (!s.startsWith("https://") || s.length <= "https://".length) return false;
+  try {
+    const u = new URL(s);
+    return u.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 export function encodeOpenCampaign({
@@ -101,6 +124,7 @@ export function encodeOpenCampaign({
   const symBuf = Buffer.from(String(symbol), "utf8");
   if (nameBuf.length < 1 || nameBuf.length > 64) throw new Error("gameName must be 1..=64 bytes");
   if (urlBuf.length > 128) throw new Error("gameUrl must be 0..=128 bytes");
+  if (!isSafeGameUrl(gameUrl)) throw new Error("gameUrl must be empty or start with https://");
   if (symBuf.length < 1 || symBuf.length > 12) throw new Error("symbol must be 1..=12 bytes");
   return Buffer.concat([
     hexToBytes(assetIdHex, 32),
@@ -174,7 +198,7 @@ export function encodeClaimableQuery(campaignId, epochId, stakerHex, shareAmount
 // ---- Decoders ----
 
 export function decodeConfig(hex) {
-  const b = hexToBytes(hex, 112);
+  const b = hexToBytes(hex, 120);
   return {
     snapshot_publisher: b.subarray(0, 32).toString("hex"),
     open_fee_bbc: readU128LE(b, 32).toString(),
@@ -183,6 +207,7 @@ export function decodeConfig(hex) {
     min_deposit_units: readU128LE(b, 72).toString(),
     campaign_count: Number(readU64LE(b, 88)),
     bbc_fee_pool: readU128LE(b, 96).toString(),
+    max_epoch_blocks: Number(readU64LE(b, 112)),
   };
 }
 
@@ -242,10 +267,12 @@ export function decodeU128(hex) {
 
 // ---- Merkle Tree (matches Rust leaf_hash / node_hash byte-for-byte) ----
 
-export function leafHash(campaignId, epochId, stakerHex, shareAmount) {
+// L-1: leaf = LEAF_TAG || contract[32] || campaign_id || epoch_id || staker || share.
+export function leafHash(contractHex, campaignId, epochId, stakerHex, shareAmount) {
   return vmHash(
     Buffer.concat([
       LEAF_TAG,
+      hexToBytes(contractHex, 32),
       u64LE(campaignId),
       u64LE(epochId),
       hexToBytes(stakerHex, 32),
@@ -260,11 +287,16 @@ export function nodeHash(a, b) {
   return vmHash(Buffer.concat([NODE_TAG, lo, hi]));
 }
 
-export function buildMerkleTree(campaignId, epochId, entries) {
+// L-3: strict ASCII code-point order, independent of locale.
+export function asciiCompare(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function buildMerkleTree(contractHex, campaignId, epochId, entries) {
   // entries: [{ address_hex, share }] with BigInt(share) > 0n
   const sorted = [...entries]
     .filter((e) => BigInt(e.share) > 0n)
-    .sort((a, b) => a.address_hex.localeCompare(b.address_hex));
+    .sort((a, b) => asciiCompare(a.address_hex.toLowerCase(), b.address_hex.toLowerCase()));
 
   if (sorted.length === 0) {
     return { root: ZERO_HEX32, proofs: new Map(), leaves: [] };
@@ -273,7 +305,7 @@ export function buildMerkleTree(campaignId, epochId, entries) {
   let level = sorted.map((e) => ({
     address_hex: e.address_hex,
     share: BigInt(e.share).toString(),
-    hash: leafHash(campaignId, epochId, e.address_hex, BigInt(e.share)),
+    hash: leafHash(contractHex, campaignId, epochId, e.address_hex, BigInt(e.share)),
   }));
 
   const levels = [level.map((x) => x.hash)];
@@ -319,8 +351,8 @@ export function buildMerkleTree(campaignId, epochId, entries) {
   };
 }
 
-export function verifyMerkleProof(campaignId, epochId, stakerHex, shareAmount, proofHexList, rootHex) {
-  let cur = leafHash(campaignId, epochId, stakerHex, BigInt(shareAmount));
+export function verifyMerkleProof(contractHex, campaignId, epochId, stakerHex, shareAmount, proofHexList, rootHex) {
+  let cur = leafHash(contractHex, campaignId, epochId, stakerHex, BigInt(shareAmount));
   for (const sibHex of proofHexList) {
     cur = nodeHash(cur, hexToBytes(sibHex, 32));
   }
@@ -335,4 +367,62 @@ export function formatUnits(baseUnits, decimals = 18, maxFrac = 4) {
   if (frac === 0n || maxFrac === 0) return whole.toLocaleString("en-US");
   const fracStr = frac.toString().padStart(decimals, "0").slice(0, maxFrac).replace(/0+$/, "");
   return fracStr ? `${whole.toLocaleString("en-US")}.${fracStr}` : whole.toLocaleString("en-US");
+}
+
+// ---- bech32m address -> 32-byte hex (BBC addresses are bech32m, 32-byte payload) ----
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+function bech32Polymod(values) {
+  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let chk = 1;
+  for (const v of values) {
+    const b = chk >> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) if ((b >> i) & 1) chk ^= GEN[i];
+  }
+  return chk >>> 0;
+}
+function hrpExpand(hrp) {
+  const out = [];
+  for (const c of hrp) out.push(c.charCodeAt(0) >> 5);
+  out.push(0);
+  for (const c of hrp) out.push(c.charCodeAt(0) & 31);
+  return out;
+}
+function convertBits(data, from, to) {
+  let acc = 0;
+  let bits = 0;
+  const out = [];
+  const maxv = (1 << to) - 1;
+  for (const v of data) {
+    acc = (acc << from) | v;
+    bits += from;
+    while (bits >= to) {
+      bits -= to;
+      out.push((acc >> bits) & maxv);
+    }
+  }
+  if (bits >= from || ((acc << (to - bits)) & maxv)) throw new Error("Invalid bech32 padding");
+  return out;
+}
+/** Decode a BBC bech32m address (bbc1/tbbc1/rbbc1...) to lowercase 32-byte hex. */
+export function addressToHex(addr) {
+  const s = String(addr ?? "").trim();
+  if (/^(0x)?[0-9a-fA-F]{64}$/.test(s)) return s.replace(/^0x/i, "").toLowerCase();
+  if (s !== s.toLowerCase() && s !== s.toUpperCase()) throw new Error("Mixed-case bech32 address");
+  const a = s.toLowerCase();
+  const pos = a.lastIndexOf("1");
+  if (pos < 1 || pos + 7 > a.length) throw new Error("Invalid bech32 address");
+  const hrp = a.slice(0, pos);
+  const data = [];
+  for (const c of a.slice(pos + 1)) {
+    const v = BECH32_CHARSET.indexOf(c);
+    if (v < 0) throw new Error("Invalid bech32 character");
+    data.push(v);
+  }
+  if (bech32Polymod([...hrpExpand(hrp), ...data]) !== 0x2bc830a3) throw new Error("Invalid bech32m checksum");
+  const bytes = convertBits(data.slice(0, -6), 5, 8);
+  // BBC bech32m addresses carry a version byte (0) followed by the 32-byte address.
+  if (bytes.length !== 33 || bytes[0] !== 0) throw new Error("Address payload must be version 0 + 32 bytes");
+  if (!["bbc", "tbbc", "rbbc"].includes(hrp)) throw new Error("Unknown address prefix");
+  return Buffer.from(bytes.slice(1)).toString("hex");
 }

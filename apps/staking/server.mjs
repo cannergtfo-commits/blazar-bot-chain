@@ -32,6 +32,59 @@ const SNAPSHOT_DIR =
 const WEB_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "web");
 
 const rpc = new BbcRpc(RPC_URL, { throttleMs: Number(process.env.RPC_THROTTLE_MS || 0) });
+
+// M-4: cache keyed by chain tip with a short TTL, and per-IP rate limits.
+const CACHE_TTL_MS = Math.max(0, Number(process.env.CACHE_TTL_MS ?? 10_000));
+const RATE_LIMIT_MAX = Math.max(1, Number(process.env.RATE_LIMIT_MAX ?? 60)); // requests
+const RATE_LIMIT_WINDOW_MS = Math.max(1000, Number(process.env.RATE_LIMIT_WINDOW_MS ?? 60_000));
+const RATE_LIMIT_MAX_KEYS = 10_000;
+const tipCache = new Map(); // key -> { tip, at, promise }
+const rateBuckets = new Map(); // ip -> { start, count }
+
+export function clientIp(req) {
+  return req.socket?.remoteAddress || "unknown";
+}
+
+export function checkRateLimit(ip, now = Date.now()) {
+  let b = rateBuckets.get(ip);
+  if (!b || now - b.start >= RATE_LIMIT_WINDOW_MS) {
+    if (rateBuckets.size >= RATE_LIMIT_MAX_KEYS) {
+      for (const [k, v] of rateBuckets) if (now - v.start >= RATE_LIMIT_WINDOW_MS) rateBuckets.delete(k);
+      if (rateBuckets.size >= RATE_LIMIT_MAX_KEYS) rateBuckets.delete(rateBuckets.keys().next().value);
+    }
+    b = { start: now, count: 0 };
+    rateBuckets.set(ip, b);
+  }
+  b.count += 1;
+  return b.count <= RATE_LIMIT_MAX;
+}
+
+async function cachedByTip(key, loader) {
+  const info = await rpc.chainInfo();
+  const tip = String(info?.best_height ?? "") + ":" + String(info?.best_id ?? info?.tip?.id ?? "");
+  const hit = tipCache.get(key);
+  const now = Date.now();
+  if (hit && hit.tip === tip && now - hit.at < CACHE_TTL_MS) return hit.promise;
+  const entry = { tip, at: now, promise: null };
+  entry.promise = Promise.resolve()
+    .then(() => loader(info))
+    .catch((err) => {
+      if (tipCache.get(key) === entry) tipCache.delete(key);
+      throw err;
+    });
+  tipCache.set(key, entry);
+  if (tipCache.size > 2000) tipCache.delete(tipCache.keys().next().value);
+  return entry.promise;
+}
+
+const SECURITY_HEADERS = {
+  "Content-Security-Policy":
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cross-Origin-Opener-Policy": "same-origin",
+};
 const BLOCKS_PER_DAY = 2880n; // 30s target block time
 
 function loadSnapshot(cid, eid) {
@@ -165,11 +218,9 @@ async function handleJsonRpc(body) {
   try {
     let result;
     if (method === "staking_getOverview") {
-      const [chain, pos, { config, campaigns }] = await Promise.all([
-        rpc.chainInfo(),
-        rpc.getAllStakePositions(),
-        fetchCampaigns(),
-      ]);
+      const [chain, pos, { config, campaigns }] = await cachedByTip("overview", (info) =>
+        Promise.all([Promise.resolve(info), rpc.getAllStakePositions(), fetchCampaigns()])
+      );
       result = {
         chain,
         contract: REWARDS,
@@ -179,11 +230,13 @@ async function handleJsonRpc(body) {
         campaigns,
       };
     } else if (method === "staking_listCampaigns") {
-      result = await fetchCampaigns();
+      result = await cachedByTip("campaigns", () => fetchCampaigns());
     } else if (method === "staking_getCampaign") {
-      result = await fetchCampaignDetail(Number(params.campaign_id ?? params.id));
+      const cid = Number(params.campaign_id ?? params.id);
+      result = await cachedByTip("campaign:" + cid, () => fetchCampaignDetail(cid));
     } else if (method === "staking_getStaker") {
-      result = await fetchStaker(String(params.address || ""));
+      const a = String(params.address || "").trim();
+      result = await cachedByTip("staker:" + a.toLowerCase(), () => fetchStaker(a));
     } else if (method === "staking_buildOpenCampaignArgs") {
       result = {
         contract: REWARDS,
@@ -211,9 +264,11 @@ async function handleJsonRpc(body) {
   }
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extra = {}) {
   const body = JSON.stringify(data, null, 2);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    ...extra,
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Access-Control-Allow-Origin": CORS_ORIGIN,
@@ -228,8 +283,14 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
     const p = url.pathname;
 
+    if (!checkRateLimit(clientIp(req))) {
+      sendJson(res, 429, { error: "Too many requests" }, { "Retry-After": String(Math.ceil(RATE_LIMIT_WINDOW_MS / 1000)) });
+      return;
+    }
+
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
+        ...SECURITY_HEADERS,
         "Access-Control-Allow-Origin": CORS_ORIGIN,
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
@@ -240,17 +301,24 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && (p === "/" || p === "/index.html")) {
       const html = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
       res.end(html);
       return;
     }
 
+    const staticFiles = { "/app.js": ["app.js", "text/javascript; charset=utf-8"], "/app.css": ["app.css", "text/css; charset=utf-8"] };
+    if (req.method === "GET" && staticFiles[p]) {
+      const [file, type] = staticFiles[p];
+      const body = fs.readFileSync(path.join(WEB_DIR, file));
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": type, "Cache-Control": "no-cache" });
+      res.end(body);
+      return;
+    }
+
     if (req.method === "GET" && p === "/api/overview") {
-      const [chain, pos, { config, campaigns }] = await Promise.all([
-        rpc.chainInfo(),
-        rpc.getAllStakePositions(),
-        fetchCampaigns(),
-      ]);
+      const [chain, pos, { config, campaigns }] = await cachedByTip("overview", (info) =>
+        Promise.all([Promise.resolve(info), rpc.getAllStakePositions(), fetchCampaigns()])
+      );
       sendJson(res, 200, {
         chain,
         contract: REWARDS,
@@ -263,13 +331,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && p === "/api/campaigns") {
-      sendJson(res, 200, await fetchCampaigns());
+      // M-4: campaign scans are cached by chain tip too.
+      sendJson(res, 200, await cachedByTip("campaigns", () => fetchCampaigns()));
       return;
     }
 
     const campMatch = p.match(/^\/api\/campaigns\/(\d+)$/);
     if (req.method === "GET" && campMatch) {
-      sendJson(res, 200, await fetchCampaignDetail(Number(campMatch[1])));
+      const cid = Number(campMatch[1]);
+      sendJson(res, 200, await cachedByTip("campaign:" + cid, () => fetchCampaignDetail(cid)));
       return;
     }
 
@@ -286,7 +356,9 @@ const server = http.createServer(async (req, res) => {
 
     const stakerMatch = p.match(/^\/api\/staker\/([^/]+)$/);
     if (req.method === "GET" && stakerMatch) {
-      sendJson(res, 200, await fetchStaker(decodeURIComponent(stakerMatch[1])));
+      const a = decodeURIComponent(stakerMatch[1]).trim();
+      if (a.length > 128) return sendJson(res, 400, { error: "Address too long" });
+      sendJson(res, 200, await cachedByTip("staker:" + a.toLowerCase(), () => fetchStaker(a)));
       return;
     }
 
@@ -315,6 +387,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`BBC Staking Portal listening on http://${HOST}:${PORT} (rpc=${RPC_URL}, rewards=${REWARDS || "unset"})`);
-});
+export { server };
+
+if (process.argv[1] && import.meta.url === "file://" + path.resolve(process.argv[1])) {
+  server.listen(PORT, HOST, () => {
+    console.log("BBC Staking Portal listening on http://" + HOST + ":" + PORT + " (rpc=" + RPC_URL + ", rewards=" + (REWARDS || "unset") + ")");
+  });
+}

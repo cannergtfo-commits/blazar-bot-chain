@@ -86,3 +86,57 @@ node sdk/cli.mjs verify 1 0
 
 ## 5. MCP Integration
 See `sdk/mcp-tools.json` for MCP-compatible tool schemas (`staking_list_campaigns`, `staking_get_campaign`, `staking_get_staker`, `staking_build_open_campaign`, `staking_build_top_up`).
+
+## 6. Operator notes (security review fixes)
+
+### Reproducible contract build
+Build `bbc-staking-rewards` only through the pinned wrapper, never with a plain `cargo build`
+(a plain build embeds the checkout path and is not reproducible):
+
+```bash
+scripts/build-staking-rewards.sh --check   # two clean builds, byte-identical, match contracts/staking-rewards/expected.txt
+```
+
+### Epoch publication limits (on chain)
+- `init` takes an optional trailing `max_epoch_blocks:u64` (96-byte args). If omitted the default is 2,880 blocks (~1 day).
+- `publish_epoch` rejects an epoch longer than `max_epoch_blocks`, and rejects `epoch_end <= current height`.
+- The stored epoch vesting start is `max(epoch_start, publication height)`, so a late publication streams from the
+  publication block to `epoch_end` and nothing is vested in the block that publishes it. This applies to Campaign #0 too.
+- `top_up` is refused once `block_height >= end_height`.
+- A non-empty `game_url` must start with `https://`.
+
+### Merkle leaves
+Leaves bind the deployment address:
+`LEAF_TAG || contract[32] || campaign_id || epoch_id || staker || share`. `snapshot.mjs` records `contract_hex`
+in the snapshot payload and `verify` decodes the bech32m `contract` when `contract_hex` is absent.
+
+### Watchdog verifier (run on a schedule)
+The snapshot publisher cannot move funds, but a bad publisher can publish a root that does not match real stake.
+Run an independent watchdog that, for every published epoch, fetches the public snapshot and re-verifies it:
+
+```bash
+# every epoch, from a machine that does NOT hold the publisher key
+node sdk/cli.mjs verify <campaign_id> <epoch_id>        # checks snapshot_hash, every Merkle proof, sums <= budget
+node snapshot.mjs verify snapshots/campaign-<cid>-epoch-<eid>.json
+```
+
+Schedule it (cron example, every 10 minutes) and alert if any check fails or if the recomputed root from
+`bbc_getStakePositions` at the recorded `snapshot_height` differs from the on-chain `merkle_root`:
+
+```cron
+*/10 * * * * cd /path/to/apps/staking && for f in snapshots/*.json; do node snapshot.mjs verify "$f" >/dev/null || echo "WATCHDOG FAIL $f"; done
+```
+
+Multi-page stake reads pin page 1's height and restart from the first page if the height changes; after 5 failed
+attempts the snapshot build fails closed instead of publishing a torn snapshot.
+
+### FeeCashback tally
+Fees are summed over the half-open window `[epoch_start, epoch_end)`, so the boundary block is not counted in two
+epochs. Field names match the node RPC: block `tx_ids`; receipt `base_fee_to_miner_pool + base_fee_to_vault +
+tip_to_miner`; sender is bytes 4..36 of `bbc_getTransaction(txid).raw`.
+
+### Public server
+`server.mjs` caches `/api/overview` and `/api/staker/:addr` by chain tip for `CACHE_TTL_MS` (default 10 s) and
+limits each client IP to `RATE_LIMIT_MAX` requests (default 60) per `RATE_LIMIT_WINDOW_MS` (default 60 s).
+It sends a strict CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+The rate limit keys on the socket address; if you put it behind a reverse proxy, all clients share the proxy's address.

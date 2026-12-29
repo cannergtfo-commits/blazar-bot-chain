@@ -15,6 +15,7 @@ import {
   decodeCampaign,
   encodePublishEpoch,
   encodeU64Arg,
+  addressToHex,
   sha3_256,
   verifyMerkleProof,
 } from "./codec.mjs";
@@ -94,6 +95,56 @@ export function allocateFeeCashback(positions, feeByAddrHex, budget, minStakeUni
   return { entries, totalAllocated, totalFees };
 }
 
+
+// FeeCashback fee tally over the half-open window [epochStart, epochEnd) (L-3: the
+// boundary block epochEnd belongs to the next epoch, so it is never counted twice).
+// Only blocks that already exist (height <= snapshotHeight) are read.
+//
+// Real node RPC schema (verified against crates/bbc-node/src/rpc.rs):
+//   bbc_getBlock(h)      -> { tx_ids: [txid...], ... }   (NOT "txs")
+//   bbc_getReceipt(txid) -> { status, gas_used,
+//                             base_fee_to_miner_pool, base_fee_to_vault, tip_to_miner, ... }
+//                          fee paid = base_fee_to_miner_pool + base_fee_to_vault + tip_to_miner
+//                          (there is no "fee_paid" and no "sender_hex")
+//   bbc_getTransaction(txid) -> { raw: hex }; sender = raw bytes [4..36]
+//                          (TxBody layout: chain_id u32 || sender[32] || ...)
+export function feePaidFromReceipt(rcpt) {
+  if (!rcpt) return 0n;
+  const miner = BigInt(rcpt.base_fee_to_miner_pool ?? rcpt.base_fee_to_miner ?? 0);
+  const vault = BigInt(rcpt.base_fee_to_vault ?? 0);
+  const tip = BigInt(rcpt.tip_to_miner ?? 0);
+  return miner + vault + tip;
+}
+
+export function senderHexFromRawTx(rawHex) {
+  const clean = String(rawHex ?? "").replace(/^0x/i, "");
+  if (clean.length < 72 || !/^[0-9a-fA-F]+$/.test(clean)) throw new Error("Malformed raw transaction");
+  return clean.slice(8, 72).toLowerCase();
+}
+
+export function blockTxIds(blk) {
+  if (Array.isArray(blk?.tx_ids)) return blk.tx_ids;
+  if (Array.isArray(blk?.txs)) return blk.txs.map((t) => (typeof t === "string" ? t : t.txid));
+  return [];
+}
+
+export async function tallyFeesPaid(rpc, epochStart, epochEnd, snapshotHeight) {
+  const feeMap = new Map();
+  const lastExclusive = Math.min(epochEnd, snapshotHeight + 1);
+  for (let h = epochStart; h < lastExclusive; h++) {
+    const blk = await rpc.getBlock(h);
+    for (const txid of blockTxIds(blk)) {
+      const rcpt = await rpc.getReceipt(txid);
+      const fee = feePaidFromReceipt(rcpt);
+      if (fee === 0n) continue;
+      const tx = await rpc.getTransaction(txid);
+      const sender = senderHexFromRawTx(tx?.raw);
+      feeMap.set(sender, (feeMap.get(sender) || 0n) + fee);
+    }
+  }
+  return feeMap;
+}
+
 export function verifySnapshotDocument(doc) {
   const canonical = JSON.stringify(doc.payload);
   const recomputedHash = sha3_256(Buffer.from(canonical, "utf8")).toString("hex");
@@ -101,10 +152,13 @@ export function verifySnapshotDocument(doc) {
     throw new Error(`snapshot_hash mismatch: expected ${doc.snapshot_hash}, got ${recomputedHash}`);
   }
   const { campaign_id, epoch_id, leaves, merkle_root, total_allocated, epoch_budget } = doc.payload;
+  // L-1: leaves are bound to the deployment address.
+  const contractHex = doc.payload.contract_hex || addressToHex(doc.payload.contract);
   let sum = 0n;
   for (const l of leaves) {
     sum += BigInt(l.share);
     const ok = verifyMerkleProof(
+      contractHex,
       campaign_id,
       epoch_id,
       l.address_hex,
@@ -156,19 +210,7 @@ async function main() {
 
     let alloc;
     if (camp.mode === MODE_FEE_CASHBACK) {
-      // Optional fee tally from blocks [epochStart, min(epochEnd, snap.height)]
-      const feeMap = new Map();
-      const maxH = Math.min(epochEnd, snap.height);
-      for (let h = epochStart; h <= maxH; h++) {
-        const blk = await rpc.getBlock(h);
-        for (const txid of blk.txs || []) {
-          const rcpt = await rpc.getReceipt(txid);
-          if (rcpt && rcpt.fee_paid && rcpt.sender_hex) {
-            const prev = feeMap.get(rcpt.sender_hex) || 0n;
-            feeMap.set(rcpt.sender_hex, prev + BigInt(rcpt.fee_paid));
-          }
-        }
-      }
+      const feeMap = await tallyFeesPaid(rpc, epochStart, epochEnd, snap.height);
       alloc = allocateFeeCashback(
         snap.items,
         feeMap,
@@ -180,10 +222,12 @@ async function main() {
       alloc = allocateProRata(snap.items, budget, BigInt(camp.min_stake_units));
     }
 
-    const tree = buildMerkleTree(cid, epochId, alloc.entries);
+    const contractHex = addressToHex(contract);
+    const tree = buildMerkleTree(contractHex, cid, epochId, alloc.entries);
     const payload = {
       version: 1,
       contract,
+      contract_hex: contractHex,
       campaign_id: cid,
       epoch_id: epochId,
       mode: camp.mode_name,

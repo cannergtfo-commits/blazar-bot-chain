@@ -84,6 +84,11 @@ pub const MAX_GAME_NAME_LEN: usize = 64;
 pub const MAX_GAME_URL_LEN: usize = 128;
 /// Maximum token symbol length in bytes.
 pub const MAX_SYMBOL_LEN: usize = 12;
+/// Default cap on the length of one published epoch, in blocks (~1 day at 30 s blocks).
+/// Used when init args omit the optional trailing max_epoch_blocks:u64.
+pub const DEFAULT_MAX_EPOCH_BLOCKS: u64 = 2_880;
+/// Required https:// prefix for a non-empty game_url (blocks javascript: / data: links).
+pub const GAME_URL_PREFIX: &[u8] = b"https://";
 
 /// Domain tag for Merkle leaf hashes.
 pub const LEAF_TAG: &[u8] = b"BBC/v1/stake-reward-leaf";
@@ -91,7 +96,7 @@ pub const LEAF_TAG: &[u8] = b"BBC/v1/stake-reward-leaf";
 pub const NODE_TAG: &[u8] = b"BBC/v1/stake-reward-node";
 
 const KEY_CONFIG: &[u8] = b"G";
-const CONFIG_LEN: usize = 112;
+const CONFIG_LEN: usize = 120;
 const CAMPAIGN_LEN: usize = 197;
 const EPOCH_LEN: usize = 120;
 const META_MAX_LEN: usize = 3 + MAX_GAME_NAME_LEN + MAX_GAME_URL_LEN + MAX_SYMBOL_LEN;
@@ -113,6 +118,8 @@ pub struct Config {
     pub campaign_count: u64,
     /// Cumulative native BBC collected from campaign opening fees (Campaign 0 budget).
     pub bbc_fee_pool: u128,
+    /// Maximum length (epoch_end - epoch_start) of one published epoch, in blocks.
+    pub max_epoch_blocks: u64,
 }
 
 impl Config {
@@ -126,6 +133,7 @@ impl Config {
         w.u128(self.min_deposit_units)?;
         w.u64(self.campaign_count)?;
         w.u128(self.bbc_fee_pool)?;
+        w.u64(self.max_epoch_blocks)?;
         Ok(out)
     }
 
@@ -139,6 +147,7 @@ impl Config {
             min_deposit_units: r.u128()?,
             campaign_count: r.u64()?,
             bbc_fee_pool: r.u128()?,
+            max_epoch_blocks: r.u64()?,
         };
         r.finish()?;
         Ok(cfg)
@@ -369,6 +378,7 @@ fn save_epoch(h: &mut impl Host, campaign_id: u64, epoch_id: u64, ep: &Epoch) ->
 }
 
 /// Compute the domain-separated SHA3-256 Merkle leaf for a staker's epoch share.
+/// Preimage: LEAF_TAG || self_address[32] || campaign_id:u64 || epoch_id:u64 || staker[32] || share:u128.
 pub fn leaf_hash(
     h: &impl Host,
     campaign_id: u64,
@@ -376,8 +386,12 @@ pub fn leaf_hash(
     staker: &Addr,
     share_amount: u128,
 ) -> Result<[u8; 32]> {
-    let (buf, n) = cat::<88>(&[
+    // L-1: bind this deployment's address so a proof can never be replayed on another
+    // deployment that happens to publish the same campaign/epoch/staker/share tuple.
+    let me = h.self_address();
+    let (buf, n) = cat::<120>(&[
         LEAF_TAG,
+        &me,
         &campaign_id.to_le_bytes(),
         &epoch_id.to_le_bytes(),
         staker,
@@ -435,14 +449,16 @@ fn validate_ascii_printable(bytes: &[u8], allow_spaces: bool) -> Result<()> {
 
 /// One-time deploy initializer.
 /// Args: `snapshot_publisher[32] open_fee_bbc:u128 min_bond_bbc:u128 min_duration_blocks:u64 min_deposit_units:u128` (88 bytes).
+/// Optional trailing arg: max_epoch_blocks:u64 (96 bytes total). When omitted,
+/// max_epoch_blocks = DEFAULT_MAX_EPOCH_BLOCKS (2,880). It must be in 1..=MAX_DURATION_BLOCKS.
 pub fn init(h: &mut impl Host) -> Result<()> {
     no_value(h)?;
     let mut existing = [0u8; 1];
     if h.storage_read(KEY_CONFIG, &mut existing)?.is_some() {
         return Err(Error::AlreadyExists);
     }
-    let (buf, n) = args::<88>(h)?;
-    if n != 88 {
+    let (buf, n) = args::<96>(h)?;
+    if n != 88 && n != 96 {
         return Err(Error::InvalidArgument);
     }
     let mut r = reader(&buf, n)?;
@@ -452,8 +468,16 @@ pub fn init(h: &mut impl Host) -> Result<()> {
     let min_bond_bbc = r.u128()?;
     let min_duration_blocks = r.u64()?;
     let min_deposit_units = r.u128()?;
+    let max_epoch_blocks = if n == 96 {
+        r.u64()?
+    } else {
+        DEFAULT_MAX_EPOCH_BLOCKS
+    };
     r.finish()?;
 
+    if max_epoch_blocks == 0 || max_epoch_blocks > MAX_DURATION_BLOCKS {
+        return Err(Error::InvalidArgument);
+    }
     if min_duration_blocks == 0 || min_duration_blocks > MAX_DURATION_BLOCKS {
         return Err(Error::InvalidArgument);
     }
@@ -469,6 +493,7 @@ pub fn init(h: &mut impl Host) -> Result<()> {
         min_deposit_units,
         campaign_count: 1, // Campaign 0 is the built-in BBC Staker Fee Pool.
         bbc_fee_pool: 0,
+        max_epoch_blocks,
     };
     save_config(h, &cfg)?;
 
@@ -548,6 +573,13 @@ pub fn open_campaign(h: &mut impl Host) -> Result<()> {
     }
     let game_url = r.take(url_len)?;
     validate_ascii_printable(game_url, false)?;
+    // H-2: a non-empty game_url must be an https:// URL, so it can never carry a
+    // javascript:, data: or other active scheme into a dApp link.
+    if url_len != 0
+        && (game_url.len() <= GAME_URL_PREFIX.len() || !game_url.starts_with(GAME_URL_PREFIX))
+    {
+        return Err(Error::InvalidArgument);
+    }
 
     let sym_len = usize::from(r.u8()?);
     if sym_len == 0 || sym_len > MAX_SYMBOL_LEN {
@@ -683,7 +715,11 @@ pub fn top_up(h: &mut impl Host) -> Result<()> {
         return Err(Error::InvalidArgument);
     }
     let mut camp = load_campaign(h, campaign_id)?;
-    if campaign_id != 0 && camp.published_until >= camp.end_height {
+    // L-3: also refuse once the campaign has ended by height, even if its final epoch
+    // has not been published yet (those funds could never stream and only add refund work).
+    if campaign_id != 0
+        && (camp.published_until >= camp.end_height || h.block_height() >= camp.end_height)
+    {
         return Err(Error::InvalidState);
     }
     if camp.asset_id == ZERO {
@@ -747,6 +783,20 @@ pub fn publish_epoch(h: &mut impl Host) -> Result<()> {
         return Err(Error::InvalidArgument);
     }
 
+    let now = h.block_height();
+    // M-2: bound one epoch's length, and require the epoch to end strictly after the
+    // block that publishes it, so a published epoch always has at least one block of
+    // vesting left and can never be fully vested the moment it lands.
+    let ep_len = epoch_end
+        .checked_sub(epoch_start)
+        .ok_or(Error::InvalidArgument)?;
+    if ep_len > cfg.max_epoch_blocks {
+        return Err(Error::InvalidArgument);
+    }
+    if epoch_end <= now {
+        return Err(Error::InvalidArgument);
+    }
+
     let mut camp = load_campaign(h, campaign_id)?;
     let epoch_budget = if campaign_id == 0 {
         // Campaign 0 (BBC Staker Fee Pool): non-overlapping epochs bounded by available fee pool.
@@ -785,8 +835,12 @@ pub fn publish_epoch(h: &mut impl Host) -> Result<()> {
     camp.total_allocated = add(camp.total_allocated, total_allocated)?;
     save_campaign(h, campaign_id, &camp)?;
 
+    // M-2: vesting starts no earlier than the publishing block. A late publication of a
+    // window that began in the past therefore streams from now to epoch_end instead of
+    // being partly (or, for Campaign 0, almost fully) vested on arrival. The fee/stake
+    // window itself stays [epoch_start, epoch_end).
     let ep = Epoch {
-        start_height: epoch_start,
+        start_height: epoch_start.max(now),
         end_height: epoch_end,
         snapshot_height,
         total_allocated,
@@ -994,7 +1048,7 @@ pub fn refund_unallocated(h: &mut impl Host) -> Result<()> {
     Ok(())
 }
 
-/// View: return encoded `Config` (112 bytes). Rejects attached value.
+/// View: return encoded `Config` (120 bytes; trailing max_epoch_blocks:u64). Rejects attached value.
 pub fn get_config(h: &mut impl Host) -> Result<()> {
     no_value(h)?;
     if h.input_len() != 0 {
@@ -1631,6 +1685,276 @@ mod tests {
         c.run(STAKER1, 0, &encode_claim(cid, 1, 150 * ONE, &[]), claim)
             .unwrap();
         assert_eq!(c.tbal(&QK_TOKEN, &STAKER1), 200 * ONE);
+    }
+
+    fn encode_epoch_q(cid: u64, eid: u64) -> Vec<u8> {
+        let mut v = cid.to_le_bytes().to_vec();
+        v.extend_from_slice(&eid.to_le_bytes());
+        v
+    }
+
+    fn encode_claimable(cid: u64, eid: u64, staker: Addr, share: u128) -> Vec<u8> {
+        let mut v = cid.to_le_bytes().to_vec();
+        v.extend_from_slice(&eid.to_le_bytes());
+        v.extend_from_slice(&staker);
+        v.extend_from_slice(&share.to_le_bytes());
+        v
+    }
+
+    fn decode_u128_ret(b: &[u8]) -> u128 {
+        u128::from_le_bytes(b.try_into().unwrap())
+    }
+
+    // ----- Security review fixes (H-2, M-2, L-1, L-3) -----
+
+    fn open_qk(c: &mut Chain, url: &str, start: u64, dur: u64) -> u64 {
+        let deposit = 1_000_000 * ONE;
+        c.approve(QK_TOKEN, CREATOR, CONTRACT, deposit);
+        let open_args = encode_open(
+            QK_TOKEN,
+            deposit,
+            start,
+            dur,
+            MODE_STAKE_PRO_RATA,
+            0,
+            0,
+            "Game",
+            url,
+            "QK",
+        );
+        let ret = c
+            .run(CREATOR, 6 * (ONE / 10), &open_args, open_campaign)
+            .unwrap();
+        u64::from_le_bytes(ret.try_into().unwrap())
+    }
+
+    #[test]
+    fn h2_game_url_must_be_https() {
+        for bad in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,x",
+            "http://game.example",
+            "https://",
+            "//evil",
+            "game.example",
+        ] {
+            let mut c = setup();
+            let deposit = 1_000_000 * ONE;
+            c.approve(QK_TOKEN, CREATOR, CONTRACT, deposit);
+            let open_args = encode_open(
+                QK_TOKEN,
+                deposit,
+                100,
+                20,
+                MODE_STAKE_PRO_RATA,
+                0,
+                0,
+                "Game",
+                bad,
+                "QK",
+            );
+            assert_eq!(
+                c.run(CREATOR, 6 * (ONE / 10), &open_args, open_campaign),
+                Err(Error::InvalidArgument),
+                "url {bad} must be rejected"
+            );
+        }
+        let mut c = setup();
+        open_qk(&mut c, "https://game.example", 100, 20);
+        let mut c = setup();
+        open_qk(&mut c, "", 100, 20);
+    }
+
+    #[test]
+    fn l1_leaf_hash_binds_contract_address() {
+        let c = setup();
+        let a = leaf_hash(&c, 1, 0, &STAKER1, 5 * ONE).unwrap();
+        let mut other = setup();
+        other.m.this = [0xAB; 32];
+        let b = leaf_hash(&other, 1, 0, &STAKER1, 5 * ONE).unwrap();
+        assert_ne!(
+            a, b,
+            "same tuple on another deployment must hash differently"
+        );
+        let mut pre = Vec::new();
+        pre.extend_from_slice(LEAF_TAG);
+        pre.extend_from_slice(&CONTRACT);
+        pre.extend_from_slice(&1u64.to_le_bytes());
+        pre.extend_from_slice(&0u64.to_le_bytes());
+        pre.extend_from_slice(&STAKER1);
+        pre.extend_from_slice(&(5 * ONE).to_le_bytes());
+        assert_eq!(a, bbc_contract_sdk::Host::hash(&c, &pre));
+    }
+
+    #[test]
+    fn m2_init_max_epoch_blocks_default_and_override() {
+        let mut c = setup();
+        let cfg = Config::decode(&c.run(ATTACKER, 0, &[], get_config).unwrap()).unwrap();
+        assert_eq!(cfg.max_epoch_blocks, DEFAULT_MAX_EPOCH_BLOCKS);
+
+        let mut c = Chain::new(CONTRACT);
+        let mut args = encode_init(PUBLISHER, 0, 0, 10, 1000);
+        args.extend_from_slice(&50u64.to_le_bytes());
+        c.run(CREATOR, 0, &args, init).unwrap();
+        let cfg = Config::decode(&c.run(ATTACKER, 0, &[], get_config).unwrap()).unwrap();
+        assert_eq!(cfg.max_epoch_blocks, 50);
+
+        for bad in [0u64, MAX_DURATION_BLOCKS + 1] {
+            let mut c = Chain::new(CONTRACT);
+            let mut args = encode_init(PUBLISHER, 0, 0, 10, 1000);
+            args.extend_from_slice(&bad.to_le_bytes());
+            assert_eq!(c.run(CREATOR, 0, &args, init), Err(Error::InvalidArgument));
+        }
+    }
+
+    #[test]
+    fn m2_epoch_length_is_capped() {
+        let mut c = setup(); // default cap 2,880
+        let cid = open_qk(&mut c, "", 100, 6000);
+        let root = leaf_hash(&c, cid, 0, &STAKER1, ONE).unwrap();
+        // 2,881 blocks > default cap 2,880.
+        assert_eq!(
+            c.run(
+                PUBLISHER,
+                0,
+                &encode_publish(cid, 100, 2981, 100, ONE, root, [1; 32]),
+                publish_epoch
+            ),
+            Err(Error::InvalidArgument)
+        );
+        // Exactly 2,880 is fine.
+        c.run(
+            PUBLISHER,
+            0,
+            &encode_publish(cid, 100, 2980, 100, ONE, root, [1; 32]),
+            publish_epoch,
+        )
+        .unwrap();
+        assert_eq!(
+            c.run(
+                PUBLISHER,
+                0,
+                &encode_publish(0, 100, 2981, 100, 0, ZERO, [1; 32]),
+                publish_epoch
+            ),
+            Err(Error::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn m2_campaign_zero_cannot_be_drained_instantly() {
+        let mut c = setup();
+        open_qk(&mut c, "", 100, 20); // fee pool gets 0.1 BBC
+        let fee_share = ONE / 10;
+        let root = leaf_hash(&c, 0, 0, &ATTACKER, fee_share).unwrap();
+        c.m.height = 1000;
+        assert_eq!(
+            c.run(
+                PUBLISHER,
+                0,
+                &encode_publish(0, 100, 101, 100, fee_share, root, [1; 32]),
+                publish_epoch
+            ),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            c.run(
+                PUBLISHER,
+                0,
+                &encode_publish(0, 100, 1000, 100, fee_share, root, [1; 32]),
+                publish_epoch
+            ),
+            Err(Error::InvalidArgument)
+        );
+        c.run(
+            PUBLISHER,
+            0,
+            &encode_publish(0, 100, 1010, 100, fee_share, root, [1; 32]),
+            publish_epoch,
+        )
+        .unwrap();
+        let ep = Epoch::decode(
+            &c.run(ATTACKER, 0, &encode_epoch_q(0, 0), get_epoch)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ep.start_height, 1000);
+        assert_eq!(ep.end_height, 1010);
+        let got = decode_u128_ret(
+            &c.run(
+                ATTACKER,
+                0,
+                &encode_claimable(0, 0, ATTACKER, fee_share),
+                claimable,
+            )
+            .unwrap(),
+        );
+        assert_eq!(got, 0, "nothing vested in the publishing block");
+        c.m.height = 1005;
+        let got = decode_u128_ret(
+            &c.run(
+                ATTACKER,
+                0,
+                &encode_claimable(0, 0, ATTACKER, fee_share),
+                claimable,
+            )
+            .unwrap(),
+        );
+        assert_eq!(got, fee_share / 2);
+    }
+
+    #[test]
+    fn m2_late_regular_epoch_vests_from_publication() {
+        let mut c = setup();
+        let cid = open_qk(&mut c, "", 100, 100); // [100, 200]
+        let share = 100 * ONE;
+        let root = leaf_hash(&c, cid, 0, &STAKER1, share).unwrap();
+        c.m.height = 150;
+        c.run(
+            PUBLISHER,
+            0,
+            &encode_publish(cid, 100, 200, 100, share, root, [1; 32]),
+            publish_epoch,
+        )
+        .unwrap();
+        let got = decode_u128_ret(
+            &c.run(
+                ATTACKER,
+                0,
+                &encode_claimable(cid, 0, STAKER1, share),
+                claimable,
+            )
+            .unwrap(),
+        );
+        assert_eq!(got, 0);
+        let mut c = setup();
+        let cid = open_qk(&mut c, "", 100, 20);
+        c.m.height = 120;
+        let root = leaf_hash(&c, cid, 0, &STAKER1, share).unwrap();
+        assert_eq!(
+            c.run(
+                PUBLISHER,
+                0,
+                &encode_publish(cid, 100, 120, 100, share, root, [1; 32]),
+                publish_epoch
+            ),
+            Err(Error::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn l3_top_up_rejected_after_end_height() {
+        let mut c = setup();
+        let cid = open_qk(&mut c, "", 100, 20); // ends at 120, nothing published
+        let mut tu = Vec::new();
+        tu.extend_from_slice(&cid.to_le_bytes());
+        tu.extend_from_slice(&ONE.to_le_bytes());
+        c.approve(QK_TOKEN, CREATOR, CONTRACT, ONE);
+        c.m.height = 119;
+        c.run(CREATOR, 0, &tu, top_up).unwrap();
+        c.m.height = 120;
+        assert_eq!(c.run(CREATOR, 0, &tu, top_up), Err(Error::InvalidState));
     }
 
     proptest::proptest! {

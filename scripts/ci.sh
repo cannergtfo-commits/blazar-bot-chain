@@ -53,6 +53,8 @@ step "contracts workspace (guest wasm)"
     && cargo test --workspace --locked )
 step "contract fixtures reproducible"; scripts/build-contracts.sh --check
 step "agent contract fixtures reproducible"; scripts/build-agent-contracts.sh --check
+step "staking rewards contract reproducible"; scripts/build-staking-rewards.sh --check
+step "staking dApp JS tests"; node apps/staking/test.mjs && node apps/staking/server.test.mjs
 step "e2e harness (tests/e2e, own workspace): fmt + clippy"
 ( cd tests/e2e && cargo fmt -- --check \
     && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../../target}/harness" \

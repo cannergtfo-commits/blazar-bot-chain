@@ -57,9 +57,10 @@ async fn submit_and_mine(n: &Arc<Node>, tx: bbc_types::SignedTx) -> bbc_types::H
     txid
 }
 
-fn leaf_hash(cid: u64, eid: u64, staker: &Address, share: u128) -> [u8; 32] {
-    let mut b = Vec::with_capacity(88);
+fn leaf_hash(contract: &Address, cid: u64, eid: u64, staker: &Address, share: u128) -> [u8; 32] {
+    let mut b = Vec::with_capacity(120);
     b.extend_from_slice(b"BBC/v1/stake-reward-leaf");
+    b.extend_from_slice(&contract.0); // L-1: leaves bind the deployment address
     b.extend_from_slice(&cid.to_le_bytes());
     b.extend_from_slice(&eid.to_le_bytes());
     b.extend_from_slice(&staker.0);
@@ -457,8 +458,8 @@ async fn end_to_end_staking_rewards_regtest_rehearsal() {
     let snap_height = pos_resp["result"]["height"].as_u64().unwrap();
     let s1_share = 6_000_000 * ONE; // 60% of 10M QK
     let s2_share = 4_000_000 * ONE; // 40% of 10M QK
-    let l1 = leaf_hash(1, 0, &staker1.addr, s1_share);
-    let l2 = leaf_hash(1, 0, &staker2.addr, s2_share);
+    let l1 = leaf_hash(&contract_addr, 1, 0, &staker1.addr, s1_share);
+    let l2 = leaf_hash(&contract_addr, 1, 0, &staker2.addr, s2_share);
     let root1 = node_hash(&l1, &l2);
 
     let mut pub_args = Vec::new();
@@ -598,8 +599,8 @@ async fn end_to_end_staking_rewards_regtest_rehearsal() {
     let fee_pool_total = 3 * open_fee;
     let f1 = (fee_pool_total * 60) / 100; // 0.18 BBC
     let f2 = fee_pool_total - f1; // 0.12 BBC
-    let fl1 = leaf_hash(0, 0, &staker1.addr, f1);
-    let fl2 = leaf_hash(0, 0, &staker2.addr, f2);
+    let fl1 = leaf_hash(&contract_addr, 0, 0, &staker1.addr, f1);
+    let fl2 = leaf_hash(&contract_addr, 0, 0, &staker2.addr, f2);
     let froot = node_hash(&fl1, &fl2);
     let fh = n.chain.lock().unwrap().tip_height();
     let mut pub0 = Vec::new();

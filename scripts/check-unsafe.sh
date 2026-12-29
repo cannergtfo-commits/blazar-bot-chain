@@ -290,6 +290,7 @@ while IFS= read -r s; do
     [[ "$s" == ./scripts/build-contracts.sh && "$l" == 'export RUSTFLAGS="-C link-arg=--max-memory=4194304"' ]] && continue
     # Agent contracts: the same single 4 MiB wasm memory maximum, exact file and exact line.
     [[ "$s" == ./scripts/build-agent-contracts.sh && "$l" == 'export RUSTFLAGS="-C link-arg=--max-memory=4194304"' ]] && continue
+    [[ "$s" == ./scripts/build-staking-rewards.sh && "$l" == 'export RUSTFLAGS="-C link-arg=--max-memory=4194304"' ]] && continue
     # Release builds (not CI): path remapping for reproducible binaries, + static CRT for
     # musl. Exact lines only; $remap itself is pinned to its exact text below.
     [[ "$s" == ./scripts/release.sh && "$l" == '  RUSTFLAGS="$remap -C target-feature=+crt-static" \' ]] && continue
