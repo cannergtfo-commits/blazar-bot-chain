@@ -33,6 +33,12 @@ Bounty payout:
   deposit). No second payout of the old bounty.
 * Gas starvation / `OutOfGas`: `execute` requires `gas_left >= CALL_GAS + GAS_RESERVE`
   and reverts the whole transaction if the target hits `OUT_OF_GAS` (0 payout to keeper).
+* R2-KP-1: `GAS_RESERVE` (150,000) is checked before `index_remove`, which scans up to
+  `MAX_OPEN` (64) index slots. With a full index the scan and settlement can use a large
+  part of the reserve, so a caller that supplies barely `CALL_GAS + GAS_RESERVE` may see
+  `execute` revert. Nothing is paid and no funds are lost; retry with more gas. Keepers
+  should budget well above the minimum (for example an extra few hundred thousand gas)
+  when the open index is full.
 
 Events (topic = ASCII name, zero-padded to 32 bytes):
 
@@ -107,6 +113,8 @@ Voucher v1 (230 bytes), also the signed message, FIPS 204 context
 Flow: `deposit` → `bind_key(pk)` (immediate on first bind) → sign voucher v1 → `settle`.
 Rotating an already-bound key requires `request_bind_key(fp[32])` followed by `bind_key(pk)`
 after `LOCK_BLOCKS` (20 blocks, ~10 min); vouchers carrying the previous fingerprint then fail.
+`request_bind_key` with a non-zero `fp` is refused (`InvalidState`) until the caller has
+bound a key, and the first `bind_key` clears any pending rotation request (R2-PR-1).
 Withdrawing credit requires `request_withdraw(amount u128)` followed by `withdraw(amount u128)`
 after `LOCK_BLOCKS`. HTTP 402 servers accepting unconfirmed vouchers must check
 `pending_withdraw` / `pending_key` and require `expiry_height <= now + LOCK_BLOCKS`
@@ -119,3 +127,14 @@ Other entries: `request_bind_key(fp[32])`, `request_withdraw(amount u128)`,
 ## Other suite entries
 
 See each crate header. JSON files cover the three toolkit surfaces above.
+
+## Job board
+
+Contract: `bbc-agent-job-board`. Code hash: see `fixtures/HASHES.txt`.
+
+* `expire(id)`: anyone. While Open or Accepted and past `deadline`, refunds the poster.
+  While Disputed and at least `MAX_DISPUTE_BLOCKS` (20,160) blocks after the dispute,
+  pays the worker in full, exactly as `auto_release` does, and emits `JobReleased`
+  (R2-JB-1: the poster chooses the arbiter, so a silent arbiter must not return a
+  delivered bounty to the poster). Unlike `auto_release`, reputation records the
+  dispute timeout as disputed = 1 (R3-JB-1). `JobCancelled` reason 4 is no longer emitted.

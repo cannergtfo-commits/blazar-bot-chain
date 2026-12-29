@@ -31,7 +31,8 @@
 //! Entry points:
 //! * `init(chain_id u32 genesis[32])` once (`chain_id != 0`, `genesis != 0`).
 //! * `deposit()` payable: credit `value` to caller.
-//! * `request_bind_key(fp[32])`: start (or cancel with zero) key rotation timelock.
+//! * `request_bind_key(fp[32])`: start (or cancel with zero) key rotation timelock;
+//!   a non-zero `fp` requires a bound key (`InvalidState` otherwise).
 //! * `bind_key(pk[1952])`: first bind is immediate; rotation requires matured request.
 //! * `request_withdraw(amount u128)`: start (or cancel with 0) withdrawal timelock.
 //! * `withdraw(amount u128)`: pull unused credit after matured withdrawal request.
@@ -252,6 +253,11 @@ pub fn request_bind_key(h: &mut impl Host) -> Result<()> {
     r.finish()?;
     let who = h.caller();
     let pk = pending_k_key(&who)?;
+    // R2-PR-1: a rotation can only be requested once a key is bound, so a payer cannot
+    // pre-arm a matured rotation before the first bind. Cancelling (zero) stays allowed.
+    if fp != c::ZERO && get_array::<32>(h, &fp_key(&who)?)?.is_none() {
+        return Err(Error::InvalidState);
+    }
     if fp == c::ZERO {
         h.storage_remove(&pk);
         return c::emit_parts::<72>(h, &KEY_REQUESTED, &[&who, &c::ZERO, &0u64.to_le_bytes()]);
@@ -296,6 +302,10 @@ pub fn bind_key(h: &mut impl Host) -> Result<()> {
             return Err(Error::InvalidState);
         }
         h.storage_remove(&pkey);
+    } else {
+        // R2-PR-1 defense in depth: the first bind drops any rotation request stored
+        // before a key was bound, so it can never mature into an instant rotation.
+        h.storage_remove(&pending_k_key(&who)?);
     }
     h.storage_write(&pk_key(&who)?, pk);
     h.storage_write(&fp_key(&who)?, &fp);

@@ -56,7 +56,8 @@ and keep `voucher.expiry <= now + LOCK_BLOCKS`. Servers requiring hard payment
 finality must settle on chain before serving or use module-3 channels.
 
 Address is the **first** key; a rotated key must `request_bind_key` and
-`bind_key` after `LOCK_BLOCKS`.
+`bind_key` after `LOCK_BLOCKS`. A non-zero `request_bind_key` is refused until
+a key is bound, and the first `bind_key` clears any pending rotation request.
 
 ## Channels (module 3) for bulk settlement
 
@@ -83,11 +84,11 @@ Rebuilt with `scripts/build-agent-contracts.sh`. See `contracts/agents/fixtures/
 
 | Contract | Size (bytes) | Code hash (`H("BBC/v1/contract-code", wasm)`) |
 |---|---:|---|
-| `job_board` | 32988 | `0f4170dfd6301d59bdc6d7d8e43d1a775db723ad46f3191e0764722c19f64d4e` |
+| `job_board` | 32997 | `513b03bb70a88284a832c967187b15b16d222ede31ec94c49afbc74e75364059` |
 | `reputation` | 17934 | `fe1c8693dbeba9ad1ad941486b319b5ef51320f077ae2dcd55d631a33d84973b` |
-| `pay_request` | 29228 | `1cfc3e5a5781668ba971449e5def2aa7dadc79ceddd3486a9a8a1acf39873c19` |
+| `pay_request` | 29598 | `791a2db40277ca6a2177b0371caa2cee1fde5c10c1751564d5f467641c159867` |
 | `keeper` | 28024 | `5a8c969c7271e54dd394cf4db500fbd7c7d20aaac9831a1c30d87a5e961ce820` |
-| `policy_account` | 24756 | `bdf69c7dd1b693ccdbc0cff7e82ab3fc7c656f8c6df03b43ba4f4f5892747c1a` |
+| `policy_account` | 24761 | `d9016530a75394afd50bf4569bab2341f535c04e0b2985ec7aa7c22d610c4961` |
 | `metadata` | 12376 | `198fbf6ea919677d93d3a4ae65b5343b634302723ef4f23b5bc3b8b4fd413c6c` |
 | `mailbox` | 15279 | `a004f536beabf494131acdd979707312fa017649ac235a3991052fb4bdbf8c89` |
 | `memory_store` | 18563 | `46d3de550fcc3e425e00908b110a3c36f717394c4de3c6438d970e3fe614b4de` |

@@ -444,7 +444,7 @@ fn jb_2_arbiter_cannot_accept_open_job() {
 }
 
 #[test]
-fn jb_3_dispute_timeout_refunds_poster() {
+fn jb_3_dispute_timeout_pays_worker() {
     let mut c = setup();
     let mut p = Post::bbc(500);
     p.arbiter = ARB;
@@ -461,11 +461,49 @@ fn jb_3_dispute_timeout_refunds_poster() {
     // Before MAX_DISPUTE_BLOCKS, expire must fail.
     c.m.height += MAX_DISPUTE_BLOCKS - 1;
     assert_eq!(c.run(EVE, 0, &id, expire), Err(Error::InvalidState));
-    // At MAX_DISPUTE_BLOCKS, anyone may expire and refund poster.
+    // At MAX_DISPUTE_BLOCKS, anyone may expire and the worker is paid (R2-JB-1).
     c.m.height += 1;
     c.run(EVE, 0, &id, expire).unwrap();
-    assert_eq!(c.bal(&POSTER), 1_000_000);
+    assert_eq!(c.bal(&WORKER), 1_000_500);
+    assert_eq!(c.bal(&POSTER), 1_000_000 - 500);
     assert_eq!(c.bal(&C), 0);
+    // Terminal: a second expire finds nothing.
+    assert!(c.run(EVE, 0, &id, expire).is_err());
+}
+
+#[test]
+fn r2_jb_1_passive_arbiter_dispute_timeout_still_pays_worker() {
+    // Abuse case: the poster names an arbiter it controls but never uses, the worker
+    // delivers, the poster disputes, and nobody resolves. After the timeout the
+    // poster must not get the bounty back; the worker is paid in BBC and tokens.
+    let mut c = setup();
+    let passive: Addr = EVE; // poster-chosen address that never calls resolve
+    let mut p = Post::bbc(300);
+    p.arbiter = passive;
+    p.token = TOK;
+    p.tok = 40;
+    let id = do_post(&mut c, &p);
+    c.run(WORKER, 0, &id, accept).unwrap();
+    let mut s = id.to_vec();
+    s.extend(DELIV);
+    c.run(WORKER, 0, &s, submit).unwrap();
+    c.run(POSTER, 0, &id, dispute).unwrap();
+    let poster_after_post = c.bal(&POSTER);
+    let poster_tok_after_post = c.tbal(&TOK, &POSTER);
+    c.m.height += MAX_DISPUTE_BLOCKS;
+    // The poster itself calls expire, hoping for a refund.
+    c.run(POSTER, 0, &id, expire).unwrap();
+    assert_eq!(c.bal(&POSTER), poster_after_post);
+    assert_eq!(c.tbal(&TOK, &POSTER), poster_tok_after_post);
+    assert_eq!(c.bal(&WORKER), 1_000_300);
+    assert_eq!(c.tbal(&TOK, &WORKER), 1_040);
+    assert_eq!(c.bal(&C), 0);
+    assert_eq!(c.tbal(&TOK, &C), 0);
+    assert!(
+        c.m.events
+            .iter()
+            .any(|(t, d)| *t == RELEASED && d.get(..32) == Some(&id[..]))
+    );
 }
 
 #[test]
@@ -474,4 +512,56 @@ fn jb_4_split_does_not_overflow_large_amounts() {
     let (w, p) = split(huge, 5_000).unwrap();
     assert_eq!(w + p, huge);
     assert_eq!(w, huge / 2);
+}
+
+fn capture_rep(h: &mut Chain) -> bbc_contract_sdk::Result<()> {
+    let input = h.m.input.clone();
+    h.m.storage
+        .insert(b"test-captured-reputation".to_vec(), input);
+    Ok(())
+}
+
+#[test]
+fn r3_jb_1_dispute_timeout_records_disputed_reputation() {
+    // (path, expected disputed flag): 0 approve, 1 auto_release, 2 resolve, 3 dispute timeout.
+    for (mode, expected) in [(0u8, 0u8), (1, 0), (2, 1), (3, 1)] {
+        let rep_addr: Addr = [0xD1; 32];
+        let mut c = Chain::new(C);
+        c.fund(POSTER, 1_000_000);
+        c.callees.insert(rep_addr, capture_rep);
+        c.run(POSTER, 0, &rep_addr, init).unwrap();
+        let mut p = Post::bbc(500);
+        p.arbiter = ARB;
+        let id = do_post(&mut c, &p);
+        c.run(WORKER, 0, &id, accept).unwrap();
+        let mut s = id.to_vec();
+        s.extend(DELIV);
+        c.run(WORKER, 0, &s, submit).unwrap();
+        match mode {
+            0 => {
+                c.run(POSTER, 0, &id, approve).unwrap();
+            }
+            1 => {
+                c.m.height += p.review;
+                c.run(EVE, 0, &id, auto_release).unwrap();
+            }
+            2 => {
+                c.run(POSTER, 0, &id, dispute).unwrap();
+                let mut res = id.to_vec();
+                res.extend(10_000u16.to_le_bytes());
+                c.run(ARB, 0, &res, resolve).unwrap();
+            }
+            _ => {
+                c.run(POSTER, 0, &id, dispute).unwrap();
+                c.m.height += MAX_DISPUTE_BLOCKS;
+                c.run(EVE, 0, &id, expire).unwrap();
+            }
+        }
+        let rec = &c.m.storage[b"test-captured-reputation".as_slice()];
+        assert_eq!(rec.len(), 129);
+        assert_eq!(&rec[..32], &id[..]);
+        assert_eq!(rec[128], expected, "mode {mode}");
+        assert_eq!(c.bal(&WORKER), 500);
+        assert_eq!(c.bal(&C), 0);
+    }
 }

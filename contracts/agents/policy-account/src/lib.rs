@@ -149,8 +149,9 @@ fn charge(h: &mut impl Host, agent: &Addr, amount: u128, target: &Addr) -> Resul
     if h.block_height() > p.expiry {
         return Err(Error::Unauthorized);
     }
-    // PA-1: caps of 0 fail closed for all actions, including value=0 exec.
-    if p.per_tx == 0 && p.period_cap == 0 {
+    // PA-1 / R2-PA-1: a zero `per_tx` or a zero `period_cap` fails closed for all
+    // agent actions, including a value=0 exec.
+    if p.per_tx == 0 || p.period_cap == 0 {
         return Err(Error::Unauthorized);
     }
     if amount > p.per_tx {
