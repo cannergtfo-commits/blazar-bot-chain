@@ -3,6 +3,7 @@ name = "bbc-agent-vm-tests"
 description = "VM-level tests of the agent contract wasm fixtures"
 version = "0.0.1"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]

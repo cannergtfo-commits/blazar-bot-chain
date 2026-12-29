@@ -3,6 +3,7 @@ name = "bbc-agent-regtest"
 description = "In-process regtest: deploy agent contracts with signed txs (simulate first)"
 version = "0.0.1"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]
