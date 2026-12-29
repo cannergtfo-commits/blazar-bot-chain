@@ -2038,12 +2038,7 @@ impl PeerLoop {
         for id in &ids {
             self.asked_blocks.push_back(*id);
         }
-        let keep = self
-            .node
-            .cfg
-            .limits
-            .blocks_in_flight_per_peer
-            .saturating_mul(8);
+        let keep = self.inflight_cap().saturating_mul(8);
         while self.asked_blocks.len() > keep {
             self.asked_blocks.pop_front();
         }
@@ -2835,6 +2830,55 @@ mod bar_list_tests {
         assert!(
             !n.eviction_budget_left(t),
             "no burst across the old boundary"
+        );
+    }
+
+    /// Regression: during IBD, `hedge_blocks` must truncate `asked_blocks` using
+    /// `inflight_cap() * 8` (same as `request_blocks`), not `blocks_in_flight_per_peer * 8`
+    /// (128). Otherwise hedging evicts credits for earlier pipelined requests and causes
+    /// honest peers' replies to trigger `Violation::Unrequested` bans.
+    #[test]
+    fn ibd_hedge_blocks_preserves_pipelined_credits() {
+        let mut cfg = crate::config::NodeConfig {
+            min_chain_work: Some("100000".to_string()),
+            ..Default::default()
+        };
+        cfg.limits.blocks_in_flight_per_peer = 16;
+        cfg.limits.ibd_blocks_in_flight_per_peer = 64;
+        let node = crate::node::Node::new(cfg).unwrap();
+        assert!(node.in_ibd(), "node must be in IBD for this test");
+
+        let (tx, _rx) = mpsc::channel(16);
+        let addr: SocketAddr = "127.0.0.1:18645".parse().unwrap();
+        let mut peer = PeerLoop::new(&node, 1, addr, tx, Hash32([1u8; 32]), true);
+
+        // Simulate 200 pipelined IBD requests (> 16 * 8 = 128, < 64 * 8 = 512).
+        let ids: Vec<Hash32> = (0u32..200)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&i.to_le_bytes());
+                Hash32(h)
+            })
+            .collect();
+        for id in &ids {
+            peer.asked_blocks.push_back(*id);
+        }
+
+        // Put one stalled body in flight on another peer so `hedge_blocks` actually runs.
+        let now = Instant::now();
+        let stalled_at = now
+            .checked_sub(HEDGE_AFTER + Duration::from_secs(1))
+            .unwrap();
+        let hedge_id = Hash32([0xFFu8; 32]);
+        lock(&node.net)
+            .blocks_in_flight
+            .insert(hedge_id, (2, stalled_at, now + Duration::from_secs(30)));
+
+        peer.hedge_blocks(now);
+
+        assert!(
+            peer.take_credit(&ids[0]),
+            "earliest pipelined IBD block credit was evicted by hedge_blocks (would trigger Unrequested ban)"
         );
     }
 }
