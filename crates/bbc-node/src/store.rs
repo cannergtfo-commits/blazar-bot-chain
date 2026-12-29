@@ -27,10 +27,11 @@ use bbc_crypto::hash::tagged_hash;
 use bbc_types::block::MAX_BLOCK_BYTES;
 use bbc_types::encode::Canonical;
 use bbc_types::{Block, BlockHeader, Hash32};
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, Read, Write};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Storage errors (never carry file contents).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -126,6 +127,18 @@ pub trait ChainStore: Send + Sync {
     /// Rewrite live pack records and drop dead bytes after pruning. Default: no-op.
     fn compact_packs(&self) -> Result<(), StoreError> {
         Ok(())
+    }
+    /// During IBD, skip per-block fsync (crash recovery re-fetches missing bodies).
+    fn set_bulk(&self, on: bool) {
+        let _ = on;
+    }
+    /// Fsync deferred writes (tip, block files, header index). Default: no-op.
+    fn flush(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Number of headers in the on-disk index (0 if the store has none).
+    fn header_index_len(&self) -> u64 {
+        0
     }
 }
 
@@ -328,8 +341,50 @@ fn visit_log(r: &mut dyn Read, f: &mut dyn FnMut(BlockHeader) -> bool) -> (u64, 
     }
 }
 
+/// On-disk header index magic (`headers.idx`).
+const IDX_MAGIC: &[u8; 8] = b"BBCHIDX1";
+/// Header-index format version.
+const IDX_VERSION: u32 = 1;
+/// Index file header: magic + version.
+const IDX_HEAD: u64 = 12;
+/// One index record: `u64 height | 32-byte id | u64 log offset`.
+const IDX_REC: u64 = 48;
+/// Recently decoded headers kept in RAM (the rest stay on disk).
+const HEADER_LRU: usize = 256;
+/// Fsync deferred IBD writes every this many unsynced blocks.
+const BULK_FSYNC_EVERY: u32 = 64;
+
+/// Compact on-disk header index plus a small decode cache.
+struct HeaderIndex {
+    by_id: HashMap<Hash32, (u64, u64)>,
+    lru: HashMap<Hash32, BlockHeader>,
+    order: VecDeque<Hash32>,
+}
+
+impl HeaderIndex {
+    fn new() -> Self {
+        HeaderIndex {
+            by_id: HashMap::new(),
+            lru: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn remember(&mut self, h: BlockHeader) {
+        let id = h.id();
+        if self.lru.insert(id, h).is_none() {
+            self.order.push_back(id);
+        }
+        while self.order.len() > HEADER_LRU {
+            if let Some(old) = self.order.pop_front() {
+                self.lru.remove(&old);
+            }
+        }
+    }
+}
+
 /// Simple on-disk store (loose block files, packfiles for finalized bodies, a `tip`
-/// file, the header log and snapshot files).
+/// file, the header log, the header index and snapshot files).
 pub struct FileStore {
     dir: PathBuf,
     /// Serialises writers of the same file.
@@ -338,8 +393,12 @@ pub struct FileStore {
     headers: Mutex<()>,
     /// Pack index (finalized bodies and events).
     packs: Mutex<crate::pack::PackState>,
-    /// Headers loaded from `headers.log` so a pruned body can still yield its header.
-    header_cache: Mutex<HashMap<Hash32, BlockHeader>>,
+    /// Offset index of `headers.log` (not a full header cache).
+    header_index: Mutex<HeaderIndex>,
+    /// IBD: skip per-file fsync until [`Self::flush`].
+    bulk: AtomicBool,
+    /// Unsynced block writes while [`Self::bulk`] is set.
+    unsynced: AtomicU32,
 }
 
 /// Max snapshot file name length considered when listing.
@@ -350,7 +409,11 @@ fn io(e: std::io::Error) -> StoreError {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    atomic_write_with(path, &mut |w| w.write_all(bytes))
+    atomic_write_with(path, &mut |w| w.write_all(bytes), true)
+}
+
+fn atomic_write_unsynced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    atomic_write_with(path, &mut |w| w.write_all(bytes), false)
 }
 
 /// Write `path` atomically: stream into `<path>.tmp`, fsync, rename over `path`, fsync the
@@ -359,6 +422,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
 fn atomic_write_with(
     path: &Path,
     write: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>,
+    sync: bool,
 ) -> Result<(), StoreError> {
     let tmp = path.with_extension("tmp");
     {
@@ -370,10 +434,13 @@ fn atomic_write_with(
             return Err(io(e));
         }
         let f = w.into_inner().map_err(|e| io(e.into_error()))?;
-        f.sync_all().map_err(io)?;
+        if sync {
+            f.sync_all().map_err(io)?;
+        }
     }
     std::fs::rename(&tmp, path).map_err(io)?;
-    if let Some(parent) = path.parent()
+    if sync
+        && let Some(parent) = path.parent()
         && let Ok(d) = std::fs::File::open(parent)
     {
         let _ = d.sync_all();
@@ -409,27 +476,201 @@ impl FileStore {
             write: Mutex::new(()),
             headers: Mutex::new(()),
             packs: Mutex::new(packs),
-            header_cache: Mutex::new(HashMap::new()),
+            header_index: Mutex::new(HeaderIndex::new()),
+            bulk: AtomicBool::new(false),
+            unsynced: AtomicU32::new(0),
         };
-        fs.reload_header_cache();
+        fs.load_or_rebuild_index()?;
         Ok(fs)
     }
 
-    fn reload_header_cache(&self) {
-        let mut map = HashMap::new();
-        self.for_each_header(&mut |h| {
-            map.insert(h.id(), h);
-            true
-        });
-        *lock(&self.header_cache) = map;
+    fn idx_path(&self) -> PathBuf {
+        self.dir.join("headers.idx")
     }
 
-    fn cached_header(&self, id: &Hash32) -> Option<BlockHeader> {
-        if let Some(h) = lock(&self.header_cache).get(id).cloned() {
-            return Some(h);
+    fn load_or_rebuild_index(&self) -> Result<(), StoreError> {
+        if self.try_load_index() {
+            return Ok(());
         }
-        self.reload_header_cache();
-        lock(&self.header_cache).get(id).cloned()
+        self.rebuild_index()
+    }
+
+    fn try_load_index(&self) -> bool {
+        let Ok(bytes) = std::fs::read(self.idx_path()) else {
+            return false;
+        };
+        if bytes.len() < usize::try_from(IDX_HEAD).unwrap_or(12) {
+            return false;
+        }
+        if bytes.get(..8) != Some(IDX_MAGIC.as_slice()) {
+            return false;
+        }
+        let ver = bytes
+            .get(8..12)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes);
+        if ver != Some(IDX_VERSION) {
+            return false;
+        }
+        let body = bytes.get(12..).unwrap_or(&[]);
+        let rec = usize::try_from(IDX_REC).unwrap_or(48);
+        if rec == 0 || !body.len().is_multiple_of(rec) {
+            return false;
+        }
+        let log_len = std::fs::metadata(self.header_log())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut idx = HeaderIndex::new();
+        let mut off = 0usize;
+        while off.saturating_add(48) <= body.len() {
+            let rec = body.get(off..off.saturating_add(48)).unwrap_or(&[]);
+            let height = rec
+                .get(..8)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+            let id = rec
+                .get(8..40)
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .map(Hash32)
+                .unwrap_or(Hash32::ZERO);
+            let log_off = rec
+                .get(40..48)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(u64::from_le_bytes)
+                .unwrap_or(u64::MAX);
+            if log_off >= log_len {
+                return false;
+            }
+            idx.by_id.insert(id, (height, log_off));
+            off = off.saturating_add(48);
+        }
+        let loaded = u64::try_from(idx.by_id.len()).unwrap_or(0);
+        *lock(&self.header_index) = idx;
+        // A crash between the log append and the index append leaves the index short.
+        let mut n = 0u64;
+        if let Ok(file) = std::fs::File::open(self.header_log()) {
+            let mut r = std::io::BufReader::new(file);
+            loop {
+                match read_header_record(&mut r) {
+                    Ok(None) => break,
+                    Ok(Some(_)) => n = n.saturating_add(1),
+                    Err(()) => break,
+                }
+            }
+        }
+        loaded == n
+    }
+
+    fn rebuild_index(&self) -> Result<(), StoreError> {
+        let _g = lock(&self.headers);
+        let mut idx = HeaderIndex::new();
+        let mut recs: Vec<u8> = Vec::new();
+        recs.extend_from_slice(IDX_MAGIC);
+        recs.extend_from_slice(&IDX_VERSION.to_le_bytes());
+        if let Ok(file) = std::fs::File::open(self.header_log()) {
+            let mut r = std::io::BufReader::with_capacity(1 << 20, file);
+            let mut offset = 0u64;
+            loop {
+                match read_header_record(&mut r) {
+                    Ok(None) => break,
+                    Ok(Some((h, len))) => {
+                        let id = h.id();
+                        idx.by_id.insert(id, (h.height, offset));
+                        recs.extend_from_slice(&h.height.to_le_bytes());
+                        recs.extend_from_slice(id.as_bytes());
+                        recs.extend_from_slice(&offset.to_le_bytes());
+                        offset = offset.saturating_add(len);
+                    }
+                    Err(()) => break,
+                }
+            }
+        }
+        atomic_write(&self.idx_path(), &recs)?;
+        *lock(&self.header_index) = idx;
+        Ok(())
+    }
+
+    fn header_from_index(&self, id: &Hash32) -> Option<BlockHeader> {
+        {
+            let idx = lock(&self.header_index);
+            if let Some(h) = idx.lru.get(id).cloned() {
+                return Some(h);
+            }
+        }
+        let offset = lock(&self.header_index).by_id.get(id).map(|(_, o)| *o)?;
+        let _g = lock(&self.headers);
+        let mut f = std::fs::File::open(self.header_log()).ok()?;
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let (h, _) = read_header_record(&mut f).ok()??;
+        if h.id() != *id {
+            return None;
+        }
+        lock(&self.header_index).remember(h.clone());
+        Some(h)
+    }
+
+    fn append_index(&self, headers: &[BlockHeader], start_off: u64) -> Result<(), StoreError> {
+        let path = self.idx_path();
+        if !path.exists() {
+            let mut head = Vec::from(IDX_MAGIC.as_slice());
+            head.extend_from_slice(&IDX_VERSION.to_le_bytes());
+            atomic_write(&path, &head)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(io)?;
+        let mut off = start_off;
+        let mut idx = lock(&self.header_index);
+        for h in headers {
+            let rec = header_record(h);
+            let id = h.id();
+            idx.by_id.insert(id, (h.height, off));
+            idx.remember(h.clone());
+            f.write_all(&h.height.to_le_bytes()).map_err(io)?;
+            f.write_all(id.as_bytes()).map_err(io)?;
+            f.write_all(&off.to_le_bytes()).map_err(io)?;
+            off = off.saturating_add(u64::try_from(rec.len()).unwrap_or(0));
+        }
+        Ok(())
+    }
+
+    fn maybe_bulk_flush(&self) -> Result<(), StoreError> {
+        if !self.bulk.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let n = self
+            .unsynced
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n >= BULK_FSYNC_EVERY {
+            self.flush_inner()?;
+        }
+        Ok(())
+    }
+
+    fn flush_inner(&self) -> Result<(), StoreError> {
+        self.unsynced.store(0, Ordering::Relaxed);
+        if let Ok(d) = std::fs::File::open(self.dir.join("blocks")) {
+            let _ = d.sync_all();
+        }
+        if let Ok(f) = std::fs::File::open(self.dir.join("tip")) {
+            let _ = f.sync_all();
+        }
+        if let Ok(f) = std::fs::File::open(self.header_log()) {
+            let _ = f.sync_all();
+        }
+        if let Ok(f) = std::fs::File::open(self.idx_path()) {
+            let _ = f.sync_all();
+        }
+        if let Some(parent) = self.dir.join("blocks").parent()
+            && let Ok(d) = std::fs::File::open(parent)
+        {
+            let _ = d.sync_all();
+        }
+        Ok(())
     }
 
     fn packed_bytes(&self, id: &Hash32, kind: u8) -> Option<Vec<u8>> {
@@ -496,7 +737,13 @@ impl ChainStore for FileStore {
         if self.get_block(&id).is_some() {
             return Ok(());
         }
-        atomic_write(&path, &block.to_canonical_bytes())
+        if self.bulk.load(Ordering::Relaxed) {
+            atomic_write_unsynced(&path, &block.to_canonical_bytes())?;
+            self.maybe_bulk_flush()?;
+            Ok(())
+        } else {
+            atomic_write(&path, &block.to_canonical_bytes())
+        }
     }
 
     fn get_block(&self, id: &Hash32) -> Option<Block> {
@@ -527,7 +774,11 @@ impl ChainStore for FileStore {
 
     fn put_tip(&self, id: &Hash32) -> Result<(), StoreError> {
         let _g = lock(&self.write);
-        atomic_write(&self.dir.join("tip"), id.as_bytes())
+        if self.bulk.load(Ordering::Relaxed) {
+            atomic_write_unsynced(&self.dir.join("tip"), id.as_bytes())
+        } else {
+            atomic_write(&self.dir.join("tip"), id.as_bytes())
+        }
     }
 
     fn tip(&self) -> Option<Hash32> {
@@ -552,8 +803,8 @@ impl ChainStore for FileStore {
         {
             return Some(h);
         }
-        // Pruned body: the header log (and its in-memory cache) still has the header.
-        self.cached_header(id).filter(|h| h.id() == *id)
+        // Pruned body: the on-disk header index still yields the header.
+        self.header_from_index(id).filter(|h| h.id() == *id)
     }
 
     fn append_headers(&self, headers: &[BlockHeader]) -> Result<(), StoreError> {
@@ -562,6 +813,9 @@ impl ChainStore for FileStore {
             buf.extend_from_slice(&header_record(h));
         }
         let _g = lock(&self.headers);
+        let start_off = std::fs::metadata(self.header_log())
+            .map(|m| m.len())
+            .unwrap_or(0);
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -570,11 +824,8 @@ impl ChainStore for FileStore {
         // No fsync: the log is a cache. A lost or torn tail is cut off at the next start
         // and the missing headers are read back from the block files.
         f.write_all(&buf).map_err(io)?;
-        let mut cache = lock(&self.header_cache);
-        for h in headers {
-            cache.insert(h.id(), h.clone());
-        }
-        Ok(())
+        drop(f);
+        self.append_index(headers, start_off)
     }
 
     fn for_each_header(&self, f: &mut dyn FnMut(BlockHeader) -> bool) -> u64 {
@@ -590,6 +841,8 @@ impl ChainStore for FileStore {
                 .open(self.header_log())
         {
             let _ = file.set_len(good);
+            drop(_g);
+            let _ = self.rebuild_index();
         }
         n
     }
@@ -600,18 +853,33 @@ impl ChainStore for FileStore {
     ) -> Result<(), StoreError> {
         let _g = lock(&self.headers);
         let mut collected = Vec::new();
-        atomic_write_with(&self.header_log(), &mut |w| {
-            for h in &mut *headers {
-                w.write_all(&header_record(&h))?;
-                collected.push(h);
-            }
-            Ok(())
-        })?;
-        let mut cache = lock(&self.header_cache);
-        cache.clear();
-        for h in collected {
-            cache.insert(h.id(), h);
+        atomic_write_with(
+            &self.header_log(),
+            &mut |w| {
+                for h in &mut *headers {
+                    w.write_all(&header_record(&h))?;
+                    collected.push(h);
+                }
+                Ok(())
+            },
+            true,
+        )?;
+        let mut recs: Vec<u8> = Vec::new();
+        recs.extend_from_slice(IDX_MAGIC);
+        recs.extend_from_slice(&IDX_VERSION.to_le_bytes());
+        let mut idx = HeaderIndex::new();
+        let mut offset = 0u64;
+        for h in &collected {
+            let rec = header_record(h);
+            let id = h.id();
+            idx.by_id.insert(id, (h.height, offset));
+            recs.extend_from_slice(&h.height.to_le_bytes());
+            recs.extend_from_slice(id.as_bytes());
+            recs.extend_from_slice(&offset.to_le_bytes());
+            offset = offset.saturating_add(u64::try_from(rec.len()).unwrap_or(0));
         }
+        atomic_write(&self.idx_path(), &recs)?;
+        *lock(&self.header_index) = idx;
         Ok(())
     }
 
@@ -622,7 +890,7 @@ impl ChainStore for FileStore {
         write: SnapshotWriter<'_>,
     ) -> Result<(), StoreError> {
         let _g = lock(&self.write);
-        atomic_write_with(&self.snapshot_path(height, id), write)
+        atomic_write_with(&self.snapshot_path(height, id), write, true)
     }
 
     fn snapshots(&self) -> Vec<(u64, Hash32)> {
@@ -813,6 +1081,21 @@ impl ChainStore for FileStore {
         let mut st = lock(&self.packs);
         crate::pack::compact(&self.dir, &mut st)
     }
+
+    fn set_bulk(&self, on: bool) {
+        if !on {
+            let _ = self.flush_inner();
+        }
+        self.bulk.store(on, Ordering::Relaxed);
+    }
+
+    fn flush(&self) -> Result<(), StoreError> {
+        self.flush_inner()
+    }
+
+    fn header_index_len(&self) -> u64 {
+        u64::try_from(lock(&self.header_index).by_id.len()).unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -987,6 +1270,45 @@ mod tests {
         }
         // Second call is an instant no-op.
         assert_eq!(fs.pack_blocks(&ids).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_index_lookup_restart_and_rebuild() {
+        let dir = std::env::temp_dir().join(format!("bbc-store-hidx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fs = FileStore::open(&dir).unwrap();
+        let a = block(7);
+        let b = block(8);
+        fs.append_headers(&[a.header.clone(), b.header.clone()])
+            .unwrap();
+        assert_eq!(fs.header_index_len(), 2);
+        assert_eq!(fs.get_header(&a.id()).map(|h| h.height), Some(7));
+        assert_eq!(fs.get_header(&b.id()).map(|h| h.id()), Some(b.id()));
+        drop(fs);
+        // Restart uses the on-disk index.
+        let fs = FileStore::open(&dir).unwrap();
+        assert_eq!(fs.header_index_len(), 2);
+        assert_eq!(fs.get_header(&b.id()).map(|h| h.height), Some(8));
+        drop(fs);
+        // Missing / corrupt index is rebuilt from headers.log (beta.3.1 datadir).
+        std::fs::remove_file(dir.join("headers.idx")).unwrap();
+        let fs = FileStore::open(&dir).unwrap();
+        assert_eq!(fs.header_index_len(), 2);
+        assert_eq!(fs.get_header(&a.id()).map(|h| h.id()), Some(a.id()));
+        std::fs::write(dir.join("headers.idx"), b"torn").unwrap();
+        drop(fs);
+        let fs = FileStore::open(&dir).unwrap();
+        assert_eq!(fs.header_index_len(), 2);
+        // Bulk writes stay readable after flush.
+        fs.set_bulk(true);
+        let c = block(9);
+        fs.put_block(&c).unwrap();
+        fs.put_tip(&c.id()).unwrap();
+        fs.flush().unwrap();
+        fs.set_bulk(false);
+        assert_eq!(fs.get_block(&c.id()), Some(c.clone()));
+        assert_eq!(fs.tip(), Some(c.id()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1142,8 +1142,19 @@ impl ChainManager {
             self.persist_snapshot(h, id);
         }
         if !self.recovering {
+            // Catch-up / IBD: defer per-block fsync; flush when the gap closes.
+            let catching = self.header_tip_height() > self.tip_height().saturating_add(2);
+            self.store.set_bulk(catching);
+            if !catching {
+                let _ = self.store.flush();
+            }
             self.maintain_storage();
         }
+    }
+
+    /// Persist a snapshot of the current tip (export / operator fast-sync).
+    pub fn persist_tip_snapshot(&mut self) {
+        self.persist_snapshot(self.tip_height(), self.tip_id());
     }
 
     /// Write the persistent snapshot of the current state (after block `id` at `height`)
@@ -2746,6 +2757,7 @@ impl ChainManager {
         rep.height = self.tip_height();
         self.storage_swept = false;
         self.maintain_storage();
+        let _ = self.store.flush();
         rep
     }
 }

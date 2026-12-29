@@ -85,6 +85,20 @@ pub struct Limits {
     pub state_snapshot_interval: u64,
     /// Persistent snapshots kept on the active chain (older ones are deleted). Default 2.
     pub state_snapshots_kept: usize,
+    /// Block bodies in flight per peer while catching up / IBD. Default 64 (live sync
+    /// stays at [`Self::blocks_in_flight_per_peer`]). Wire cap is still 16 ids per
+    /// `GetBlocks`; the larger window pipelines several requests.
+    pub ibd_blocks_in_flight_per_peer: usize,
+    /// Node-wide cap on outstanding body requests during IBD (bounds RAM on 1–3 GB
+    /// seeds: at most this many 2 MiB blocks). Default 96.
+    pub ibd_inflight_global: usize,
+    /// Outbound bytes/s per peer for gossip (Inv, Addr, unsolicited frames). Requested
+    /// blocks and header replies are exempt so IBD and block relay are never throttled.
+    /// Default 1 MiB/s.
+    pub peer_serve_bytes_per_sec: f64,
+    /// Seconds between backup `GetHeaders` to a peer that is not ahead of us. Default 60
+    /// (was a hard-coded 10 s poll). Catch-up still asks every 10 s.
+    pub getheaders_idle_secs: u64,
 }
 
 impl Default for Limits {
@@ -119,6 +133,10 @@ impl Default for Limits {
             tx_request_secs: 30,
             state_snapshot_interval: 500,
             state_snapshots_kept: 2,
+            ibd_blocks_in_flight_per_peer: 64,
+            ibd_inflight_global: 96,
+            peer_serve_bytes_per_sec: 1024.0 * 1024.0,
+            getheaders_idle_secs: 60,
         }
     }
 }
@@ -776,6 +794,25 @@ impl NodeConfig {
         range(l.peer_msgs_per_sec, 1.0, 1e6, "limits.peer_msgs_per_sec")?;
         range(l.peer_bytes_per_sec, 1e4, 1e10, "limits.peer_bytes_per_sec")?;
         range(l.peer_txs_per_sec, 0.1, 1e5, "limits.peer_txs_per_sec")?;
+        range(
+            l.ibd_blocks_in_flight_per_peer,
+            16,
+            128,
+            "limits.ibd_blocks_in_flight_per_peer",
+        )?;
+        range(l.ibd_inflight_global, 16, 256, "limits.ibd_inflight_global")?;
+        range(
+            l.peer_serve_bytes_per_sec,
+            1e4,
+            1e10,
+            "limits.peer_serve_bytes_per_sec",
+        )?;
+        range(
+            l.getheaders_idle_secs,
+            10,
+            600,
+            "limits.getheaders_idle_secs",
+        )?;
         range(
             l.offwindow_builds_per_peer_per_hour,
             0.0,
