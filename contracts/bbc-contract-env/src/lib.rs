@@ -31,6 +31,7 @@ mod ffi {
         pub safe fn value(ptr: i32);
         pub safe fn block_height() -> i64;
         pub safe fn block_timestamp() -> i64;
+        pub safe fn gas_left() -> i64;
         pub safe fn storage_read(kp: i32, kl: i32, op: i32, oc: i32) -> i32;
         pub safe fn storage_write(kp: i32, kl: i32, vp: i32, vl: i32);
         pub safe fn storage_remove(kp: i32, kl: i32);
@@ -111,6 +112,9 @@ impl Host for WasmHost {
     }
     fn block_timestamp(&self) -> u64 {
         u64::try_from(ffi::block_timestamp()).unwrap_or(0)
+    }
+    fn gas_left(&self) -> u64 {
+        u64::try_from(ffi::gas_left()).unwrap_or(0)
     }
     fn storage_read(&self, key: &[u8], out: &mut [u8]) -> Result<Option<usize>> {
         let n = ffi::storage_read(p(key), l(key), pm(out), l(out));

@@ -53,6 +53,8 @@ pub struct Chain {
     native_ret: Vec<u8>,
     /// Other contracts this host can `call`.
     pub callees: BTreeMap<Addr, fn(&mut Chain) -> Result<()>>,
+    /// Remaining gas reported by `gas_left` (defaults to `u64::MAX`).
+    pub gas: Option<u64>,
 }
 
 impl Chain {
@@ -159,6 +161,9 @@ impl Host for Chain {
     }
     fn block_timestamp(&self) -> u64 {
         self.m.timestamp
+    }
+    fn gas_left(&self) -> u64 {
+        self.gas.unwrap_or(u64::MAX)
     }
     fn storage_read(&self, key: &[u8], out: &mut [u8]) -> Result<Option<usize>> {
         self.m.storage_read(key, out)
