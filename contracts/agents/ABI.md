@@ -136,4 +136,5 @@ Contract: `bbc-agent-job-board`. Code hash: see `fixtures/HASHES.txt`.
   While Disputed and at least `MAX_DISPUTE_BLOCKS` (20,160) blocks after the dispute,
   pays the worker in full, exactly as `auto_release` does, and emits `JobReleased`
   (R2-JB-1: the poster chooses the arbiter, so a silent arbiter must not return a
-  delivered bounty to the poster). `JobCancelled` reason 4 is no longer emitted.
+  delivered bounty to the poster). Unlike `auto_release`, reputation records the
+  dispute timeout as disputed = 1 (R3-JB-1). `JobCancelled` reason 4 is no longer emitted.

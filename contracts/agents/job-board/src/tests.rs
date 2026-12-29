@@ -513,3 +513,55 @@ fn jb_4_split_does_not_overflow_large_amounts() {
     assert_eq!(w + p, huge);
     assert_eq!(w, huge / 2);
 }
+
+fn capture_rep(h: &mut Chain) -> bbc_contract_sdk::Result<()> {
+    let input = h.m.input.clone();
+    h.m.storage
+        .insert(b"test-captured-reputation".to_vec(), input);
+    Ok(())
+}
+
+#[test]
+fn r3_jb_1_dispute_timeout_records_disputed_reputation() {
+    // (path, expected disputed flag): 0 approve, 1 auto_release, 2 resolve, 3 dispute timeout.
+    for (mode, expected) in [(0u8, 0u8), (1, 0), (2, 1), (3, 1)] {
+        let rep_addr: Addr = [0xD1; 32];
+        let mut c = Chain::new(C);
+        c.fund(POSTER, 1_000_000);
+        c.callees.insert(rep_addr, capture_rep);
+        c.run(POSTER, 0, &rep_addr, init).unwrap();
+        let mut p = Post::bbc(500);
+        p.arbiter = ARB;
+        let id = do_post(&mut c, &p);
+        c.run(WORKER, 0, &id, accept).unwrap();
+        let mut s = id.to_vec();
+        s.extend(DELIV);
+        c.run(WORKER, 0, &s, submit).unwrap();
+        match mode {
+            0 => {
+                c.run(POSTER, 0, &id, approve).unwrap();
+            }
+            1 => {
+                c.m.height += p.review;
+                c.run(EVE, 0, &id, auto_release).unwrap();
+            }
+            2 => {
+                c.run(POSTER, 0, &id, dispute).unwrap();
+                let mut res = id.to_vec();
+                res.extend(10_000u16.to_le_bytes());
+                c.run(ARB, 0, &res, resolve).unwrap();
+            }
+            _ => {
+                c.run(POSTER, 0, &id, dispute).unwrap();
+                c.m.height += MAX_DISPUTE_BLOCKS;
+                c.run(EVE, 0, &id, expire).unwrap();
+            }
+        }
+        let rec = &c.m.storage[b"test-captured-reputation".as_slice()];
+        assert_eq!(rec.len(), 129);
+        assert_eq!(&rec[..32], &id[..]);
+        assert_eq!(rec[128], expected, "mode {mode}");
+        assert_eq!(c.bal(&WORKER), 500);
+        assert_eq!(c.bal(&C), 0);
+    }
+}

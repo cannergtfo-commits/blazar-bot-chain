@@ -175,7 +175,7 @@ fn fixtures_validate_and_pin_code_hashes() {
         println!("{name} bytes={} code_hash={hash}", code.len());
         assert!(code.len() <= 192 * 1024, "{name} exceeds MAX_CODE_BYTES");
         let pinned = match *name {
-            "job_board" => "2cea439fdad57031c4733f456cbcb85b5e523be4f778bbe2cdc6bd84dc4219f9",
+            "job_board" => "513b03bb70a88284a832c967187b15b16d222ede31ec94c49afbc74e75364059",
             "reputation" => "fe1c8693dbeba9ad1ad941486b319b5ef51320f077ae2dcd55d631a33d84973b",
             "pay_request" => "791a2db40277ca6a2177b0371caa2cee1fde5c10c1751564d5f467641c159867",
             "keeper" => "5a8c969c7271e54dd394cf4db500fbd7c7d20aaac9831a1c30d87a5e961ce820",

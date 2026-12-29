@@ -374,6 +374,8 @@ pub fn submit(h: &mut impl Host) -> Result<()> {
 }
 
 fn pay_worker(h: &mut impl Host, id: &[u8; 32], j: &Job) -> Result<()> {
+    // R3-JB-1: a disputed job that times out is still a disputed job for reputation.
+    let disputed = u8::from(j.status == ST_DISPUTED);
     h.storage_remove(&job_key(id)?);
     c::emit_parts::<96>(
         h,
@@ -385,7 +387,7 @@ fn pay_worker(h: &mut impl Host, id: &[u8; 32], j: &Job) -> Result<()> {
             &j.token_amount.to_le_bytes(),
         ],
     )?;
-    notify_complete(h, id, j, 0)?;
+    notify_complete(h, id, j, disputed)?;
     c::pay_out(h, &j.worker, j.bbc, &j.token, j.token_amount)
 }
 

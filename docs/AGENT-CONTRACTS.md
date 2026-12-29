@@ -84,7 +84,7 @@ Rebuilt with `scripts/build-agent-contracts.sh`. See `contracts/agents/fixtures/
 
 | Contract | Size (bytes) | Code hash (`H("BBC/v1/contract-code", wasm)`) |
 |---|---:|---|
-| `job_board` | 32986 | `2cea439fdad57031c4733f456cbcb85b5e523be4f778bbe2cdc6bd84dc4219f9` |
+| `job_board` | 32997 | `513b03bb70a88284a832c967187b15b16d222ede31ec94c49afbc74e75364059` |
 | `reputation` | 17934 | `fe1c8693dbeba9ad1ad941486b319b5ef51320f077ae2dcd55d631a33d84973b` |
 | `pay_request` | 29598 | `791a2db40277ca6a2177b0371caa2cee1fde5c10c1751564d5f467641c159867` |
 | `keeper` | 28024 | `5a8c969c7271e54dd394cf4db500fbd7c7d20aaac9831a1c30d87a5e961ce820` |
