@@ -587,7 +587,22 @@ pub fn authorize(
     inner: &Action,
     spend: u128,
 ) -> Result<Session, SessionError> {
-    if tx.witness.public_key.is_some() || tx.witness.scheme != s.scheme {
+    authorize_mode(s, tx, chain_id, genesis, height, inner, spend, false)
+}
+
+/// [`authorize`], optionally skipping the session signature (unsigned planning only).
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_mode(
+    s: &Session,
+    tx: &SignedTx,
+    chain_id: u32,
+    genesis: &bbc_types::Hash32,
+    height: u64,
+    inner: &Action,
+    spend: u128,
+    skip_sig: bool,
+) -> Result<Session, SessionError> {
+    if !skip_sig && (tx.witness.public_key.is_some() || tx.witness.scheme != s.scheme) {
         return Err(SessionError::BadWitness);
     }
     if tx.body.chain_id != chain_id {
@@ -603,16 +618,18 @@ pub fn authorize(
     if !in_scope(s, &account, inner) {
         return Err(SessionError::OutOfScope);
     }
-    let scheme = SigScheme::from_id(s.scheme).map_err(|_| SessionError::BadKey)?;
-    let msg = tx.body.signing_message_for(genesis, s.scheme);
-    verify_signature(
-        scheme,
-        &s.pk,
-        msg.as_bytes(),
-        contexts::SESSION_TX,
-        &tx.witness.signature,
-    )
-    .map_err(|_| SessionError::BadSignature)?;
+    if !skip_sig {
+        let scheme = SigScheme::from_id(s.scheme).map_err(|_| SessionError::BadKey)?;
+        let msg = tx.body.signing_message_for(genesis, s.scheme);
+        verify_signature(
+            scheme,
+            &s.pk,
+            msg.as_bytes(),
+            contexts::SESSION_TX,
+            &tx.witness.signature,
+        )
+        .map_err(|_| SessionError::BadSignature)?;
+    }
     let mut n = s.clone();
     let idx = height
         .checked_div(s.period_blocks)

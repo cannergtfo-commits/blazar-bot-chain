@@ -535,6 +535,14 @@ mod tests {
             SignedTx::decode_untrusted(&bytes),
             Err(DecodeError::BadTag(9))
         );
+        // Agent-fork tags stay unknown: this release does not change tx encoding.
+        for tag in [5u8, 6, 7] {
+            bytes[92] = tag;
+            assert_eq!(
+                SignedTx::decode_untrusted(&bytes),
+                Err(DecodeError::BadTag(tag))
+            );
+        }
         assert_eq!(
             SignedTx::decode_untrusted(&vec![0u8; MAX_TX_BYTES + 1]),
             Err(DecodeError::TooLong)

@@ -40,6 +40,15 @@ fn print_genesis(mut cfg: NodeConfig) {
     println!("{out}");
 }
 
+fn load_cfg(config: Option<String>, network: Option<String>) -> NodeConfig {
+    let body = match config {
+        Some(p) => std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| fail(&format!("cannot read config {p}: {e}"))),
+        None => String::new(),
+    };
+    NodeConfig::from_toml_for(&body, network.as_deref()).unwrap_or_else(|e| fail(&e.to_string()))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (config, network, only_genesis, archive, prune, keep_blocks) =
@@ -53,6 +62,71 @@ fn main() {
                     "bbc-node {} {}",
                     env!("CARGO_PKG_VERSION"),
                     bbc_types::params::build_info()
+                );
+                return;
+            }
+            Ok(Command::ExportSnapshot {
+                config,
+                network,
+                dir,
+            }) => {
+                let cfg = load_cfg(config, network);
+                if cfg.data_dir.is_none() {
+                    fail("--export-snapshot needs data_dir");
+                }
+                let node = Node::new(cfg).unwrap_or_else(|e| fail(&e.to_string()));
+                let pin = bbc_node::fastsync::export_bundle(&node, std::path::Path::new(&dir))
+                    .unwrap_or_else(|e| fail(&e));
+                println!(
+                    "{{\"height\":{},\"tip\":\"{}\",\"sha256\":\"{}\"}}",
+                    pin.height,
+                    pin.tip.to_hex(),
+                    bbc_node::sha256::hex_digest(&pin.sha256)
+                );
+                return;
+            }
+            Ok(Command::ImportSnapshot {
+                config,
+                network,
+                dir,
+                height,
+                tip,
+                sha256,
+            }) => {
+                let cfg = load_cfg(config, network);
+                let dest = cfg
+                    .data_dir
+                    .clone()
+                    .unwrap_or_else(|| fail("--import-snapshot needs data_dir"));
+                bbc_node::fastsync::cleanup_import_staging(&dest);
+                let pin = bbc_node::fastsync::SnapshotPin::parse(height, &tip, &sha256)
+                    .unwrap_or_else(|e| fail(&e));
+                let mut probe = cfg.clone();
+                probe.data_dir = None;
+                let genesis_node = Node::new(probe).unwrap_or_else(|e| fail(&e.to_string()));
+                let (genesis, chain_id) = genesis_node
+                    .chain
+                    .lock()
+                    .map(|c| (c.genesis_id(), c.params().chain_id))
+                    .unwrap_or_else(|_| fail("chain lock poisoned"));
+                bbc_node::fastsync::import_bundle(
+                    std::path::Path::new(&dir),
+                    &dest,
+                    &pin,
+                    &cfg.network,
+                    &genesis,
+                    chain_id,
+                )
+                .unwrap_or_else(|e| fail(&e));
+                // Recover once so a bad bundle fails here, not on the next start.
+                let node = Node::new(cfg).unwrap_or_else(|e| fail(&e.to_string()));
+                let (h, id) = node.tip();
+                if h != pin.height || id != pin.tip {
+                    fail("imported chain tip does not match the pin after recovery");
+                }
+                println!(
+                    "{{\"imported\":true,\"height\":{h},\"tip\":\"{}\"}}",
+                    id.to_hex()
                 );
                 return;
             }

@@ -160,6 +160,8 @@ pub struct PeerInfo {
     pub best_height: u64,
     /// Dialable listen address when Hello advertised a port (inbound source ports are ephemeral).
     pub listen: Option<SocketAddr>,
+    /// Tx wtxids this peer already announced or delivered (bounded gossip dedup).
+    pub known_txs: HashSet<Hash32>,
 }
 
 /// Shared network state.
@@ -243,8 +245,16 @@ pub struct NetState {
     isolated_since: Option<Instant>,
     /// Inbound peers evicted for a newcomer (metrics/tests).
     pub evictions: u64,
+    /// Peak outstanding body requests (metrics/tests).
+    pub max_blocks_in_flight: usize,
+    /// Tx invs skipped because the peer already knew the wtxid (metrics/tests).
+    pub gossip_deduped: u64,
+    /// Outbound gossip frames delayed by [`Limits::peer_serve_bytes_per_sec`].
+    pub serve_throttled: u64,
     /// Jitter source (xorshift; not security relevant).
     jitter: u64,
+    /// Per-peer outbound gossip byte buckets (`peer_serve_bytes_per_sec`).
+    serve: HashMap<u64, TokenBucket>,
 }
 
 /// Redial state of one manual peer.
@@ -305,7 +315,11 @@ impl NetState {
             isolated_since: None,
             evict_log: VecDeque::new(),
             evictions: 0,
+            max_blocks_in_flight: 0,
+            gossip_deduped: 0,
+            serve_throttled: 0,
             jitter: seed | 1,
+            serve: HashMap::new(),
         }
     }
 
@@ -821,6 +835,11 @@ fn send(tx: &mpsc::Sender<Message>, m: Message) -> bool {
     tx.try_send(m).is_ok()
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn gossip_bytes(n: u64) -> f64 {
+    n as f64
+}
+
 /// Start the endpoint, the accept loop and the dial loop. Returns the bound address.
 pub fn start(node: Arc<Node>) -> Result<(SocketAddr, quinn::Endpoint), String> {
     let ep = transport::endpoint(node.cfg.p2p_bind, IDLE).map_err(|e| e.to_string())?;
@@ -1327,7 +1346,16 @@ async fn run_connection(
                 best_height: remote.best_height,
                 listen: (remote.listen_port != 0)
                     .then(|| SocketAddr::new(addr.ip(), remote.listen_port)),
+                known_txs: HashSet::new(),
             },
+        );
+        n.serve.insert(
+            key,
+            TokenBucket::new(
+                node.cfg.limits.peer_serve_bytes_per_sec * 4.0,
+                node.cfg.limits.peer_serve_bytes_per_sec,
+                Instant::now(),
+            ),
         );
         if role == Role::Dialer {
             n.addrman.mark_good(&addr);
@@ -1417,6 +1445,7 @@ async fn run_connection(
         Vec::new()
     };
     n.peers.remove(&key);
+    n.serve.remove(&key);
     n.blocks_in_flight.retain(|_, (p, _, _)| *p != key);
     // PB4-02: forget the departed peer in the per-header sets.
     n.body_miss_peers.values_mut().for_each(|s| {
@@ -1495,13 +1524,79 @@ async fn relay_task(node: Arc<Node>, key: u64, tx: mpsc::Sender<Message>) {
                 }
             }
             Ok(Event::Tx { wtxid, from }) if from != Some(key) => {
-                send(
-                    &tx,
-                    Message::Inv {
-                        kind: InvKind::Tx,
-                        ids: vec![wtxid],
-                    },
-                );
+                let mut ids = vec![wtxid];
+                let mut pending_tip = None;
+                loop {
+                    match sub.try_recv() {
+                        Ok(Event::Tx {
+                            wtxid: more,
+                            from: f2,
+                        }) if f2 != Some(key) => {
+                            ids.push(more);
+                            if ids.len() >= 64 {
+                                break;
+                            }
+                        }
+                        Ok(Event::Tx { .. }) => {}
+                        Ok(Event::Tip(h, tip_from)) => {
+                            pending_tip = Some((h, tip_from));
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let ids: Vec<Hash32> = {
+                    let mut n = lock(&node.net);
+                    let cap = node.cfg.limits.peer_known_txs;
+                    let mut skipped = 0u64;
+                    let mut out = Vec::new();
+                    if let Some(p) = n.peers.get_mut(&key) {
+                        for id in ids {
+                            if p.known_txs.contains(&id) {
+                                skipped = skipped.saturating_add(1);
+                                continue;
+                            }
+                            if p.known_txs.len() < cap {
+                                p.known_txs.insert(id);
+                            }
+                            out.push(id);
+                        }
+                    }
+                    n.gossip_deduped = n.gossip_deduped.saturating_add(skipped);
+                    out
+                };
+                if !ids.is_empty() {
+                    let bytes = 16u64
+                        .saturating_add(u64::try_from(ids.len()).unwrap_or(0).saturating_mul(32));
+                    let allowed = {
+                        let mut n = lock(&node.net);
+                        let took = n
+                            .serve
+                            .get_mut(&key)
+                            .is_none_or(|b| b.try_take(gossip_bytes(bytes), Instant::now()));
+                        if !took {
+                            n.serve_throttled = n.serve_throttled.saturating_add(1);
+                        }
+                        took
+                    };
+                    if allowed {
+                        send(
+                            &tx,
+                            Message::Inv {
+                                kind: InvKind::Tx,
+                                ids,
+                            },
+                        );
+                    }
+                }
+                if let Some((h, tip_from)) = pending_tip
+                    && tip_from != Some(key)
+                    && !node.catching_up()
+                    && send(&tx, Message::Headers(vec![*h]))
+                {
+                    let mut n = lock(&node.net);
+                    n.tip_announcements = n.tip_announcements.saturating_add(1);
+                }
             }
             Ok(_) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -1673,6 +1768,11 @@ impl PeerLoop {
                 self.known_set.remove(&old);
             }
         }
+        if let Some(p) = lock(&self.node.net).peers.get_mut(&self.key)
+            && p.known_txs.len() < self.node.cfg.limits.peer_known_txs
+        {
+            p.known_txs.insert(w);
+        }
     }
 
     /// Start header sync: outside IBD ask every peer; in IBD only the sync-slot holder.
@@ -1797,9 +1897,25 @@ impl PeerLoop {
         }
     }
 
+    /// Live vs IBD in-flight window. IBD pipelines several `GetBlocks` of 16.
+    fn inflight_cap(&self) -> usize {
+        let l = &self.node.cfg.limits;
+        if self.node.catching_up() || self.node.in_ibd() {
+            l.ibd_blocks_in_flight_per_peer
+                .max(l.blocks_in_flight_per_peer)
+        } else {
+            l.blocks_in_flight_per_peer
+        }
+    }
+
     /// Request missing bodies from this peer (bounded in flight).
     fn request_blocks(&mut self) {
-        let cap = self.node.cfg.limits.blocks_in_flight_per_peer;
+        let cap = self.inflight_cap();
+        let global = if self.node.catching_up() || self.node.in_ibd() {
+            self.node.cfg.limits.ibd_inflight_global
+        } else {
+            usize::MAX
+        };
         let want = {
             let n = lock(&self.node.net);
             let mine = n
@@ -1807,17 +1923,27 @@ impl PeerLoop {
                 .values()
                 .filter(|(p, _, _)| *p == self.key)
                 .count();
-            cap.saturating_sub(mine).min(MAX_BLOCKS_PER_REQUEST)
+            let room_global = global.saturating_sub(n.blocks_in_flight.len());
+            cap.saturating_sub(mine)
+                .min(MAX_BLOCKS_PER_REQUEST)
+                .min(room_global)
         };
         if want == 0 {
             return;
         }
-        let ids = {
+        let skip: HashSet<Hash32> = {
             let n = lock(&self.node.net);
+            let mut s: HashSet<Hash32> = n.blocks_in_flight.keys().copied().collect();
+            for id in n.body_miss_peers.keys().chain(n.hedged.keys()) {
+                if skip_for_peer(&n, id, self.key) {
+                    s.insert(*id);
+                }
+            }
+            s
+        };
+        let ids = {
             let c = lock(&self.node.chain);
-            c.missing_bodies(want, &|id| {
-                n.blocks_in_flight.contains_key(id) || skip_for_peer(&n, id, self.key)
-            })
+            c.missing_bodies(want, &|id| skip.contains(id))
         };
         if ids.is_empty() {
             return;
@@ -1837,20 +1963,23 @@ impl PeerLoop {
                 let deadline = now.checked_add(limit).unwrap_or(now);
                 n.blocks_in_flight.insert(*id, (self.key, now, deadline));
             }
+            let inflight = n.blocks_in_flight.len();
+            if inflight > n.max_blocks_in_flight {
+                n.max_blocks_in_flight = inflight;
+            }
         }
         for id in &ids {
             self.asked_blocks.push_back(*id);
         }
-        let keep = self
-            .node
-            .cfg
-            .limits
-            .blocks_in_flight_per_peer
-            .saturating_mul(8);
+        let keep = self.inflight_cap().saturating_mul(8);
         while self.asked_blocks.len() > keep {
             self.asked_blocks.pop_front();
         }
         send(&self.tx, Message::GetBlocks(ids));
+        // Pipeline: fill the rest of the IBD window without waiting for the next tick.
+        if (self.node.catching_up() || self.node.in_ibd()) && want >= MAX_BLOCKS_PER_REQUEST {
+            self.request_blocks();
+        }
     }
 
     /// PB4-01: ask this peer too for bodies whose requested peer has made no delivery
@@ -1970,9 +2099,20 @@ impl PeerLoop {
             // IBD is over: free the slot (claim clears it when not in IBD).
             self.node.claim_sync_peer(self.key, &self.node_id);
         }
-        if self.headers_deferred
-            || now.duration_since(self.last_getheaders) > Duration::from_secs(10)
-        {
+        let idle = Duration::from_secs(self.node.cfg.limits.getheaders_idle_secs);
+        let (tip_h, catching) = self.node.sync_progress();
+        let peer_h = lock(&self.node.net)
+            .peers
+            .get(&self.key)
+            .map(|p| p.best_height)
+            .unwrap_or(0);
+        let behind = tip_h < peer_h || catching || self.node.in_ibd();
+        let wait = if behind {
+            Duration::from_secs(10)
+        } else {
+            idle
+        };
+        if self.headers_deferred || now.duration_since(self.last_getheaders) > wait {
             self.get_headers();
         }
     }
@@ -2286,6 +2426,9 @@ impl PeerLoop {
                     }
                 }
                 InvKind::Tx => {
+                    for id in &ids {
+                        self.remember_tx(*id);
+                    }
                     let now = Instant::now();
                     let offered = ids.len();
                     let mut want = Vec::new();
@@ -2583,6 +2726,7 @@ mod bar_list_tests {
                 close: Arc::new(Notify::new()),
                 best_height: 0,
                 listen: None,
+                known_txs: HashSet::new(),
             },
         );
     }

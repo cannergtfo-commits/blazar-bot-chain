@@ -497,7 +497,7 @@ impl Node {
             let t = std::time::Instant::now();
             let rep = c.recover(&node.gate, unix_now());
             let took = t.elapsed();
-            crate::logging::recovery(&rep, took);
+            crate::logging::recovery(&rep, took, node.cfg.data_dir.is_none());
             if let (false, Some(dir)) = (marked, &node.cfg.data_dir) {
                 // A pre-F6 dir that linked to our genesis (checked above), or this chain
                 // under older rules (replayed above): adopt it under the current rules.
@@ -853,6 +853,27 @@ impl Node {
             Some(id) => !lock(&self.net).body_misses.contains_key(&id),
             None => true,
         }
+    }
+
+    /// `(tip height, catching up)` without holding the chain and net locks together.
+    pub fn sync_progress(&self) -> (u64, bool) {
+        let (tip, header_tip, missing) = {
+            let c = lock(&self.chain);
+            (
+                c.tip_height(),
+                c.header_tip_height(),
+                c.missing_bodies(1, &|_| false).first().copied(),
+            )
+        };
+        let catching = if header_tip <= tip.saturating_add(CATCH_UP_SLACK) {
+            false
+        } else {
+            match missing {
+                Some(id) => !lock(&self.net).body_misses.contains_key(&id),
+                None => true,
+            }
+        };
+        (tip, catching)
     }
 
     /// PB2-01: forget a header nobody serves the body of (see

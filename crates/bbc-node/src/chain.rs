@@ -487,15 +487,28 @@ impl ChainManager {
         let swept = self.storage_swept;
         let from = if swept { pack_upto } else { 1 };
         if pack_upto >= 1 {
-            for h in from..=pack_upto {
-                if let Some(id) = self.active_at(h)
+            if swept {
+                if let Some(id) = self.active_at(pack_upto)
                     && let Err(e) = self.store.pack_block(&id)
                 {
                     tracing::warn!(
                         target: "bbc_node::store",
-                        height = h,
+                        height = pack_upto,
                         error = %e,
                         "could not pack finalized block"
+                    );
+                }
+            } else {
+                let ids: Vec<Hash32> = (from..=pack_upto)
+                    .filter_map(|h| self.active_at(h))
+                    .collect();
+                if let Err(e) = self.store.pack_blocks(&ids) {
+                    tracing::warn!(
+                        target: "bbc_node::store",
+                        from,
+                        to = pack_upto,
+                        error = %e,
+                        "could not pack finalized blocks"
                     );
                 }
             }
@@ -1129,8 +1142,19 @@ impl ChainManager {
             self.persist_snapshot(h, id);
         }
         if !self.recovering {
+            // Catch-up / IBD: defer per-block fsync; flush when the gap closes.
+            let catching = self.header_tip_height() > self.tip_height().saturating_add(2);
+            self.store.set_bulk(catching);
+            if !catching {
+                let _ = self.store.flush();
+            }
             self.maintain_storage();
         }
+    }
+
+    /// Persist a snapshot of the current tip (export / operator fast-sync).
+    pub fn persist_tip_snapshot(&mut self) {
+        self.persist_snapshot(self.tip_height(), self.tip_id());
     }
 
     /// Write the persistent snapshot of the current state (after block `id` at `height`)
@@ -2202,11 +2226,36 @@ impl ChainManager {
 
     /// Dry-run `tx` on the active state (never mutates).
     pub fn simulate(&mut self, tx: &SignedTx) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        self.simulate_mode(tx, false)
+    }
+
+    /// Dry-run an unsigned body (never mutates, never admitted).
+    pub fn simulate_unsigned(
+        &mut self,
+        body: &bbc_types::TxBody,
+    ) -> (BlockEnv, Result<Receipt, TxError>, u128) {
+        let tx = bbc_runtime::unsigned_signed_tx(body.clone());
+        self.simulate_mode(&tx, true)
+    }
+
+    fn simulate_mode(
+        &mut self,
+        tx: &SignedTx,
+        unsigned: bool,
+    ) -> (BlockEnv, Result<Receipt, TxError>, u128) {
         let env = self.sim_env();
-        let needed = bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0);
+        let needed = if unsigned {
+            bbc_runtime::storage_deposit_needed_unsigned(&mut self.state, &env, tx).unwrap_or(0)
+        } else {
+            bbc_runtime::storage_deposit_needed(&mut self.state, &env, tx).unwrap_or(0)
+        };
         let mut j = Journaled::new(&mut self.state);
         let mark = j.checkpoint();
-        let r = apply_tx(&mut j, &env, tx);
+        let r = if unsigned {
+            bbc_runtime::apply_tx_unsigned(&mut j, &env, tx)
+        } else {
+            apply_tx(&mut j, &env, tx)
+        };
         j.rollback(mark);
         (env, r, needed)
     }
@@ -2708,6 +2757,7 @@ impl ChainManager {
         rep.height = self.tip_height();
         self.storage_swept = false;
         self.maintain_storage();
+        let _ = self.store.flush();
         rep
     }
 }

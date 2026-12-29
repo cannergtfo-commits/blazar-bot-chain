@@ -17,7 +17,7 @@ the HTLC you pinned.**
 |---|---|
 | Fixture | `crates/bbc-vm/tests/fixtures/htlc.wasm`, 28,081 bytes, reproducible (`scripts/build-contracts.sh --check`, run by `scripts/ci.sh`) |
 | sha256 of the wasm | `b840395c27bafe4c93d39bb4343f28b8995e730b2ca6894eb1dad6bb06e450f6` |
-| BBC code hash | `6507177f382e1c469c1c6004f23e258621f63736d577801440c8dfd4ca6b1b7e` (`H("BBC/v1/code-hash", wasm)`; pinned by the test `htlc_fixture_code_hash_is_pinned`) |
+| BBC code hash | `6507177f382e1c469c1c6004f23e258621f63736d577801440c8dfd4ca6b1b7e` (`H("BBC/v1/contract-code", wasm)`; pinned by the test `htlc_fixture_code_hash_is_pinned`) |
 | Canonical address | **None is published yet**: nothing has been deployed to a shared network. Whoever deploys the canonical HTLC on a testnet publishes `bbc1…` + deployer + salt here and in the quote protocol; until then a bot is configured with the address its operator deployed itself. |
 
 How to pin, in order of preference:
