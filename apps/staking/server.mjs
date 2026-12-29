@@ -22,6 +22,7 @@ import {
 } from "./codec.mjs";
 
 const HOST = process.env.HOST || "127.0.0.1";
+const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
 const PORT = Number(process.env.PORT || 8790);
 const RPC_URL = process.env.BBC_RPC || "http://127.0.0.1:8645/rpc";
 const REWARDS = process.env.REWARDS || "";
@@ -95,11 +96,13 @@ async function fetchCampaignDetail(id) {
 }
 
 async function fetchStaker(addressOrHex) {
-  const [chain, posData, { config, campaigns }] = await Promise.all([
+  const [chain, posData, { config, campaigns }, balRes] = await Promise.all([
     rpc.chainInfo(),
     rpc.getAllStakePositions(),
     fetchCampaigns(),
+    rpc.getBalance(addressOrHex.trim()).catch(() => null),
   ]);
+  const balanceBbc = typeof balRes === "string" ? balRes : (balRes?.balance ?? "0");
   const needle = addressOrHex.trim().toLowerCase();
   const pos =
     posData.items.find(
@@ -151,6 +154,7 @@ async function fetchStaker(addressOrHex) {
     network: chain.network,
     contract: REWARDS,
     config,
+    balance_bbc: String(balanceBbc),
     position: pos,
     rewards,
   };
@@ -212,6 +216,9 @@ function sendJson(res, status, data) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "Access-Control-Allow-Origin": CORS_ORIGIN,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
   });
   res.end(body);
 }
@@ -220,6 +227,16 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
     const p = url.pathname;
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": CORS_ORIGIN,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+      });
+      res.end();
+      return;
+    }
 
     if (req.method === "GET" && (p === "/" || p === "/index.html")) {
       const html = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");

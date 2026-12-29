@@ -67,6 +67,10 @@ export class BbcRpc {
     return this.call("bbc_getTransaction", [txid]);
   }
 
+  getBalance(address) {
+    return this.call("bbc_getBalance", [address]);
+  }
+
   getAccount(address) {
     return this.call("bbc_getAccount", [address]);
   }
