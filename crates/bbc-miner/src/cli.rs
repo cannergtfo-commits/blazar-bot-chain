@@ -335,6 +335,7 @@ impl Engine {
                         host::target_hi64(&job.target.to_be_bytes::<32>()),
                     )
                     .map_err(gpu_err)?;
+                dev.take_overflow().warn_stderr();
                 stats.hashes.fetch_add(count, Ordering::Relaxed);
                 for nonce in hits {
                     // The GPU only proposes nonces; the CPU verifier decides.

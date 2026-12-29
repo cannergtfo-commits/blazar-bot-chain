@@ -30,7 +30,7 @@ pub struct KernelConfig {
 impl Default for KernelConfig {
     fn default() -> Self {
         Self {
-            max_results: 4,
+            max_results: MAX_RESULTS_LIMIT,
             opencl_group: 256,
         }
     }

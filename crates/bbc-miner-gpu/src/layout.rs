@@ -270,9 +270,68 @@ pub fn chunked_search(
     sizer: &mut LaunchSizer,
     start: u64,
     count: u64,
-    mut launch: impl FnMut(u64, u32) -> Result<SearchHits, GpuError>,
+    launch: impl FnMut(u64, u32) -> Result<SearchHits, GpuError>,
 ) -> Result<Vec<u64>, GpuError> {
+    chunked_search_counted(sizer, start, count, launch).map(|(hits, _)| hits)
+}
+
+/// Work that did not fit in one search's result limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOverflow {
+    /// Candidates found but dropped by a launch result limit or MAX_HITS.
+    pub dropped: u64,
+    /// Nonces not searched because the search reached MAX_HITS.
+    pub skipped_nonces: u64,
+}
+
+impl SearchOverflow {
+    /// Rate-limited warning for callers that log to standard error.
+    pub fn warn_stderr(&self) {
+        use std::sync::Mutex;
+        static LAST: Mutex<(Option<Instant>, SearchOverflow)> = Mutex::new((
+            None,
+            SearchOverflow {
+                dropped: 0,
+                skipped_nonces: 0,
+            },
+        ));
+        let mut g = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.1.add(*self);
+        if !g.1.is_empty() && g.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+            eprintln!(
+                "warning: GPU result overflow: dropped {} candidate(s), skipped {} nonce(s)",
+                g.1.dropped, g.1.skipped_nonces
+            );
+            g.0 = Some(Instant::now());
+            g.1 = SearchOverflow::default();
+        }
+    }
+}
+
+impl SearchOverflow {
+    /// Add another search's overflow.
+    pub fn add(&mut self, other: Self) {
+        self.dropped = self.dropped.saturating_add(other.dropped);
+        self.skipped_nonces = self.skipped_nonces.saturating_add(other.skipped_nonces);
+    }
+
+    /// Whether anything was dropped or skipped.
+    pub fn is_empty(&self) -> bool {
+        self.dropped == 0 && self.skipped_nonces == 0
+    }
+}
+
+/// Like chunked_search, and also report dropped candidates and skipped nonces.
+pub fn chunked_search_counted(
+    sizer: &mut LaunchSizer,
+    start: u64,
+    count: u64,
+    mut launch: impl FnMut(u64, u32) -> Result<SearchHits, GpuError>,
+) -> Result<(Vec<u64>, SearchOverflow), GpuError> {
     let mut hits = Vec::new();
+    let mut overflow = SearchOverflow::default();
     let mut done = 0u64;
     while done < count && hits.len() < MAX_HITS {
         let usage = gpu_usage();
@@ -329,15 +388,24 @@ pub fn chunked_search(
             );
         }
         let end = start.saturating_add(count);
-        hits.extend(
-            r.nonces
-                .into_iter()
-                .filter(|n| *n >= start && *n < end)
-                .take(MAX_HITS.saturating_sub(hits.len())),
-        );
+        let recorded = u64::try_from(r.nonces.len()).unwrap_or(u64::MAX);
+        let device_dropped = u64::from(r.total).saturating_sub(recorded);
+        overflow.dropped = overflow.dropped.saturating_add(device_dropped);
+        for n in r.nonces {
+            if n >= start && n < end {
+                if hits.len() < MAX_HITS {
+                    hits.push(n);
+                } else {
+                    overflow.dropped = overflow.dropped.saturating_add(1);
+                }
+            }
+        }
         done = done.saturating_add(u64::from(h));
     }
-    Ok(hits)
+    if hits.len() >= MAX_HITS && done < count {
+        overflow.skipped_nonces = count.saturating_sub(done);
+    }
+    Ok((hits, overflow))
 }
 
 #[cfg(test)]
@@ -431,6 +499,49 @@ mod tests {
         // Slow device never goes below the minimum.
         s.record(LAUNCH_MIN, Duration::from_secs(10));
         assert_eq!(s.hashes(), LAUNCH_MIN);
+    }
+
+    #[test]
+    fn overflow_counts_device_and_host_drops() {
+        assert_eq!(crate::kernel::KernelConfig::default().max_results(), 64);
+        let mut s = LaunchSizer::default();
+        let (hits, overflow) = chunked_search_counted(&mut s, 1000, 256, |st, _| {
+            Ok(SearchHits {
+                nonces: vec![st, st + 1],
+                total: 5,
+            })
+        })
+        .unwrap();
+        assert_eq!(hits, vec![1000, 1001]);
+        assert_eq!(
+            overflow,
+            SearchOverflow {
+                dropped: 3,
+                skipped_nonces: 0
+            }
+        );
+
+        let (hits, overflow) = chunked_search_counted(&mut s, 0, 1 << 20, |st, _| {
+            Ok(SearchHits {
+                nonces: (st..st + 100).collect(),
+                total: 100,
+            })
+        })
+        .unwrap();
+        assert_eq!(hits.len(), MAX_HITS);
+        assert_eq!(overflow.dropped, 44);
+        assert!(overflow.skipped_nonces > 0);
+
+        // Padding nonces past the requested range are filtered, not overflow.
+        let (hits, overflow) = chunked_search_counted(&mut s, 10, 3, |_, _| {
+            Ok(SearchHits {
+                nonces: vec![10, 14],
+                total: 2,
+            })
+        })
+        .unwrap();
+        assert_eq!(hits, vec![10]);
+        assert!(overflow.is_empty());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::host::{
 };
 use crate::kernel::{self, Backend, KernelConfig, MAX_DAG_PARTS};
 use crate::layout::{
-    DAG_ITEMS_PER_LAUNCH, DagLayout, LaunchBackend, LaunchSizer, chunked_search, dag_layout,
+    DAG_ITEMS_PER_LAUNCH, DagLayout, LaunchBackend, LaunchSizer, chunked_search_counted, dag_layout,
 };
 use bbc_gpu_ffi::opencl::{ClDag, ClDevice, ClKernels};
 use bbc_pow::progpow::{self, ProgPowConfig};
@@ -28,6 +28,7 @@ pub struct OpenClMiner {
     layout: Option<DagLayout>,
     period: Option<(u64, u32, ClKernels)>,
     sizer: LaunchSizer,
+    overflow: crate::layout::SearchOverflow,
 }
 
 impl OpenClMiner {
@@ -48,6 +49,7 @@ impl OpenClMiner {
             layout: None,
             period: None,
             sizer: LaunchSizer::for_backend(LaunchBackend::OpenCl),
+            overflow: crate::layout::SearchOverflow::default(),
         })
     }
 
@@ -137,9 +139,15 @@ impl GpuMiner for OpenClMiner {
         };
         let hw = header_words(header);
         let dev = &self.dev;
-        chunked_search(&mut self.sizer, start, count, |s, h| {
+        let (hits, overflow) = chunked_search_counted(&mut self.sizer, start, count, |s, h| {
             dev.search(k, dag, &hw, s, h, target_hi64)
-        })
+        })?;
+        self.overflow.add(overflow);
+        Ok(hits)
+    }
+
+    fn take_overflow(&mut self) -> crate::layout::SearchOverflow {
+        std::mem::take(&mut self.overflow)
     }
 
     fn hash_debug(
