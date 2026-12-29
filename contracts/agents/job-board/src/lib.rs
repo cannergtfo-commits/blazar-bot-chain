@@ -54,8 +54,10 @@ pub const RELEASED: Topic = topic("JobReleased");
 pub const DISPUTED: Topic = topic("JobDisputed");
 /// `JobResolved(id ‖ worker_bps ‖ worker_bbc ‖ poster_bbc)`.
 pub const RESOLVED: Topic = topic("JobResolved");
-/// `JobCancelled(id ‖ reason u8)` reason: 1 cancel, 2 abandon, 3 expire.
+/// `JobCancelled(id ‖ reason u8)` reason: 1 cancel, 2 abandon, 3 expire, 4 dispute timeout.
 pub const CANCELLED: Topic = topic("JobCancelled");
+/// `JobRepFailed(id)`: emitted when the best-effort reputation callback fails.
+pub const REP_FAILED: Topic = topic("JobRepFailed");
 
 /// Open, waiting for a worker.
 pub const ST_OPEN: u8 = 0;
@@ -70,6 +72,10 @@ pub const ST_DISPUTED: u8 = 3;
 pub const MAX_LIFE: u64 = 86_400;
 /// Longest review window in blocks (~7 days).
 pub const MAX_REVIEW: u64 = 20_160;
+/// Dispute timeout in blocks (~7 days) after which `expire` refunds the poster.
+pub const MAX_DISPUTE_BLOCKS: u64 = MAX_REVIEW;
+/// Gas cap forwarded to the best-effort `reputation.record_job` callback.
+const REP_GAS: u64 = 500_000;
 /// Encoded job record length.
 pub const RECORD_LEN: usize = 281;
 const POST_ARGS: usize = 32 + 32 + 32 + 8 + 8 + 16 + 32 + 16;
@@ -95,7 +101,7 @@ pub struct Job {
     pub deadline: u64,
     /// Review window in blocks after submit.
     pub review_blocks: u64,
-    /// Height of submit (0 if none).
+    /// Height of submit (0 if none), or height of dispute when `ST_DISPUTED`.
     pub submitted_at: u64,
     /// BBC bounty.
     pub bbc: u128,
@@ -186,24 +192,25 @@ fn notify_complete(h: &mut impl Host, id: &[u8; 32], j: &Job, disputed: u8) -> R
         &j.token_amount.to_le_bytes(),
         &[disputed],
     ])?;
-    h.call(
+    if h.call(
         &rep,
         0,
         b"record_job",
         args.get(..n).ok_or(Error::Decode)?,
-        0,
+        REP_GAS,
     )
+    .is_err()
+    {
+        let _ = c::emit_parts::<32>(h, &REP_FAILED, &[id]);
+    }
+    Ok(())
 }
 
 fn split(amount: u128, worker_bps: u16) -> Result<(u128, u128)> {
     if worker_bps > 10_000 {
         return Err(Error::InvalidArgument);
     }
-    let w = amount
-        .checked_mul(u128::from(worker_bps))
-        .ok_or(Error::Overflow)?
-        .checked_div(10_000)
-        .ok_or(Error::Overflow)?;
+    let w = bbc_contract_sdk::math::mul_div(amount, u128::from(worker_bps), 10_000)?;
     let p = amount.checked_sub(w).ok_or(Error::Overflow)?;
     Ok((w, p))
 }
@@ -268,9 +275,6 @@ pub fn post(h: &mut impl Host) -> Result<()> {
     if review_blocks == 0 || review_blocks > MAX_REVIEW {
         return Err(Error::InvalidArgument);
     }
-    if token_amount != 0 {
-        c::refuse_freezable(h, &token)?;
-    }
     let nk = nonce_key(&poster)?;
     let nonce = get_u64(h, &nk)?;
     set_u64(h, &nk, nonce.checked_add(1).ok_or(Error::Overflow)?);
@@ -324,6 +328,9 @@ pub fn accept(h: &mut impl Host) -> Result<()> {
     }
     let worker = h.caller();
     if worker == j.poster {
+        return Err(Error::Unauthorized);
+    }
+    if j.arbiter != c::ZERO && worker == j.arbiter {
         return Err(Error::Unauthorized);
     }
     if j.designated != c::ZERO && worker != j.designated {
@@ -434,6 +441,7 @@ pub fn dispute(h: &mut impl Host) -> Result<()> {
     if h.block_height() >= end {
         return Err(Error::InvalidState);
     }
+    j.submitted_at = h.block_height();
     j.status = ST_DISPUTED;
     save_job(h, &id, &j)?;
     c::emit_parts::<64>(h, &DISPUTED, &[&id, &who])
@@ -506,11 +514,21 @@ pub fn abandon(h: &mut impl Host) -> Result<()> {
     refund_poster(h, &id, &j, 2)
 }
 
-/// `expire(id)`: anyone after deadline if Open, or Accepted with no submit.
+/// `expire(id)`: anyone after deadline if Open/Accepted, or after `MAX_DISPUTE_BLOCKS` if Disputed.
 pub fn expire(h: &mut impl Host) -> Result<()> {
     c::no_value(h)?;
     let id = read_id(h)?;
     let j = load_job(h, &id)?;
+    if j.status == ST_DISPUTED {
+        let end = j
+            .submitted_at
+            .checked_add(MAX_DISPUTE_BLOCKS)
+            .ok_or(Error::Overflow)?;
+        if h.block_height() < end {
+            return Err(Error::InvalidState);
+        }
+        return refund_poster(h, &id, &j, 4);
+    }
     if h.block_height() < j.deadline {
         return Err(Error::InvalidState);
     }

@@ -88,7 +88,7 @@ fn fixtures_validate_and_pin_code_hashes() {
         (
             "reputation",
             REP,
-            &["init", "init_with_registry", "record_job", "rate", "get"],
+            &["init", "record_job", "rate", "get"],
             "PIN_REP",
         ),
         (
@@ -97,13 +97,17 @@ fn fixtures_validate_and_pin_code_hashes() {
             &[
                 "init",
                 "deposit",
+                "request_bind_key",
                 "bind_key",
+                "request_withdraw",
                 "withdraw",
                 "settle",
                 "redeem",
                 "credit_of",
                 "nonce_of",
                 "fingerprint_of",
+                "pending_withdraw",
+                "pending_key",
             ],
             "PIN_PAY",
         ),
@@ -134,11 +138,17 @@ fn fixtures_validate_and_pin_code_hashes() {
                 "pay",
                 "exec",
                 "owner_withdraw",
+                "owner_withdraw_token",
                 "agent_of",
             ],
             "PIN_POL",
         ),
-        ("metadata", META, &["publish", "update", "get"], "PIN_META"),
+        (
+            "metadata",
+            META,
+            &["publish", "update", "remove", "get"],
+            "PIN_META",
+        ),
         (
             "mailbox",
             MAIL,
@@ -148,7 +158,7 @@ fn fixtures_validate_and_pin_code_hashes() {
         (
             "memory_store",
             MEM,
-            &["append", "attest", "prune", "get"],
+            &["append", "attest", "prune", "prune_attest", "get"],
             "PIN_MEM",
         ),
         ("multicall", MULTI, &["batch"], "PIN_MULTI"),
@@ -165,15 +175,15 @@ fn fixtures_validate_and_pin_code_hashes() {
         println!("{name} bytes={} code_hash={hash}", code.len());
         assert!(code.len() <= 192 * 1024, "{name} exceeds MAX_CODE_BYTES");
         let pinned = match *name {
-            "job_board" => "20c9f2cd5e07e6e6c937a36c24bc20490bf7504a837db4e9f9d7ba34dfa9a05d",
-            "reputation" => "20bbe1f43fb303d35767a9a0369f4381939d05d8339552d2b4541abf21c96203",
-            "pay_request" => "9cf21610c0c4cb72074df4c66b9fe4fe6e7d74b3298729a9f3f6c93925797178",
-            "keeper" => "e6375d580a88a179cd4a1163d0617634a5fc3995c901268555a59878ea06847c",
-            "policy_account" => "f88a8d8383de7388059a939d403a3e4a335af72c4c75c837065a181bff7f6160",
-            "metadata" => "7d0ea945160b071e3efe0dea2688219009d40bd8f4d8c38ed479e7c39e3469bd",
-            "mailbox" => "2c2bf106c0f1c0f68fd830c12931d6e8ce2c5e72cffa99dc3c73a96a8d862c54",
-            "memory_store" => "3cba2f7c4e5fae0830f802fb1317b027fd3553148603bca95b27097c734471f9",
-            "multicall" => "71d6447ab52a2d9a9383ab11402769c94c95afb04721f23b42974a765e9fe24a",
+            "job_board" => "0f4170dfd6301d59bdc6d7d8e43d1a775db723ad46f3191e0764722c19f64d4e",
+            "reputation" => "fe1c8693dbeba9ad1ad941486b319b5ef51320f077ae2dcd55d631a33d84973b",
+            "pay_request" => "1cfc3e5a5781668ba971449e5def2aa7dadc79ceddd3486a9a8a1acf39873c19",
+            "keeper" => "5a8c969c7271e54dd394cf4db500fbd7c7d20aaac9831a1c30d87a5e961ce820",
+            "policy_account" => "bdf69c7dd1b693ccdbc0cff7e82ab3fc7c656f8c6df03b43ba4f4f5892747c1a",
+            "metadata" => "198fbf6ea919677d93d3a4ae65b5343b634302723ef4f23b5bc3b8b4fd413c6c",
+            "mailbox" => "a004f536beabf494131acdd979707312fa017649ac235a3991052fb4bdbf8c89",
+            "memory_store" => "46d3de550fcc3e425e00908b110a3c36f717394c4de3c6438d970e3fe614b4de",
+            "multicall" => "89f99084bbe5ddec5ba700d89cf5a4a18af04a89d98777e06ae7f4e445db96a8",
             other => panic!("unknown fixture {other}"),
         };
         assert_eq!(hash, pinned, "{name} code hash drifted");
@@ -215,14 +225,15 @@ fn job_board_bbc_escrow_on_vm() {
 #[test]
 fn mailbox_and_memory_and_metadata_on_vm() {
     let mut h = MemoryHost::new();
-    h.set_balance(C, 10);
+    let dep: u128 = 1_000_000_000_000_000;
+    h.set_balance(C, dep);
     let mut post = Vec::new();
     post.extend(BOB.0);
-    post.push(4);
+    post.extend(4u16.to_le_bytes());
     post.extend([9u8; 4]);
     post.extend(6u16.to_le_bytes());
     post.extend(b"cipher");
-    let (id, gas) = run(&mut h, MAIL, ALICE, "post", &post, 10, 100).unwrap();
+    let (id, gas) = run(&mut h, MAIL, ALICE, "post", &post, dep, 100).unwrap();
     println!("mailbox.post gas={gas}");
     run(&mut h, MAIL, BOB, "ack", &id, 0, 100).unwrap();
 
@@ -286,4 +297,286 @@ fn pay_request_deposit_on_vm() {
     println!("pay_request.deposit gas={gas}");
     let (cred, _) = run(&mut h, PAY, BOB, "credit_of", &ALICE.0, 0, 100).unwrap();
     assert_eq!(u128::from_le_bytes(cred.try_into().unwrap()), 500);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_at(
+    host: &mut MemoryHost,
+    contract: Address,
+    code: &[u8],
+    caller: Address,
+    entry: &str,
+    args: &[u8],
+    value: u128,
+    height: u64,
+    gas_limit: u64,
+) -> Result<(Vec<u8>, u64), VmError> {
+    let vm = WasmiVm::new(VmLimits::default()).unwrap();
+    let ctx = CallContext {
+        caller,
+        contract,
+        value: Amount(value),
+        height,
+        timestamp: 1,
+        depth: 0,
+    };
+    let mut gas = GasMeter::new(gas_limit);
+    vm.call(
+        &CallRequest { code, entry, args },
+        &ctx,
+        host,
+        &mut gas,
+        &VmLimits::default(),
+    )
+    .map(|o| (o.output, o.gas_used))
+}
+
+#[test]
+fn regression_jb_1_reputation_reject_does_not_lock_escrow() {
+    let jb_addr = Address([0xC1; 32]);
+    let rep_addr = Address([0xC2; 32]);
+    let mut h = MemoryHost::new();
+    h.deploy(jb_addr, JOB.to_vec());
+    h.deploy(rep_addr, REP.to_vec());
+    // Init reputation with min_bounty = 1000 (48-byte init, require_registry = 1).
+    let mut rep_init = jb_addr.0.to_vec();
+    rep_init.extend(1000u128.to_le_bytes());
+    run_at(
+        &mut h, rep_addr, REP, ALICE, "init", &rep_init, 0, 100, 5_000_000,
+    )
+    .unwrap();
+    // Init job_board pointing at reputation.
+    run_at(
+        &mut h,
+        jb_addr,
+        JOB,
+        ALICE,
+        "init",
+        &rep_addr.0,
+        0,
+        100,
+        5_000_000,
+    )
+    .unwrap();
+
+    // Post job with bbc = 500 (< min_bounty = 1000).
+    let mut post = Vec::new();
+    post.extend([0xAAu8; 32]);
+    post.extend([0u8; 32]);
+    post.extend([0u8; 32]);
+    post.extend(200u64.to_le_bytes());
+    post.extend(10u64.to_le_bytes());
+    post.extend(500u128.to_le_bytes());
+    post.extend([0u8; 32]);
+    post.extend(0u128.to_le_bytes());
+    h.set_balance(jb_addr, 500);
+    let (id, _) = run_at(
+        &mut h, jb_addr, JOB, ALICE, "post", &post, 500, 100, 5_000_000,
+    )
+    .unwrap();
+    run_at(&mut h, jb_addr, JOB, BOB, "accept", &id, 0, 100, 5_000_000).unwrap();
+    let mut sub = id.clone();
+    sub.extend([0xBBu8; 32]);
+    run_at(&mut h, jb_addr, JOB, BOB, "submit", &sub, 0, 100, 5_000_000).unwrap();
+
+    // Approve MUST succeed and pay BOB even when reputation rejects or skips the job.
+    h.set_balance(BOB, 0);
+    run_at(
+        &mut h, jb_addr, JOB, ALICE, "approve", &id, 0, 100, 5_000_000,
+    )
+    .expect("JB-1: approve must not revert when reputation callback fails");
+    assert_eq!(h.balance(&BOB), 500);
+    assert_eq!(h.balance(&jb_addr), 0);
+}
+
+#[test]
+fn regression_jb_2_arbiter_cannot_self_accept_open_job() {
+    let charlie = Address([3; 32]);
+    let mut h = MemoryHost::new();
+    run(&mut h, JOB, ALICE, "init", &[0u8; 32], 0, 100).unwrap();
+    let mut post = Vec::new();
+    post.extend([0xAAu8; 32]);
+    post.extend([0u8; 32]); // open job (designated = ZERO)
+    post.extend(charlie.0); // arbiter = charlie
+    post.extend(200u64.to_le_bytes());
+    post.extend(10u64.to_le_bytes());
+    post.extend(500u128.to_le_bytes());
+    post.extend([0u8; 32]);
+    post.extend(0u128.to_le_bytes());
+    h.set_balance(C, 500);
+    let (id, _) = run(&mut h, JOB, ALICE, "post", &post, 500, 100).unwrap();
+    let res = run(&mut h, JOB, charlie, "accept", &id, 0, 100);
+    assert!(
+        res.is_err(),
+        "JB-2: arbiter must not be able to self-accept an open job"
+    );
+}
+
+#[test]
+fn regression_kp_1_keeper_not_dosable_by_64_jobs() {
+    let mut h = MemoryHost::new();
+    let target = Address([0x44; 32]);
+    let mut args = Vec::new();
+    args.extend(target.0);
+    args.extend(200u64.to_le_bytes());
+    args.extend(86_000u64.to_le_bytes());
+    args.push(3);
+    args.extend(b"run");
+    args.extend(0u16.to_le_bytes());
+    args.extend([0u8; 32]);
+    args.push(0);
+    args.extend(0u16.to_le_bytes());
+
+    // 1 base unit dust bounty must be rejected.
+    h.set_balance(C, 1_000_000_000_000_000_000);
+    assert!(
+        run(&mut h, KEEP, ALICE, "register", &args, 1, 100).is_err(),
+        "KP-1: 1-base-unit dust bounty must be rejected"
+    );
+
+    // Even after 64 valid registrations, the 65th must still succeed.
+    let min_bounty: u128 = 1_000_000_000_000_000;
+    for _ in 0..65 {
+        run(&mut h, KEEP, ALICE, "register", &args, min_bounty, 100)
+            .expect("KP-1: 65th registration must not be blocked by global cap");
+    }
+}
+
+#[test]
+fn regression_kp_2_gas_starvation_does_not_pay_keeper() {
+    let keep_addr = Address([0xC3; 32]);
+    let target_addr = Address([0xC4; 32]);
+    let mut h = MemoryHost::new();
+    h.deploy(keep_addr, KEEP.to_vec());
+    h.deploy(target_addr, MEM.to_vec());
+
+    // Register a job targeting memory_store.append with valid 64-byte args.
+    let mut call_args = [0x11u8; 32].to_vec();
+    call_args.extend([0x22u8; 32]);
+    let mut reg = Vec::new();
+    reg.extend(target_addr.0);
+    reg.extend(100u64.to_le_bytes());
+    reg.extend(500u64.to_le_bytes());
+    reg.push(6);
+    reg.extend(b"append");
+    reg.extend(u16::try_from(call_args.len()).unwrap().to_le_bytes());
+    reg.extend(&call_args);
+    reg.extend([0u8; 32]);
+    reg.push(0);
+    reg.extend(0u16.to_le_bytes());
+
+    let bounty: u128 = 1_000_000_000_000_000;
+    h.set_balance(keep_addr, bounty);
+    let (id, _) = run_at(
+        &mut h, keep_addr, KEEP, ALICE, "register", &reg, bounty, 100, 5_000_000,
+    )
+    .unwrap();
+
+    // Try executing with tight gas (too low for CALL_GAS + reserve).
+    // Must revert and pay BOB 0.
+    h.set_balance(BOB, 0);
+    let res = run_at(
+        &mut h, keep_addr, KEEP, BOB, "execute", &id, 0, 100, 200_000,
+    );
+    assert!(
+        res.is_err(),
+        "KP-2: gas-starved execute must revert instead of paying 50% bounty"
+    );
+    assert_eq!(h.balance(&BOB), 0);
+}
+
+#[test]
+fn regression_pa_1_and_pa_2_zero_caps_and_revoke_allowlist() {
+    let pol_addr = Address([0xC5; 32]);
+    let target_addr = Address([0xC6; 32]);
+    let mut h = MemoryHost::new();
+    h.deploy(pol_addr, POL.to_vec());
+    h.deploy(target_addr, MEM.to_vec());
+    h.set_balance(pol_addr, 10_000);
+    run_at(
+        &mut h, pol_addr, POL, ALICE, "init", &ALICE.0, 0, 100, 5_000_000,
+    )
+    .unwrap();
+
+    // PA-1: per_tx == 0 && period_cap == 0 must block zero-value exec.
+    let mut set0 = BOB.0.to_vec();
+    set0.extend(0u128.to_le_bytes());
+    set0.extend(0u128.to_le_bytes());
+    set0.extend(10u64.to_le_bytes());
+    set0.extend(500u64.to_le_bytes());
+    set0.push(1);
+    run_at(
+        &mut h,
+        pol_addr,
+        POL,
+        ALICE,
+        "set_agent",
+        &set0,
+        0,
+        100,
+        5_000_000,
+    )
+    .unwrap();
+
+    let mut fact = [0x11u8; 32].to_vec();
+    fact.extend([0x22u8; 32]);
+    let mut exec = Vec::new();
+    exec.extend(target_addr.0);
+    exec.extend(0u128.to_le_bytes());
+    exec.push(6);
+    exec.extend(b"append");
+    exec.extend(u16::try_from(fact.len()).unwrap().to_le_bytes());
+    exec.extend(&fact);
+    assert!(
+        run_at(&mut h, pol_addr, POL, BOB, "exec", &exec, 0, 100, 5_000_000).is_err(),
+        "PA-1: zero caps must fail closed for value=0 exec"
+    );
+
+    // PA-2: allow(BOB, target) -> revoke(BOB) -> set_agent(BOB, allow_any=0) must NOT keep allowlist.
+    let mut set1 = BOB.0.to_vec();
+    set1.extend(100u128.to_le_bytes());
+    set1.extend(500u128.to_le_bytes());
+    set1.extend(10u64.to_le_bytes());
+    set1.extend(500u64.to_le_bytes());
+    set1.push(0);
+    run_at(
+        &mut h,
+        pol_addr,
+        POL,
+        ALICE,
+        "set_agent",
+        &set1,
+        0,
+        100,
+        5_000_000,
+    )
+    .unwrap();
+    let mut al = BOB.0.to_vec();
+    al.extend(target_addr.0);
+    run_at(
+        &mut h, pol_addr, POL, ALICE, "allow", &al, 0, 100, 5_000_000,
+    )
+    .unwrap();
+    run_at(
+        &mut h, pol_addr, POL, ALICE, "revoke", &BOB.0, 0, 100, 5_000_000,
+    )
+    .unwrap();
+    run_at(
+        &mut h,
+        pol_addr,
+        POL,
+        ALICE,
+        "set_agent",
+        &set1,
+        0,
+        100,
+        5_000_000,
+    )
+    .unwrap();
+    let mut pay = target_addr.0.to_vec();
+    pay.extend(10u128.to_le_bytes());
+    assert!(
+        run_at(&mut h, pol_addr, POL, BOB, "pay", &pay, 0, 100, 5_000_000).is_err(),
+        "PA-2: revoke must invalidate prior allowlist entries"
+    );
 }

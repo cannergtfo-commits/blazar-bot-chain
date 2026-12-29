@@ -18,7 +18,8 @@
       "args": "id[32]",
       "payout": {
         "success": "keeper receives 100% of bounty; job deleted",
-        "target_reverted": "keeper floor(bounty/2), owner remainder; job status=failed; not re-executable until owner reschedule"
+        "target_reverted": "keeper floor(bounty/2), owner remainder; job status=failed; not re-executable until owner reschedule (or owner cancel to reclaim deposit)",
+        "out_of_gas": "execute reverts with 0 payout; requires gas_left >= CALL_GAS + GAS_RESERVE"
       }
     },
     "reschedule": {
@@ -27,7 +28,7 @@
       "notes": "owner only; job must be failed; value is the new bounty"
     },
     "get": { "args": "id[32]", "returns": "stored record" },
-    "cancel": { "args": "id[32]", "notes": "owner, only while height < due" },
+    "cancel": { "args": "id[32]", "notes": "owner, while height < due for open jobs, or at any height for failed jobs" },
     "expire": { "args": "id[32]", "notes": "anyone at/after expiry" }
   },
   "events": {

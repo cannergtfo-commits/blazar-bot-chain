@@ -98,3 +98,31 @@ fn t_mc_5_zero_target() {
     args.extend(one([0; 32], 0));
     assert_eq!(c.run(ALICE, 0, &args, batch), Err(Error::InvalidArgument));
 }
+
+#[test]
+fn mc_1_entry_len_over_64_rejected_and_8_max_calls_fit() {
+    let mut c = Chain::new(C);
+    c.fund(ALICE, 1000);
+    c.callees.insert(T1, ok);
+    // entry_len = 65 must be rejected.
+    let mut bad = vec![1u8];
+    bad.extend(T1);
+    bad.extend(0u128.to_le_bytes());
+    bad.push(65);
+    bad.extend(vec![b'a'; 65]);
+    bad.extend(0u16.to_le_bytes());
+    assert_eq!(c.run(ALICE, 0, &bad, batch), Err(Error::InvalidArgument));
+
+    // 8 max-size calls (1 + 8 * (32 + 16 + 1 + 64 + 2 + 1024) = 9,113 bytes) must succeed.
+    let mut big = vec![MAX_CALLS];
+    for _ in 0..MAX_CALLS {
+        big.extend(T1);
+        big.extend(0u128.to_le_bytes());
+        big.push(MAX_ENTRY as u8);
+        big.extend(vec![b'x'; MAX_ENTRY]);
+        big.extend((MAX_ARGS as u16).to_le_bytes());
+        big.extend(vec![0xABu8; MAX_ARGS]);
+    }
+    assert_eq!(big.len(), 9113);
+    c.run(ALICE, 0, &big, batch).unwrap();
+}

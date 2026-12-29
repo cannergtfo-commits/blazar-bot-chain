@@ -398,3 +398,80 @@ mod prop {
         }
     }
 }
+fn failing_rep(_h: &mut Chain) -> bbc_contract_sdk::Result<()> {
+    Err(Error::InvalidArgument)
+}
+
+#[test]
+fn jb_1_reputation_failure_does_not_lock_escrow() {
+    let rep_addr: Addr = [0xD1; 32];
+    let mut c = Chain::new(C);
+    c.fund(POSTER, 1_000_000);
+    c.fund(WORKER, 1_000_000);
+    c.callees.insert(rep_addr, failing_rep);
+    c.run(POSTER, 0, &rep_addr, init).unwrap();
+    let p = Post::bbc(500);
+    let id: [u8; 32] = c
+        .run(POSTER, 500, &p.args(), post)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    c.run(WORKER, 0, &id, accept).unwrap();
+    let mut s = id.to_vec();
+    s.extend(DELIV);
+    c.run(WORKER, 0, &s, submit).unwrap();
+    c.run(POSTER, 0, &id, approve).unwrap();
+    assert_eq!(c.bal(&WORKER), 1_000_500);
+    assert_eq!(c.bal(&C), 0);
+    assert!(
+        c.m.events
+            .iter()
+            .any(|(t, d)| *t == REP_FAILED && d.as_slice() == id)
+    );
+}
+
+#[test]
+fn jb_2_arbiter_cannot_accept_open_job() {
+    let mut c = setup();
+    let mut p = Post::bbc(500);
+    p.arbiter = ARB;
+    let id: [u8; 32] = c
+        .run(POSTER, 500, &p.args(), post)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(c.run(ARB, 0, &id, accept), Err(Error::Unauthorized));
+}
+
+#[test]
+fn jb_3_dispute_timeout_refunds_poster() {
+    let mut c = setup();
+    let mut p = Post::bbc(500);
+    p.arbiter = ARB;
+    let id: [u8; 32] = c
+        .run(POSTER, 500, &p.args(), post)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    c.run(WORKER, 0, &id, accept).unwrap();
+    let mut s = id.to_vec();
+    s.extend(DELIV);
+    c.run(WORKER, 0, &s, submit).unwrap();
+    c.run(POSTER, 0, &id, dispute).unwrap();
+    // Before MAX_DISPUTE_BLOCKS, expire must fail.
+    c.m.height += MAX_DISPUTE_BLOCKS - 1;
+    assert_eq!(c.run(EVE, 0, &id, expire), Err(Error::InvalidState));
+    // At MAX_DISPUTE_BLOCKS, anyone may expire and refund poster.
+    c.m.height += 1;
+    c.run(EVE, 0, &id, expire).unwrap();
+    assert_eq!(c.bal(&POSTER), 1_000_000);
+    assert_eq!(c.bal(&C), 0);
+}
+
+#[test]
+fn jb_4_split_does_not_overflow_large_amounts() {
+    let huge = u128::MAX;
+    let (w, p) = split(huge, 5_000).unwrap();
+    assert_eq!(w + p, huge);
+    assert_eq!(w, huge / 2);
+}

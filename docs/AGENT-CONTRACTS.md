@@ -1,15 +1,18 @@
 # Agent contracts (`contracts/agents/`)
 
-WASM contracts for AI agents on Blazar Bot Chain. They sit **on top of** native
-modules 1–4 and 6; they do not reimplement tokens, NFTs, channels, the agents
-registry, or session keys.
+Status: **Beta · AI security-reviewed, not independently audited.**
 
-Build: `scripts/build-agent-contracts.sh` (`--check` in CI once wired). Target
-`wasm32v1-none`, declared max memory 4 MiB. Native tests:
-`cd contracts && cargo test --workspace`. VM tests:
-`cargo test --manifest-path tests/agent-vm/Cargo.toml`.
+WASM contracts for AI agents on Blazar Bot Chain (BBC). They sit **on top of**
+native modules 1–4 and 6; they do not reimplement tokens, NFTs, channels, the
+agents registry, or session keys.
 
-Regtest only for live deploys. Simulate before sending. Never print keys.
+Build: `scripts/build-agent-contracts.sh` (`--check` verifies byte-identical
+reproducibility). Target `wasm32v1-none`, declared max memory 4 MiB. Native
+tests: `cd contracts && cargo test --workspace`. VM tests:
+`cargo test -p bbc-agent-vm-tests`.
+
+Regtest only for live deploys until re-review and owner approval. Simulate
+before sending. Never print keys.
 
 ## When to use module 6 vs the policy account
 
@@ -20,21 +23,40 @@ Regtest only for live deploys. Simulate before sending. Never print keys.
 | Channel OPEN/JOIN, vault, deploys | Neither session keys nor this suite; owner signs |
 
 Session-key period caps can spend up to 2× across a window boundary; the policy
-account has the same window rule.
+account has the same window rule. `policy-account` owner is immutable after
+`init` and can withdraw both native BBC (`owner_withdraw`) and module-1 tokens
+(`owner_withdraw_token`).
+
+**Security warning (`policy-account` + `multicall`):** never allowlist
+`multicall` (or `keeper`) in `policy-account`. `exec` only checks the
+immediate `to` address, so an allowlisted batch helper could forward calls to
+non-allowlisted contracts. Also never route caller-authenticated or
+credit-owning functions (such as `pay_request::deposit` or `job_board::post`)
+through `multicall`, because inner calls run with `caller() == multicall`.
 
 ## HTTP 402 voucher
 
-1. Client `deposit` + `bind_key` on `pay-request`.
+1. Client `deposit` + `bind_key` on `pay-request` (first bind is immediate).
 2. Server returns 402 with `{contract, payee, amount, resource, expiry}`.
 3. Client signs the canonical voucher (FIPS 204 context `BBC/v1/pay-voucher`):
 
 Voucher v1 is 230 bytes; see `contracts/agents/ABI.md`. Settlement entry:
 `settle` (`redeem` is an alias).
 
-4. Server verifies off-chain (needs the bound pk) and serves the request.
-5. Server `redeem`s on chain (payee only). Nonce increments.
+4. Server verifies off-chain (needs the bound pk), checks `pending_withdraw`
+   and `pending_key` so no withdrawal or key rotation can mature before
+   settlement, and serves the request.
+5. Server `settle`s on chain (payee only). Nonce increments.
 
-Address is the **first** key; a rotated key must `bind_key` again.
+**Timelock guarantee:** withdrawing credit (`request_withdraw` → `withdraw`)
+and rotating an already-bound key (`request_bind_key` → `bind_key`) require a
+`LOCK_BLOCKS = 20` (~10 min) timelock. Servers accepting unconfirmed off-chain
+vouchers must verify no pending withdrawal/rotation matures before settlement
+and keep `voucher.expiry <= now + LOCK_BLOCKS`. Servers requiring hard payment
+finality must settle on chain before serving or use module-3 channels.
+
+Address is the **first** key; a rotated key must `request_bind_key` and
+`bind_key` after `LOCK_BLOCKS`.
 
 ## Channels (module 3) for bulk settlement
 
@@ -45,13 +67,28 @@ times; use vouchers when the service wants a prepaid pot and per-request hashes.
 
 ## Job board + reputation
 
-On completion the job board calls `reputation.record_job` if `init` stored a
-non-zero reputation address. Ratings are poster-only, once per job, and only
-after a real escrowed job. Optional module-4 check: both parties need a live
-profile. `init` requires module 4; `init_with_registry(..., 0, ...)` disables
-that check for tests and regtest. Identify agents by address; module-4 names
-are untrusted.
+On completion the job board calls `reputation.record_job` as a best-effort
+callback if `init` stored a non-zero reputation address (emitting
+`JobRepFailed` if it fails, so escrowed funds can never be locked). Ratings
+are poster-only, once per job, and only after a real escrowed job meeting the
+BBC-only `min_bounty`. Optional module-4 check: both parties need a live
+profile. `reputation::init` accepts 48 bytes `(job_board, min_bounty)`
+(defaulting `require_registry = 1`) or 49 bytes
+`(job_board, min_bounty, require_registry)` (`0` disables the module-4 check
+for tests and regtest). Identify agents by address; module-4 names are untrusted.
 
 ## Code hashes
 
-Filled after `scripts/build-agent-contracts.sh`. See `contracts/agents/fixtures/HASHES.txt`.
+Rebuilt with `scripts/build-agent-contracts.sh`. See `contracts/agents/fixtures/HASHES.txt`:
+
+| Contract | Size (bytes) | Code hash (`H("BBC/v1/contract-code", wasm)`) |
+|---|---:|---|
+| `job_board` | 32988 | `0f4170dfd6301d59bdc6d7d8e43d1a775db723ad46f3191e0764722c19f64d4e` |
+| `reputation` | 17934 | `fe1c8693dbeba9ad1ad941486b319b5ef51320f077ae2dcd55d631a33d84973b` |
+| `pay_request` | 29228 | `1cfc3e5a5781668ba971449e5def2aa7dadc79ceddd3486a9a8a1acf39873c19` |
+| `keeper` | 28024 | `5a8c969c7271e54dd394cf4db500fbd7c7d20aaac9831a1c30d87a5e961ce820` |
+| `policy_account` | 24756 | `bdf69c7dd1b693ccdbc0cff7e82ab3fc7c656f8c6df03b43ba4f4f5892747c1a` |
+| `metadata` | 12376 | `198fbf6ea919677d93d3a4ae65b5343b634302723ef4f23b5bc3b8b4fd413c6c` |
+| `mailbox` | 15279 | `a004f536beabf494131acdd979707312fa017649ac235a3991052fb4bdbf8c89` |
+| `memory_store` | 18563 | `46d3de550fcc3e425e00908b110a3c36f717394c4de3c6438d970e3fe614b4de` |
+| `multicall` | 8363 | `89f99084bbe5ddec5ba700d89cf5a4a18af04a89d98777e06ae7f4e445db96a8` |

@@ -6,12 +6,12 @@
 //! stops free sybil spam. Module 4 (`GET`) is consulted when `require_registry`
 //! is set: both parties need a live, non-revoked profile. Module 4 names are
 //! untrusted and not unique; this contract keys everything by address.
-//! Production deploys **require** a live module-4 profile (`init`). Tests and
-//! regtest may call `init_with_registry` with the flag cleared.
+//! Production deploys **require** a live module-4 profile (`require_registry = 1`,
+//! the default for 48-byte `init`). Tests and regtest may pass 49-byte `init` with
+//! `require_registry = 0`.
 //!
 //! Entry points:
-//! * `init(job_board[32] min_bounty u128)` once; module 4 required.
-//! * `init_with_registry(job_board[32] require_registry u8 min_bounty u128)` once.
+//! * `init(job_board[32] min_bounty u128 [require_registry u8])` once (48 B defaults flag=1; 49 B explicit).
 //! * `record_job(id[32] poster[32] worker[32] bbc u128 token_amount u128 disputed u8)`
 //!   job board only.
 //! * `rate(id[32] score u8)` poster of that job, score 1..=5, once.
@@ -146,32 +146,22 @@ fn write_init(h: &mut impl Host, jb: Addr, req: u8, min: u128) -> Result<()> {
     Ok(())
 }
 
-/// `init(job_board, min_bounty)`: module 4 required.
+/// `init(job_board[32], min_bounty u128 [, require_registry u8])`:
+/// 48 bytes defaults `require_registry = 1` (production); 49 bytes sets the flag
+/// explicitly (`0` disables module-4 checks for tests/regtest).
 pub fn init(h: &mut impl Host) -> Result<()> {
     c::no_value(h)?;
     if get_array::<32>(h, K_BOARD)?.is_some() {
         return Err(Error::AlreadyExists);
     }
-    let (buf, n) = c::args::<{ 32 + 16 }>(h)?;
-    let mut r = c::reader(&buf, n)?;
-    let jb = r.addr()?;
-    let min = r.u128()?;
-    r.finish()?;
-    write_init(h, jb, 1, min)
-}
-
-/// `init_with_registry(job_board, require_registry, min_bounty)`: flag 0 disables
-/// the module-4 check (tests / regtest only).
-pub fn init_with_registry(h: &mut impl Host) -> Result<()> {
-    c::no_value(h)?;
-    if get_array::<32>(h, K_BOARD)?.is_some() {
-        return Err(Error::AlreadyExists);
+    let (buf, n) = c::args::<{ 32 + 16 + 1 }>(h)?;
+    if n != 48 && n != 49 {
+        return Err(Error::Decode);
     }
-    let (buf, n) = c::args::<{ 32 + 1 + 16 }>(h)?;
     let mut r = c::reader(&buf, n)?;
     let jb = r.addr()?;
-    let req = r.u8()?;
     let min = r.u128()?;
+    let req = if n == 49 { r.u8()? } else { 1 };
     r.finish()?;
     write_init(h, jb, req, min)
 }
@@ -188,7 +178,7 @@ pub fn record_job(h: &mut impl Host) -> Result<()> {
     let poster = r.addr()?;
     let worker = r.addr()?;
     let bbc = r.u128()?;
-    let tok = r.u128()?;
+    let _tok = r.u128()?;
     let disputed = r.u8()?;
     r.finish()?;
     if disputed > 1 {
@@ -197,21 +187,21 @@ pub fn record_job(h: &mut impl Host) -> Result<()> {
     if poster == worker {
         return Err(Error::InvalidArgument);
     }
-    let bounty = bbc.checked_add(tok).ok_or(Error::Overflow)?;
-    if bounty < min_bounty(h)? {
-        return Err(Error::InvalidArgument);
-    }
     if get_array::<TICKET_LEN>(h, &ticket_key(&id)?)?.is_some() {
         return Err(Error::AlreadyExists);
     }
+    // RP-2: check BBC-only threshold (ignore arbitrary token amounts); RP-3: no-op on ineligible jobs.
+    if bbc < min_bounty(h)? {
+        return Ok(());
+    }
     if require_reg(h)? && (!c::agent_registered(h, &poster)? || !c::agent_registered(h, &worker)?) {
-        return Err(Error::Unauthorized);
+        return Ok(());
     }
     let mut ticket = [0u8; TICKET_LEN];
     let mut w = Writer::new(&mut ticket);
     w.put(&poster)?;
     w.put(&worker)?;
-    w.u128(bounty)?;
+    w.u128(bbc)?;
     w.u8(disputed)?;
     w.u8(0)?; // rated flag
     h.storage_write(&ticket_key(&id)?, w.written());
@@ -275,7 +265,7 @@ pub fn get(h: &mut impl Host) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-bbc_contract_env::export!(init, init_with_registry, record_job, rate, get);
+bbc_contract_env::export!(init, record_job, rate, get);
 
 #[cfg(test)]
 mod tests;

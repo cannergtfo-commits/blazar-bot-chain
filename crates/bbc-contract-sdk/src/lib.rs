@@ -104,6 +104,12 @@ pub trait Host {
     fn block_height(&self) -> u64;
     /// Current block timestamp. Miner-influenced: never use it for randomness.
     fn block_timestamp(&self) -> u64;
+    /// Remaining gas in this call frame (`gas_left` host import).
+    /// Default keeps existing [`Host`] impls compiling; the on-chain wasm host
+    /// overrides it with the live VM meter.
+    fn gas_left(&self) -> u64 {
+        u64::MAX
+    }
     /// Read a storage value into `out`; `Ok(None)` if absent, `BufferTooSmall` if `out`
     /// is shorter than the value.
     fn storage_read(&self, key: &[u8], out: &mut [u8]) -> Result<Option<usize>>;

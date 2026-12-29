@@ -8,7 +8,7 @@
 //! the sender. Deposit + storage cost is the spam control.
 //!
 //! Entry points:
-//! * `post(to[32] eph_len u8 eph[eph_len] ct_len u16 ct[ct_len]) -> id[32]` payable.
+//! * `post(to[32] eph_len u16 eph[eph_len] ct_len u16 ct[ct_len]) -> id[32]` payable.
 //! * `ack(id)` recipient only.
 //! * `prune(id)` anyone after expiry.
 //! * `get(id) -> record`.
@@ -20,6 +20,9 @@
 //! * T-MB-4 double ack: record deleted first.
 //! * T-MB-5 prune before expiry.
 //! * T-MB-6 post to self / zero / this contract.
+//!
+//! Privacy note (MB-3): `from`, `to`, `deposit`, `expiry`, and ciphertext size
+//! are public on chain and emitted in `Posted`.
 //!
 //! Limits: ephemeral key 1..=`MAX_EPH`; ciphertext 1..=`MAX_CT`; deposit
 //! `>= MIN_DEPOSIT`; TTL `TTL_BLOCKS`. Ciphertext and keys are untrusted.
@@ -39,17 +42,17 @@ pub const ACKED: Topic = topic("Acked");
 /// `Pruned(id)`.
 pub const PRUNED: Topic = topic("Pruned");
 
-/// Minimum deposit.
-pub const MIN_DEPOSIT: u128 = 1;
-/// Max ephemeral key bytes.
-pub const MAX_EPH: usize = 64;
+/// Minimum deposit (0.001 BBC in base units).
+pub const MIN_DEPOSIT: u128 = 1_000_000_000_000_000;
+/// Max ephemeral key bytes (fits 1,120-byte hybrid X25519MLKEM768 encapsulation).
+pub const MAX_EPH: usize = 1152;
 /// Max ciphertext bytes.
 pub const MAX_CT: usize = 2048;
 /// Blocks until prune is allowed.
 pub const TTL_BLOCKS: u64 = 20_160;
 
 const ID_TAG: &[u8] = b"BBC/mailbox/v1/id";
-const HEAD: usize = 32 + 32 + 16 + 8 + 1 + 2;
+const HEAD: usize = 32 + 32 + 16 + 8 + 2 + 2;
 
 fn msg_key(id: &[u8; 32]) -> Result<[u8; 33]> {
     c::skey(b'M', &[id])
@@ -64,11 +67,11 @@ pub fn post(h: &mut impl Host) -> Result<()> {
     if deposit < MIN_DEPOSIT {
         return Err(Error::InvalidArgument);
     }
-    let mut buf = [0u8; 32 + 1 + MAX_EPH + 2 + MAX_CT];
+    let mut buf = [0u8; 32 + 2 + MAX_EPH + 2 + MAX_CT];
     let n = h.input(&mut buf)?;
     let mut r = Reader::new(buf.get(..n).ok_or(Error::Decode)?);
     let to = r.addr()?;
-    let eph_len = r.u8()?;
+    let eph_len = u16::from_le_bytes([r.u8()?, r.u8()?]);
     let eph = r.take(usize::from(eph_len))?;
     let ct_len = u16::from_le_bytes([r.u8()?, r.u8()?]);
     let ct = r.take(usize::from(ct_len))?;
@@ -95,7 +98,7 @@ pub fn post(h: &mut impl Host) -> Result<()> {
     w.put(&to)?;
     w.u128(deposit)?;
     w.u64(expiry)?;
-    w.u8(eph_len)?;
+    w.put(&eph_len.to_le_bytes())?;
     w.put(eph)?;
     w.put(
         &u16::try_from(ct.len())

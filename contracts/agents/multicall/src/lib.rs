@@ -13,7 +13,14 @@
 //! * T-MC-4 failed sub-call still applying later calls: first error aborts.
 //! * T-MC-5 zero target.
 //!
-//! Limits: `MAX_CALLS = 8`; entry 1..=64; args <= 1024 per call. No admin.
+//! Security warning (MC-2): every inner sub-call runs with `caller() == multicall`,
+//! NOT the transaction sender. Never call caller-authenticated or credit-owning
+//! functions (such as `pay_request::deposit` or `job_board::post`) through
+//! `multicall`, because ownership would accrue to `multicall` where anyone could
+//! spend it. Never allowlist `multicall` in `policy_account`.
+//!
+//! Limits: `MAX_CALLS = 8`; entry 1..=`MAX_ENTRY` (64); args <= `MAX_ARGS` (1024)
+//! per call (max total input 9,113 bytes <= 9,216-byte buffer). No admin.
 //! Sub-calls use the 63/64 gas rule (`gas = 0`).
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
@@ -27,12 +34,14 @@ pub const BATCHED: Topic = topic("Batched");
 
 /// Max calls per batch.
 pub const MAX_CALLS: u8 = 8;
+/// Max entry name bytes per sub-call.
+pub const MAX_ENTRY: usize = 64;
 /// Max args per sub-call.
 pub const MAX_ARGS: usize = 1024;
 
 /// `batch(...)`.
 pub fn batch(h: &mut impl Host) -> Result<()> {
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 9216];
     let nread = h.input(&mut buf)?;
     let mut r = Reader::new(buf.get(..nread).ok_or(Error::Decode)?);
     let n = r.u8()?;
@@ -52,7 +61,10 @@ pub fn batch(h: &mut impl Host) -> Result<()> {
             let args_len = u16::from_le_bytes([tmp.u8()?, tmp.u8()?]);
             let _ = tmp.take(usize::from(args_len))?;
             c::check_party(h, &to)?;
-            if entry_len == 0 || usize::from(args_len) > MAX_ARGS {
+            if entry_len == 0
+                || usize::from(entry_len) > MAX_ENTRY
+                || usize::from(args_len) > MAX_ARGS
+            {
                 return Err(Error::InvalidArgument);
             }
             total = total.checked_add(value).ok_or(Error::Overflow)?;

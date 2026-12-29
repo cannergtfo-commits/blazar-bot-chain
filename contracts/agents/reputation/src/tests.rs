@@ -19,8 +19,8 @@ const JOB: [u8; 32] = [0x11; 32];
 
 fn init_args(req: u8, min: u128) -> Vec<u8> {
     let mut v = BOARD.to_vec();
-    v.push(req);
     v.extend(min.to_le_bytes());
+    v.push(req);
     v
 }
 
@@ -45,8 +45,7 @@ fn setup(req: u8, min: u128) -> Chain {
     let mut c = Chain::new(C);
     c.register_agent(POSTER);
     c.register_agent(WORKER);
-    c.run(EVE, 0, &init_args(req, min), init_with_registry)
-        .unwrap();
+    c.run(EVE, 0, &init_args(req, min), init).unwrap();
     c
 }
 
@@ -105,42 +104,65 @@ fn t_rp_4_stranger_cannot_record() {
 }
 
 #[test]
-fn t_rp_5_dust_job_below_min_bounty() {
+fn t_rp_5_dust_job_below_min_bounty_is_noop() {
     let mut c = setup(0, 100);
-    assert_eq!(
-        c.run(BOARD, 0, &rec_args(JOB, 99, 0), record_job),
-        Err(Error::InvalidArgument)
-    );
+    // RP-3: ineligible job returns Ok(()) without writing a ticket or bumping stats.
+    c.run(BOARD, 0, &rec_args(JOB, 99, 0), record_job).unwrap();
+    assert_eq!(stats(&mut c, WORKER).completed, 0);
+    let mut r = JOB.to_vec();
+    r.push(5);
+    assert_eq!(c.run(POSTER, 0, &r, rate), Err(Error::NotFound));
 }
 
 #[test]
-fn t_rp_6_unregistered_or_revoked_blocked_when_required() {
+fn t_rp_6_unregistered_or_revoked_skipped_when_required() {
     let mut c = setup(1, 0);
     c.agents.remove(&WORKER);
-    assert_eq!(
-        c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job),
-        Err(Error::Unauthorized)
-    );
+    c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job).unwrap();
+    assert_eq!(stats(&mut c, WORKER).completed, 0);
     c.register_agent(WORKER);
     c.agents.insert(WORKER, true); // revoked
-    assert_eq!(
-        c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job),
-        Err(Error::Unauthorized)
-    );
+    c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job).unwrap();
+    assert_eq!(stats(&mut c, WORKER).completed, 0);
 }
 
 #[test]
 fn t_rp_8_default_init_requires_module_4() {
     let mut c = Chain::new(C);
     c.run(EVE, 0, &init_default_args(0), init).unwrap();
-    // Neither party is registered.
-    assert_eq!(
-        c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job),
-        Err(Error::Unauthorized)
-    );
+    // Neither party is registered -> no-op.
+    c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job).unwrap();
+    assert_eq!(stats(&mut c, WORKER).completed, 0);
     c.register_agent(POSTER);
     c.register_agent(WORKER);
     c.run(BOARD, 0, &rec_args(JOB, 1, 0), record_job).unwrap();
+    assert_eq!(stats(&mut c, WORKER).completed, 1);
+}
+
+#[test]
+fn rp_2_token_amount_cannot_bypass_min_bounty_or_overflow() {
+    let mut c = setup(0, 100);
+    // bbc = 0, tok = u128::MAX must NOT satisfy min_bounty and must NOT overflow.
+    let mut v = Vec::new();
+    v.extend(JOB);
+    v.extend(POSTER);
+    v.extend(WORKER);
+    v.extend(0u128.to_le_bytes());
+    v.extend(u128::MAX.to_le_bytes());
+    v.push(0);
+    c.run(BOARD, 0, &v, record_job).unwrap();
+    assert_eq!(stats(&mut c, WORKER).completed, 0);
+
+    // bbc = u128::MAX, tok = u128::MAX must NOT overflow either.
+    let mut v2 = Vec::new();
+    v2.extend(JOB);
+    v2.extend(POSTER);
+    v2.extend(WORKER);
+    v2.extend(u128::MAX.to_le_bytes());
+    v2.extend(u128::MAX.to_le_bytes());
+    v2.push(0);
+    c.run(BOARD, 0, &v2, record_job).unwrap();
+    assert_eq!(stats(&mut c, WORKER).completed, 1);
 }
 
 #[test]
