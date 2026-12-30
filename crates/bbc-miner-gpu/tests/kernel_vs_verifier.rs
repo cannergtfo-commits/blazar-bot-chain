@@ -221,7 +221,7 @@ fn run_backend(backend: Backend) {
         );
     }
     // The range is searched in several sized launches; each records at most
-    // max_results (4), so at least min(expect, 4) are found, all inside the range, no
+    // max_results (64 by default), so at least min(expect, 4) are found, all inside the range, no
     // duplicates, and none the debug pass did not expect.
     assert!(
         found.len() >= expect.len().min(4),

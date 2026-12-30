@@ -60,6 +60,11 @@ pub trait GpuMiner: Send {
         count: u64,
         target_hi64: u64,
     ) -> Result<Vec<u64>, GpuError>;
+    /// Take the overflow accumulated since the previous call.
+    fn take_overflow(&mut self) -> crate::layout::SearchOverflow {
+        crate::layout::SearchOverflow::default()
+    }
+
     /// Full `(mix, final)` for each nonce (kernel-vs-verifier test).
     fn hash_debug(&mut self, header: &[u8; 32], nonces: &[u64])
     -> Result<Vec<DebugHash>, GpuError>;

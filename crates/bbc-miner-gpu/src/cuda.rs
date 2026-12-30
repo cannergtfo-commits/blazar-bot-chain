@@ -2,7 +2,7 @@
 
 use crate::host::{DebugHash, GpuError, GpuMiner, dag_geometry, debug_in_chunks, header_words};
 use crate::kernel::{self, Backend, KernelConfig};
-use crate::layout::{DAG_ITEMS_PER_LAUNCH, LaunchBackend, LaunchSizer, chunked_search};
+use crate::layout::{DAG_ITEMS_PER_LAUNCH, LaunchBackend, LaunchSizer, chunked_search_counted};
 use bbc_gpu_ffi::cuda::{CudaDag, CudaDevice, CudaKernels};
 use bbc_pow::progpow::{self, ProgPowConfig};
 use std::path::Path;
@@ -20,6 +20,7 @@ pub struct CudaMiner {
     dag: Option<CudaDag>,
     period: Option<(u64, CudaKernels)>,
     sizer: LaunchSizer,
+    overflow: crate::layout::SearchOverflow,
 }
 
 impl CudaMiner {
@@ -34,6 +35,7 @@ impl CudaMiner {
             dag: None,
             period: None,
             sizer: LaunchSizer::for_backend(LaunchBackend::Cuda),
+            overflow: crate::layout::SearchOverflow::default(),
         })
     }
 
@@ -111,9 +113,15 @@ impl GpuMiner for CudaMiner {
         };
         let hw = header_words(header);
         let dev = &self.dev;
-        chunked_search(&mut self.sizer, start, count, |s, h| {
+        let (hits, overflow) = chunked_search_counted(&mut self.sizer, start, count, |s, h| {
             dev.search(k, dag, &hw, s, h, target_hi64)
-        })
+        })?;
+        self.overflow.add(overflow);
+        Ok(hits)
+    }
+
+    fn take_overflow(&mut self) -> crate::layout::SearchOverflow {
+        std::mem::take(&mut self.overflow)
     }
 
     fn hash_debug(
