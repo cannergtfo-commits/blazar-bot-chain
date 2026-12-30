@@ -348,7 +348,7 @@ async fn end_to_end_staking_rewards_regtest_rehearsal() {
     )
     .await;
     let tip_before_c1 = n.chain.lock().unwrap().tip_height();
-    let c1_start = tip_before_c1 + 1;
+    let c1_start = tip_before_c1 + 6; // published before this height, so vesting starts at c1_start
     let c1_end = c1_start + 20;
     submit_and_mine(
         &n,
@@ -595,10 +595,12 @@ async fn end_to_end_staking_rewards_regtest_rehearsal() {
     assert_eq!(s1_final_qk, 6_000_000 * ONE);
     assert_eq!(s2_final_qk, 4_000_000 * ONE);
 
-    // 11. Distribute Campaign #0 (BBC Staker Fee Pool = 3 * 0.1 = 0.3 BBC) to stakers!
+    // 11. Distribute Campaign #0 (BBC Staker Fee Pool = 3 * 0.1 = 0.3 BBC) to stakers.
+    // D-1: one minimum-length epoch (120 blocks) allocates at most available * 120 / 5,760.
     let fee_pool_total = 3 * open_fee;
-    let f1 = (fee_pool_total * 60) / 100; // 0.18 BBC
-    let f2 = fee_pool_total - f1; // 0.12 BBC
+    let fee_epoch = (fee_pool_total * 120) / 5_760;
+    let f1 = (fee_epoch * 60) / 100;
+    let f2 = fee_epoch - f1;
     let fl1 = leaf_hash(&contract_addr, 0, 0, &staker1.addr, f1);
     let fl2 = leaf_hash(&contract_addr, 0, 0, &staker2.addr, f2);
     let froot = node_hash(&fl1, &fl2);
@@ -606,9 +608,9 @@ async fn end_to_end_staking_rewards_regtest_rehearsal() {
     let mut pub0 = Vec::new();
     pub0.extend_from_slice(&0u64.to_le_bytes());
     pub0.extend_from_slice(&(fh + 1).to_le_bytes());
-    pub0.extend_from_slice(&(fh + 2).to_le_bytes());
+    pub0.extend_from_slice(&(fh + 1 + 120).to_le_bytes());
     pub0.extend_from_slice(&fh.to_le_bytes());
-    pub0.extend_from_slice(&fee_pool_total.to_le_bytes());
+    pub0.extend_from_slice(&fee_epoch.to_le_bytes());
     pub0.extend_from_slice(&froot);
     pub0.extend_from_slice(&[0x88u8; 32]);
     submit_and_mine(
@@ -626,7 +628,10 @@ async fn end_to_end_staking_rewards_regtest_rehearsal() {
         ),
     )
     .await;
-    mine(&n, 2, 99).await;
+    let cur_h = n.chain.lock().unwrap().tip_height();
+    if cur_h < fh + 1 + 120 {
+        mine(&n, (fh + 1 + 120 - cur_h) as usize, 99).await;
+    }
 
     let mut c0_1 = Vec::new();
     c0_1.extend_from_slice(&0u64.to_le_bytes());

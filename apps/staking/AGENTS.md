@@ -98,10 +98,16 @@ scripts/build-staking-rewards.sh --check   # two clean builds, byte-identical, m
 ```
 
 ### Epoch publication limits (on chain)
-- `init` takes an optional trailing `max_epoch_blocks:u64` (96-byte args). If omitted the default is 2,880 blocks (~1 day).
+- `init` takes an optional trailing `max_epoch_blocks:u64` (96-byte args). If omitted the default is 2,880 blocks (~1 day). The allowed range is 120 to 10,512,000.
 - `publish_epoch` rejects an epoch longer than `max_epoch_blocks`, and rejects `epoch_end <= current height`.
 - The stored epoch vesting start is `max(epoch_start, publication height)`, so a late publication streams from the
   publication block to `epoch_end` and nothing is vested in the block that publishes it. This applies to Campaign #0 too.
+- Campaign #0 (BBC Staker Fee Pool): `epoch_end` must be at least 120 blocks after the publication height (~1 hour).
+  One epoch allocates at most `available x vesting blocks / 5,760`, where vesting blocks are counted from
+  `max(epoch_start, publication height)` to `epoch_end`, and never more than half of the available pool (a full
+  default day allocates up to 50%). The rest stays in the pool for later epochs. `snapshot.mjs` computes this budget
+  for the block after its snapshot; publish promptly, because a later publication lowers the allowed amount for an
+  epoch that has already started.
 - `top_up` is refused once `block_height >= end_height`.
 - A non-empty `game_url` must start with `https://`.
 

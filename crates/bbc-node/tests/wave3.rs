@@ -328,6 +328,7 @@ async fn native_tokens_and_items_show_in_holdings() {
     assert_eq!(al["items"][0]["asset"], hex::encode(id));
     assert_eq!(al["items"][0]["amount"], "480");
     assert_eq!(al["items"][0]["symbol"], "GLD");
+    assert_eq!(al["items"][0]["decimals"], 2, "{al}");
     assert!(al["next_cursor"].is_null(), "{al}");
     let b1 = page(&bob.addr, None);
     assert_eq!(b1["items"][0]["amount"], "20", "{b1}");

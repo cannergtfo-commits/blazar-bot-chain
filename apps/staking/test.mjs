@@ -18,6 +18,7 @@ import {
   allocateFeeCashback,
   allocateProRata,
   blockTxIds,
+  computeEpochBudget,
   feePaidFromReceipt,
   senderHexFromRawTx,
   tallyFeesPaid,
@@ -227,6 +228,36 @@ function startMock(handler) {
   read.length = 0;
   await tallyFeesPaid(fakeRpc, 13, 16, 14); // snapshot height 14 limits to blocks <= 14
   assert.deepEqual(read, [13, 14]);
+}
+
+// D-1: Campaign 0 budget mirrors the contract's time-proportional cap.
+{
+  const pool = { total_funded: (100n * ONE).toString(), accounted_budget: "0", published_until: 100, end_height: 18446744073709551615n };
+  assert.equal(computeEpochBudget(pool, 100, 2980, 100), 50n * ONE);
+  assert.equal(computeEpochBudget(pool, 100, 1540, 100), 25n * ONE);
+  assert.equal(computeEpochBudget(pool, 100, 2980, 2860), (100n * ONE * 120n) / 5760n);
+  assert.equal(computeEpochBudget(pool, 100, 50100, 100, 50000), 50n * ONE);
+  assert.equal(computeEpochBudget(pool, 100, 220, 220), 0n);
+  const regular = { total_funded: "1000", accounted_budget: "0", published_until: 100, end_height: 200 };
+  assert.equal(computeEpochBudget(regular, 100, 150), 500n);
+}
+
+// D-3: a missing or non-integer final best_height fails closed.
+{
+  let info = { best_height: 50 };
+  const srv = await startMock((method) => {
+    if (method === "bbc_chainInfo") return info;
+    return { height: 50, total_effective: "1", items: [{ address_hex: a1 }], next_cursor: null };
+  });
+  try {
+    const rpc = new BbcRpc("http://127.0.0.1:" + srv.address().port + "/rpc");
+    assert.equal((await rpc.getAllStakePositions()).height, 50);
+    for (info of [{}, null, { best_height: null }, { best_height: "50" }, { best_height: 50.5 }, { best_height: -1 }, { best_height: Number.MAX_SAFE_INTEGER + 1 }]) {
+      await assert.rejects(() => rpc.getAllStakePositions(), /missing or invalid best_height/);
+    }
+  } finally {
+    srv.close();
+  }
 }
 
 console.log("JS_APP_TESTS_OK", { merkle_root: tree.root, cashback_total: cb.totalAllocated.toString() });

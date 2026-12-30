@@ -83,7 +83,7 @@ is committed at OPEN/JOIN. On-chain WASM re-execution of a disputed move is defe
 
 ## Holdings
 `bbc_getTokenBalances` lists module 1 balances then module 2 holdings of an address
-(owner-first key ranges; cursor `<module>-<hex>`). Names/symbols are untrusted text.
+(owner-first key ranges; cursor `<module>-<hex>`). Names/symbols are untrusted text. Module 1 entries also include decimals, read from the token's INFO record.
 
 ## Module 6: session keys (auth)
 Transactions only. GRANT (1) and REVOKE (2) are signed by the account key. EXECUTE (3) is

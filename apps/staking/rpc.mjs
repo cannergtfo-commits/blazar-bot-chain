@@ -72,7 +72,11 @@ export class BbcRpc {
         // Final check: the chain must still be at the pinned height after the last page.
         const info = await this.chainInfo();
         const tipNow = info?.best_height;
-        if (tipNow === undefined || tipNow === pinnedHeight) {
+        // D-3: without a valid final height the scan cannot be proven stable.
+        if (!Number.isSafeInteger(tipNow) || tipNow < 0) {
+          throw new Error("bbc_chainInfo: missing or invalid best_height; refusing to build a snapshot");
+        }
+        if (tipNow === pinnedHeight) {
           return { height: pinnedHeight, total_effective: totalEffective, items, attempts: attempt };
         }
         lastHeights.push([pinnedHeight, tipNow]);

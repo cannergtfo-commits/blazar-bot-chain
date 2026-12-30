@@ -466,6 +466,7 @@ impl StateBackend for NodeBackend {
                     asset: x.asset,
                     amount: x.amount.to_string(),
                     symbol: x.symbol,
+                    decimals: x.decimals,
                 })
                 .collect(),
             next_cursor: next.as_ref().map(h::encode_cursor),

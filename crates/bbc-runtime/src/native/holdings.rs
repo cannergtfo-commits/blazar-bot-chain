@@ -17,6 +17,8 @@ pub struct RawHolding {
     pub amount: u128,
     /// Token symbol or collection name (untrusted; may be empty).
     pub symbol: String,
+    /// Module 1 token decimals from its INFO record; None for NFTs/items.
+    pub decimals: Option<u8>,
 }
 
 fn hex_encode(b: &[u8]) -> String {
@@ -115,6 +117,7 @@ pub fn holdings(
                     asset: hex_encode(&id),
                     amount,
                     symbol: String::from_utf8_lossy(&info.symbol).into_owned(),
+                    decimals: Some(info.decimals),
                 }
             } else {
                 let (coll, id) = rest
@@ -128,6 +131,7 @@ pub fn holdings(
                     asset: format!("{}:{}", hex_encode(coll), u64::from_be_bytes(id)),
                     amount: h.amount,
                     symbol: String::from_utf8_lossy(&c.name).into_owned(),
+                    decimals: None,
                 }
             };
             out.push((h, (module, k.to_vec())));
@@ -215,6 +219,8 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 5);
+        assert!(seen[..3].iter().all(|h| h.decimals == Some(0)));
+        assert!(seen[3..].iter().all(|h| h.decimals.is_none()));
         assert_eq!(seen.iter().filter(|h| h.module == 1).count(), 3);
         assert!(seen[3].asset.ends_with(":0") && seen[4].asset.ends_with(":1"));
         // Malformed cursors are refused.
